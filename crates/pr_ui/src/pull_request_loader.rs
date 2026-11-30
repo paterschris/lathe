@@ -375,7 +375,7 @@ pub fn pull_request_repositories(project: &Project, cx: &App) -> Vec<RepositoryE
                 .and_then(|name| name.to_str())
                 .map(SharedString::from)
                 .unwrap_or_else(|| repo.display_name());
-            (identity, snapshot.is_main_worktree(), label)
+            (identity, !snapshot.is_linked_worktree(), label)
         };
 
         // A repository whose identity cannot be resolved locally never

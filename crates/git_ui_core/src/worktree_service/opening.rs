@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::anyhow;
 use collections::HashSet;
@@ -69,6 +69,15 @@ async fn maybe_propagate_worktree_trust(
     .ok();
 }
 
+pub(crate) fn switch_worktree_paths(
+    worktree_path: &Path,
+    non_git_paths: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut all_paths = vec![worktree_path.to_path_buf()];
+    all_paths.extend(non_git_paths.iter().cloned());
+    all_paths
+}
+
 pub(super) async fn do_switch_worktree(
     worktree_path: PathBuf,
     git_repo_work_dirs: Vec<PathBuf>,
@@ -85,9 +94,8 @@ pub(super) async fn do_switch_worktree(
         .map(|work_dir| (work_dir.clone(), worktree_path.clone()))
         .collect();
 
-    let mut all_paths = vec![worktree_path];
+    let all_paths = switch_worktree_paths(&worktree_path, &non_git_paths);
     let has_non_git = !non_git_paths.is_empty();
-    all_paths.extend(non_git_paths.iter().cloned());
 
     open_worktree_workspace(
         all_paths,

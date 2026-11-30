@@ -149,7 +149,7 @@ impl CompanionModal {
     fn new(companion: Entity<Companion>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let minutes = CompanionSettings::get_global(cx).idle_minutes;
         let idle_minutes = cx.new(|cx| {
-            let field = InputField::new(window, cx, "5").label_min_width(px(48.));
+            let field = InputField::new(window, cx, "5");
             field.set_text(&minutes.to_string(), window, cx);
             field
         });

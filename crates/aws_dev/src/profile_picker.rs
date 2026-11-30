@@ -476,7 +476,7 @@ impl Render for AwsProfileSelector {
                             let name = profile.name.clone();
                             let selector = selector.clone();
                             menu = menu.toggleable_entry(
-                                profile.name.clone(),
+                                profile.name,
                                 toggled,
                                 IconPosition::Start,
                                 None,

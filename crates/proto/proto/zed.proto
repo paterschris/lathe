@@ -518,10 +518,20 @@ message Envelope {
     RefreshDocumentHighlights refresh_document_highlights = 493;
     GetTerminalShell get_terminal_shell = 494;
     GetTerminalShellResponse get_terminal_shell_response = 495;
-    GitFileHistory git_file_history = 496;
-    GitFileHistoryResponse git_file_history_response = 497;
-    GitChangeToCommit git_change_to_commit = 498;
-    LoadRangeDiff load_range_diff = 499; // current max
+    GetGlobalSkills get_global_skills = 496;
+    GetGlobalSkillsResponse get_global_skills_response = 497;
+    GlobalSkillsChanged global_skills_changed = 498;
+    CreateGlobalSkill create_global_skill = 499;
+    CreateGlobalSkillResponse create_global_skill_response = 500;
+    TrashGlobalSkill trash_global_skill = 501;
+    ResolveGlobalSkillPath resolve_global_skill_path = 502;
+    ResolveGlobalSkillPathResponse resolve_global_skill_path_response = 503;
+    ApplyGlobalSkillFileOperation apply_global_skill_file_operation = 504;
+    // Lathe-only messages, renumbered past upstream's range on each sync.
+    GitFileHistory git_file_history = 505;
+    GitFileHistoryResponse git_file_history_response = 506;
+    GitChangeToCommit git_change_to_commit = 507;
+    LoadRangeDiff load_range_diff = 508; // current max
   }
 
   reserved 87 to 88;

@@ -2319,6 +2319,7 @@ impl File for PrDiffFile {
             mtime: None,
             is_deleted: false,
             is_historic: true,
+            is_private: false,
         }
     }
 

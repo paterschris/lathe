@@ -110,7 +110,6 @@ pub struct WasmExtension {
     tx: UnboundedSender<ExtensionCall>,
     pub manifest: Arc<ExtensionManifest>,
     pub work_dir: Arc<Path>,
-    #[allow(unused)]
     pub zed_api_version: Version,
     /// Set when the extension also implements the Lathe-only API.
     pub lathe_api_version: Option<Version>,

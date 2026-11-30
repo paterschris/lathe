@@ -95,9 +95,6 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     fn enabled(&self, _cx: &App) -> bool {
         true
     }
-    fn is_agent_panel(&self) -> bool {
-        false
-    }
     /// Whether this panel is in a state where it would benefit from the
     /// title-bar awaiting-input indicator firing, analogous to a terminal
     /// that's paused at a prompt. Default false so panels that don't have
@@ -148,7 +145,6 @@ pub trait PanelHandle: Send + Sync {
     fn to_any(&self) -> AnyView;
     fn activation_priority(&self, cx: &App) -> u32;
     fn enabled(&self, cx: &App) -> bool;
-    fn is_agent_panel(&self, cx: &App) -> bool;
     fn is_awaiting_input(&self, cx: &App) -> bool;
     fn awaiting_input_tooltip(&self, cx: &App) -> &'static str;
     fn hide_button_setting(&self, cx: &App) -> Option<HideStatusItem>;
@@ -266,10 +262,6 @@ where
         self.read(cx).enabled(cx)
     }
 
-    fn is_agent_panel(&self, cx: &App) -> bool {
-        self.read(cx).is_agent_panel()
-    }
-
     fn is_awaiting_input(&self, cx: &App) -> bool {
         self.read(cx).is_awaiting_input(cx)
     }
@@ -277,7 +269,6 @@ where
     fn awaiting_input_tooltip(&self, cx: &App) -> &'static str {
         self.read(cx).awaiting_input_tooltip(cx)
     }
-
     fn hide_button_setting(&self, cx: &App) -> Option<HideStatusItem> {
         self.read(cx).hide_button_setting(cx)
     }
@@ -942,13 +933,6 @@ impl Dock {
             .filter_map(|entry| entry.panel.pane(cx))
             .collect()
     }
-
-    pub fn has_agent_panel(&self, cx: &App) -> bool {
-        self.panel_entries
-            .iter()
-            .any(|entry| entry.panel.is_agent_panel(cx))
-    }
-
     pub fn activate_panel(&mut self, panel_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if Some(panel_ix) != self.active_panel_index {
             self.restoration.discard_pending();
@@ -1932,6 +1916,7 @@ pub mod test {
         pub default_size: Pixels,
         pub flexible: bool,
         pub activation_priority: u32,
+        pub pane: Option<Entity<Pane>>,
     }
     actions!(test_only, [ToggleTestPanel]);
 
@@ -1949,6 +1934,7 @@ pub mod test {
                 default_size: px(300.),
                 flexible: false,
                 activation_priority,
+                pane: None,
             }
         }
 
@@ -2069,6 +2055,10 @@ pub mod test {
 
         fn activation_priority(&self) -> u32 {
             self.activation_priority
+        }
+
+        fn pane(&self) -> Option<Entity<Pane>> {
+            self.pane.clone()
         }
     }
 

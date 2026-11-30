@@ -200,7 +200,11 @@ impl PickerDelegate for RecentFilesDelegate {
                 query,
                 fuzzy_nucleo::StringMatchOptions {
                     max_results: fuzzy_nucleo::MaxResults::limit::<100>(),
-                    case: fuzzy_nucleo::Case::smart_if_uppercase_in(query),
+                    case: if query.chars().any(char::is_uppercase) {
+                        fuzzy_nucleo::Case::Smart
+                    } else {
+                        fuzzy_nucleo::Case::Ignore
+                    },
                     ..Default::default()
                 },
             )

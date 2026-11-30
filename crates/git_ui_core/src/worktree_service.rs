@@ -10,6 +10,7 @@ use util::ResultExt as _;
 use workspace::{MultiWorkspace, Workspace, dock::DockPosition};
 
 pub use creation::await_and_rollback_on_failure;
+pub(crate) use opening::switch_worktree_paths;
 
 use creation::{create_worktree_askpass_delegate, do_create_worktree, remote_branch_to_fetch};
 use opening::do_switch_worktree;

@@ -18,6 +18,7 @@ use gpui::{
     Font, IntoElement, ParentElement, Pixels, SharedString, Styled, Task, WeakEntity, Window,
     point,
 };
+use itertools::Itertools as _;
 use language::{
     Bias, Buffer, BufferRow, CharKind, CharScopeContext, HighlightedText, LocalFile, PLAIN_TEXT,
     Point, SelectionGoal,
@@ -1012,7 +1013,7 @@ impl Item for Editor {
             self.report_editor_event(ReportEditorEvent::Saved { auto_saved: false }, None, cx);
         }
 
-        let buffers = self.buffer().clone().read(cx).all_buffers();
+        let buffers = self.buffer().read(cx).all_buffers();
         let buffers = buffers
             .into_iter()
             .map(|handle| handle.read(cx).base_buffer().unwrap_or(handle.clone()))
@@ -1841,7 +1842,25 @@ impl SearchableItem for Editor {
         }
 
         if let Some(range) = enabled {
-            let ranges = self.selections.disjoint_anchor_ranges().collect::<Vec<_>>();
+            let ranges = if self.selections.line_mode() {
+                let snapshot = self.display_snapshot(cx);
+                let buffer = snapshot.buffer_snapshot();
+                self.selections
+                    .all_adjusted(&snapshot)
+                    .into_iter()
+                    .map(|selection| selection.range())
+                    .coalesce(|previous, next| {
+                        if next.start <= previous.end {
+                            Ok(previous.start..previous.end.max(next.end))
+                        } else {
+                            Err((previous, next))
+                        }
+                    })
+                    .map(|line| buffer.anchor_before(line.start)..buffer.anchor_after(line.end))
+                    .collect::<Vec<_>>()
+            } else {
+                self.selections.disjoint_anchor_ranges().collect::<Vec<_>>()
+            };
 
             if ranges.iter().any(|s| s.start != s.end) {
                 self.set_search_within_ranges(&ranges, cx);

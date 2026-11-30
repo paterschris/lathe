@@ -757,7 +757,7 @@ mod tests {
             terminal.write_output(b"shell history\r\n", cx);
             // Switch to the alternate screen, as `top` or a TUI does, clear
             // it, draw at row 3, and hide the cursor.
-            terminal.write_raw_output(b"\x1b[?1049h\x1b[2J\x1b[3;5HTUI view\x1b[?25l", cx);
+            terminal.write_output(b"\x1b[?1049h\x1b[2J\x1b[3;5HTUI view\x1b[?25l", cx);
         });
         let message = render(&terminal, cx);
         assert_eq!(lines(&message), vec!["    TUI view"]);

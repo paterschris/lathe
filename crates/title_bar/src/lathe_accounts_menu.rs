@@ -46,7 +46,6 @@ pub(crate) fn append_accounts_menu(
                     row.into_any_element()
                 },
                 {
-                    let account_id = account_id.clone();
                     let workspace = workspace.clone();
                     move |window, cx| {
                         if let Some(workspace) = workspace.upgrade() {
