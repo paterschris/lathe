@@ -812,6 +812,7 @@ impl Mode {
 enum RemoteMatch {
     AddServer,
     AddDevContainer,
+    AttachToContainer,
     AddWsl,
     Separator,
     ServerHeader {
@@ -901,6 +902,7 @@ impl RemoteServerPickerDelegate {
             if has_open_project && is_local {
                 matches.push(RemoteMatch::AddDevContainer);
             }
+            matches.push(RemoteMatch::AttachToContainer);
             if cfg!(target_os = "windows") {
                 matches.push(RemoteMatch::AddWsl);
             }
@@ -1160,6 +1162,19 @@ impl PickerDelegate for RemoteServerPickerDelegate {
                     })
                     .ok();
             }
+            RemoteMatch::AttachToContainer => {
+                // Swapping modals replaces this one, so hand off through the action
+                // rather than nesting the container picker inside this modal.
+                let create_new_window = remote_server_projects
+                    .read_with(cx, |this, _| this.create_new_window)
+                    .unwrap_or_default();
+                window.dispatch_action(
+                    Box::new(zed_actions::AttachToContainer {
+                        create_new_window: Some(create_new_window),
+                    }),
+                    cx,
+                );
+            }
             RemoteMatch::AddWsl => {
                 #[cfg(target_os = "windows")]
                 remote_server_projects
@@ -1269,6 +1284,12 @@ impl PickerDelegate for RemoteServerPickerDelegate {
             RemoteMatch::AddDevContainer => {
                 Some(self.render_action_item(ix, IconName::Plus, "Connect Dev Container", selected))
             }
+            RemoteMatch::AttachToContainer => Some(self.render_action_item(
+                ix,
+                IconName::Box,
+                "Attach to Running Container",
+                selected,
+            )),
             RemoteMatch::AddWsl => {
                 Some(self.render_action_item(ix, IconName::Plus, "Add WSL Distro", selected))
             }

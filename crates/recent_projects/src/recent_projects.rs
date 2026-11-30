@@ -1,3 +1,4 @@
+mod container_picker;
 mod dev_container_suggest;
 pub mod disconnected_overlay;
 mod recent_files;
@@ -436,6 +437,17 @@ pub fn init(cx: &mut App) {
     });
 
     cx.observe_new(DisconnectedOverlay::register).detach();
+
+    cx.on_action(|attach: &zed_actions::AttachToContainer, cx| {
+        let create_new_window = attach
+            .create_new_window
+            .unwrap_or_else(|| default_open_in_new_window(cx));
+        with_active_or_new_workspace(cx, move |workspace, window, cx| {
+            workspace.toggle_modal(window, cx, |window, cx| {
+                container_picker::ContainerAttachModal::new(create_new_window, window, cx)
+            });
+        });
+    });
 
     cx.on_action(|_: &OpenDevContainer, cx| {
         with_active_or_new_workspace(cx, move |workspace, window, cx| {
