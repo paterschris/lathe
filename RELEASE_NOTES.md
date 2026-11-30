@@ -2,6 +2,36 @@
 
 Most recent releases first. Beta releases (`-beta` suffix) ship as GitHub pre-releases and typically batch new features ahead of a stable cut.
 
+## v1.25.0-beta - 2026-11-30
+
+.NET debugging, VS Code's file compare commands, and attaching to a container that's already running.
+
+### .NET debugging
+
+- **Open a C# file and start the debugger.** No `debug.json` needed. You get a `dotnet run` entry for every app in the solution (one per launch profile), a `dotnet test` entry per test project, and one for the test under your cursor.
+- Launch profiles from `launchSettings.json` apply the way `dotnet run` applies them: environment variables, `applicationUrl`, arguments, working directory.
+- Uses netcoredbg, downloaded the first time you debug. Microsoft's `vsdbg` is only licensed for Visual Studio and VS Code, so that's not an option. Already have netcoredbg? Point `dap.netcoredbg.binary` at it.
+- The C# extension's own `netcoredbg` adapter used to win over the built-in one. The built-in wins now.
+
+Needs the .NET SDK on your `PATH`. Details in the C# docs.
+
+### Compare files
+
+- **`file: compare active file with`** picks another file, recent ones first, or browse outside the project.
+- **`file: compare active file with clipboard`** (`cmd-k c`). Whole file, whatever's selected.
+- **`file: compare active file with saved`** (`cmd-k d`) shows your unsaved edits against what's on disk.
+- Project panel: **Select for Compare** on one file, then **Compare with "name"** on another.
+
+Each one opens a diff tab you can edit on the right side. Local projects only for now.
+
+### Everything else
+
+- **Attach to a running container.** `projects: attach to container` lists running docker or podman containers, no `devcontainer.json` needed. Also in the remote projects menu.
+- **Rename the current branch** from its right-click menu in the Git Explorer. Local only; a pushed branch keeps its old name on the remote.
+- Shift-drag files onto a Markdown file and you get relative links, `![name](path)` for images. Same as VS Code.
+- Memory, again: on macOS and Windows a language server watching an ignored folder like `node_modules` is served by watching that folder directly. Nothing gets loaded into the project tree for it anymore, npm projects included.
+- CI runs and release smoke tests stop showing up as installs in the usage counts.
+
 ## v1.24.0 - 2026-11-24
 
 Everything from the 1.23 and 1.24 betas. Mostly merge conflicts: a real three-way merge editor, and Lathe can now be the merge tool git calls.
