@@ -3114,25 +3114,52 @@ async fn test_reporting_fs_changes_to_language_servers(cx: &mut gpui::TestAppCon
 
     cx.executor().run_until_parked();
     assert_eq!(mem::take(&mut *file_changes.lock()), &[]);
-    assert_eq!(fs.read_dir_call_count() - prev_read_dir_count, 4);
+
+    // Where native file watches are recursive, a watcher on an ignored
+    // directory is served by watching that directory directly; on Linux the
+    // worktree has to load the directory to watch it.
+    let watches_are_recursive = cfg!(any(target_os = "macos", target_os = "windows"));
+    assert_eq!(
+        fs.read_dir_call_count() - prev_read_dir_count,
+        if watches_are_recursive { 0 } else { 4 }
+    );
 
     let mut new_watched_paths = fs.watched_paths();
     new_watched_paths.retain(|path| {
         !path.starts_with(config_dir()) && !path.starts_with(global_gitignore_path().unwrap())
     });
-    assert_eq!(
-        &new_watched_paths,
-        &[
-            Path::new(path!("/the-root")),
-            Path::new(path!("/the-registry/dep1/src/dep1.rs")),
-            Path::new(path!("/the/stdlib/src"))
-        ]
-    );
+    let mut expected_watched_paths = vec![
+        Path::new(path!("/the-root")),
+        Path::new(path!("/the-registry/dep1/src/dep1.rs")),
+        Path::new(path!("/the/stdlib/src")),
+    ];
+    if watches_are_recursive {
+        expected_watched_paths.push(Path::new(path!("/the-root/target/y")));
+    }
+    new_watched_paths.sort();
+    expected_watched_paths.sort();
+    assert_eq!(new_watched_paths, expected_watched_paths);
 
-    // Now the language server has asked us to watch an ignored directory path,
-    // so we recursively load it.
     project.update(cx, |project, cx| {
         let worktree = project.visible_worktrees(cx).next().unwrap();
+        let mut expected_entries = vec![
+            ("", false),
+            (".gitignore", false),
+            ("Cargo.lock", false),
+            ("src", false),
+            ("src/a.rs", false),
+            ("src/b.rs", false),
+            ("target", true),
+        ];
+        if !watches_are_recursive {
+            expected_entries.extend([
+                ("target/x", true),
+                ("target/y", true),
+                ("target/y/out", true),
+                ("target/y/out/y.rs", true),
+                ("target/z", true),
+            ]);
+        }
         assert_eq!(
             worktree
                 .read(cx)
@@ -3140,20 +3167,7 @@ async fn test_reporting_fs_changes_to_language_servers(cx: &mut gpui::TestAppCon
                 .entries(true, 0)
                 .map(|entry| (entry.path.as_unix_str(), entry.is_ignored))
                 .collect::<Vec<_>>(),
-            &[
-                ("", false),
-                (".gitignore", false),
-                ("Cargo.lock", false),
-                ("src", false),
-                ("src/a.rs", false),
-                ("src/b.rs", false),
-                ("target", true),
-                ("target/x", true),
-                ("target/y", true),
-                ("target/y/out", true),
-                ("target/y/out/y.rs", true),
-                ("target/z", true),
-            ]
+            expected_entries
         );
     });
 
@@ -3232,9 +3246,7 @@ async fn test_reporting_fs_changes_to_language_servers(cx: &mut gpui::TestAppCon
 }
 
 #[gpui::test]
-async fn test_language_server_watcher_does_not_follow_symlinks_in_ignored_dir(
-    cx: &mut gpui::TestAppContext,
-) {
+async fn test_language_server_watcher_in_ignored_node_modules(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 
     let fs = FakeFs::new(cx.executor());
@@ -3286,6 +3298,11 @@ async fn test_language_server_watcher_does_not_follow_symlinks_in_ignored_dir(
     let fake_server = fake_servers.next().await.unwrap();
     cx.executor().run_until_parked();
 
+    let file_changes = Arc::new(Mutex::new(Vec::new()));
+    fake_server.handle_notification::<lsp::notification::DidChangeWatchedFiles, _>({
+        let file_changes = file_changes.clone();
+        move |params, _| file_changes.lock().extend(params.changes)
+    });
     fake_server
         .request::<lsp::request::RegisterCapability>(
             lsp::RegistrationParams {
@@ -3312,25 +3329,55 @@ async fn test_language_server_watcher_does_not_follow_symlinks_in_ignored_dir(
         .unwrap();
     cx.executor().run_until_parked();
 
+    let watches_are_recursive = cfg!(any(target_os = "macos", target_os = "windows"));
     project.update(cx, |project, cx| {
         let worktree = project.worktrees(cx).next().unwrap();
         let snapshot = worktree.read(cx).snapshot();
         let store_file = rel_path("node_modules/.store/dep@1.0.0/node_modules/dep/lib.rs");
-        assert!(
-            snapshot.entry_for_path(store_file).is_some(),
-            "the real store path should be loaded for the watcher"
-        );
-        let symlink = snapshot
-            .entry_for_path(rel_path("node_modules/dep"))
-            .expect("symlink entry should exist");
-        assert!(symlink.kind.is_unloaded());
-        assert!(
-            snapshot
-                .entry_for_path(rel_path("node_modules/dep/lib.rs"))
-                .is_none(),
-            "symlinked directories should not be expanded by a watcher-driven load"
-        );
+        if watches_are_recursive {
+            assert!(
+                snapshot
+                    .entries(true, 0)
+                    .all(|entry| !entry.path.starts_with(rel_path("node_modules"))
+                        || entry.path.as_ref() == rel_path("node_modules")),
+                "a watcher on an ignored directory should not load it into the worktree"
+            );
+        } else {
+            assert!(
+                snapshot.entry_for_path(store_file).is_some(),
+                "the real store path should be loaded for the watcher"
+            );
+            let symlink = snapshot
+                .entry_for_path(rel_path("node_modules/dep"))
+                .expect("symlink entry should exist");
+            assert!(symlink.kind.is_unloaded());
+            assert!(
+                snapshot
+                    .entry_for_path(rel_path("node_modules/dep/lib.rs"))
+                    .is_none(),
+                "symlinked directories should not be expanded by a watcher-driven load"
+            );
+        }
     });
+
+    fs.create_file(
+        path!("/the-root/node_modules/.store/dep@1.0.0/node_modules/dep/index.rs").as_ref(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    cx.executor().run_until_parked();
+    assert_eq!(
+        &*file_changes.lock(),
+        &[lsp::FileEvent {
+            uri: lsp::Uri::from_file_path(path!(
+                "/the-root/node_modules/.store/dep@1.0.0/node_modules/dep/index.rs"
+            ))
+            .unwrap(),
+            typ: lsp::FileChangeType::CREATED,
+        }],
+        "the language server should still hear about changes in the watched directory"
+    );
 }
 
 #[gpui::test]

@@ -32,13 +32,13 @@ use self::document_symbols::DocumentSymbolsData;
 use self::dynamic_registration::DynamicRegistrations;
 use self::inlay_hints::BufferInlayHints;
 use crate::{
-    binary_download_consent::{
-        BinaryDownloadConsent, BinaryDownloadKind, BinaryDownloadRequest, ConsentOutcome,
-    },
     CodeAction, Completion, CompletionDisplayOptions, CompletionResponse, CompletionSource,
     CoreCompletion, Hover, InlayHint, InlayId, LocationLink, LspAction, LspPullDiagnostics,
     ManifestProvidersStore, Project, ProjectItem, ProjectPath, ProjectTransaction,
     PulledDiagnostics, ResolveState, Symbol,
+    binary_download_consent::{
+        BinaryDownloadConsent, BinaryDownloadKind, BinaryDownloadRequest, ConsentOutcome,
+    },
     buffer_store::{BufferStore, BufferStoreEvent},
     environment::ProjectEnvironment,
     lsp_command::{self, *},
@@ -4230,6 +4230,21 @@ impl LocalLspStore {
         if let Some((worktree, literal_prefix, pattern)) =
             Self::worktree_and_path_for_file_watcher(worktrees, watcher, cx)
         {
+            if let Some((abs_prefix, relative_pattern)) =
+                Self::ignored_watch_target(worktree.read(cx), &literal_prefix, &pattern)
+            {
+                if let Some(glob) = Glob::new(&relative_pattern).log_err() {
+                    self.add_abs_path_watcher(
+                        abs_prefix,
+                        glob,
+                        registration_id,
+                        language_server_id,
+                        cx,
+                    );
+                }
+                return;
+            }
+
             if worktree.read(cx).as_local().is_some() {
                 if let Some(glob) = Glob::new(&pattern).log_err() {
                     let worktree_id = worktree.read(cx).id();
@@ -4310,23 +4325,82 @@ impl LocalLspStore {
                         .add(registration_id, glob.clone());
                 }
             } else {
-                let abs_path: Arc<Path> = path.into();
-                let fs = self.fs.clone();
-                let entry = watched
-                    .abs_paths
-                    .entry(abs_path.clone())
-                    .or_insert_with(|| {
-                        let task = LanguageServerWatchedPaths::spawn_abs_path_watcher(
-                            abs_path,
-                            fs,
-                            language_server_id,
-                            cx,
-                        );
-                        (LazyGlobSet::default(), task)
-                    });
-                entry.0.add(registration_id, glob);
+                self.add_abs_path_watcher(
+                    path.into(),
+                    glob,
+                    registration_id,
+                    language_server_id,
+                    cx,
+                );
             }
         }
+    }
+
+    fn add_abs_path_watcher(
+        &mut self,
+        abs_path: Arc<Path>,
+        glob: Glob,
+        registration_id: &str,
+        language_server_id: LanguageServerId,
+        cx: &mut Context<LspStore>,
+    ) {
+        let fs = self.fs.clone();
+        let entry = self
+            .language_server_watched_paths
+            .entry(language_server_id)
+            .or_default()
+            .abs_paths
+            .entry(abs_path.clone())
+            .or_insert_with(|| {
+                let task = LanguageServerWatchedPaths::spawn_abs_path_watcher(
+                    abs_path,
+                    fs,
+                    language_server_id,
+                    cx,
+                );
+                (LazyGlobSet::default(), task)
+            });
+        entry.0.add(registration_id, glob);
+    }
+
+    /// When a watcher targets a gitignored directory inside a local worktree
+    /// (tsgo watching `node_modules/**/*`, for example), returns the absolute
+    /// directory to watch and the pattern relative to it.
+    ///
+    /// Serving such a watcher through the worktree means loading every entry
+    /// under the directory into memory, which for `node_modules` in a large
+    /// project is millions of entries and gigabytes. A direct filesystem watch
+    /// delivers the same change events without loading anything. Only done
+    /// where native watches are recursive: an inotify watch covers a single
+    /// directory, so on Linux the worktree still has to walk the tree.
+    fn ignored_watch_target(
+        worktree: &Worktree,
+        literal_prefix: &RelPath,
+        pattern: &str,
+    ) -> Option<(Arc<Path>, String)> {
+        if cfg!(not(any(target_os = "macos", target_os = "windows"))) {
+            return None;
+        }
+        let local = worktree.as_local()?;
+        if literal_prefix.is_empty() || !local.is_path_ignored(literal_prefix) {
+            return None;
+        }
+        let always_included = literal_prefix
+            .ancestors()
+            .find_map(|ancestor| local.entry_for_path(ancestor))
+            .is_some_and(|entry| entry.is_always_included);
+        if always_included {
+            return None;
+        }
+        let relative_pattern = Path::new(pattern)
+            .strip_prefix(literal_prefix.as_std_path())
+            .ok()?
+            .to_string_lossy()
+            .into_owned();
+        if relative_pattern.is_empty() {
+            return None;
+        }
+        Some((local.absolutize(literal_prefix).into(), relative_pattern))
     }
 
     fn worktree_and_path_for_file_watcher(
