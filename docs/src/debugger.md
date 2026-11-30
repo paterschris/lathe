@@ -21,6 +21,7 @@ To debug code written in a specific language, Zed needs to find a debug adapter 
 
 - [C](./languages/c.md#debugging) (built-in)
 - [C++](./languages/cpp.md#debugging) (built-in)
+- [C#](./languages/csharp.md#debugging) (built-in, with the C# extension for language support)
 - [Go](./languages/go.md#debugging) (built-in)
 - [Java](./languages/java.md#debugging) (provided by extension)
 - [JavaScript](./languages/javascript.md#debugging) (built-in)
@@ -145,7 +146,7 @@ Build tasks can also refer to the existing tasks by unsubstituted label:
 ### Automatic scenario creation
 
 Given a Zed task, Zed can automatically create a scenario for you. Automatic scenario creation also powers our scenario creation from gutter.
-Automatic scenario creation is currently supported for Rust, Go, Python, JavaScript, and TypeScript.
+Automatic scenario creation is currently supported for Rust, Go, Python, JavaScript, TypeScript, and C#.
 
 ## Breakpoints
 

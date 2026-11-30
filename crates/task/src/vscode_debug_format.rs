@@ -69,10 +69,17 @@ impl TryFrom<VsCodeDebugTaskFile> for DebugTaskFile {
             ),
             ("file".to_owned(), VariableName::File.to_string()),
         ]))
-        .with_commands([(
-            "pickMyProcess".to_owned(),
-            VariableName::PickProcessId.to_string(),
-        )]);
+        .with_commands([
+            (
+                "pickMyProcess".to_owned(),
+                VariableName::PickProcessId.to_string(),
+            ),
+            // The C# extension's attach configurations use this one.
+            (
+                "pickProcess".to_owned(),
+                VariableName::PickProcessId.to_string(),
+            ),
+        ]);
         let templates = file
             .configurations
             .into_iter()
@@ -91,6 +98,7 @@ fn task_type_to_adapter_name(task_type: &str) -> String {
         "cppdbg" | "lldb" => "CodeLLDB",
         "debugpy" => "Debugpy",
         "rdbg" => "rdbg",
+        "coreclr" | "clr" => "netcoredbg",
         _ => task_type,
     }
     .to_owned()
@@ -185,6 +193,39 @@ mod tests {
                 config: json!({
                     "request": "attach",
                     "processId": expected_placeholder,
+                }),
+                tcp_connection: None,
+                build: None
+            }])
+        );
+    }
+    #[test]
+    fn test_coreclr_maps_to_netcoredbg() {
+        let raw = r#"
+            {
+                "version": "0.2.0",
+                "configurations": [
+                    {
+                        "name": ".NET Core Attach",
+                        "type": "coreclr",
+                        "request": "attach",
+                        "processId": "${command:pickProcess}"
+                    }
+                ]
+            }
+        "#;
+        let parsed: VsCodeDebugTaskFile =
+            serde_json_lenient::from_str(raw).expect("deserializing launch.json");
+        let zed = DebugTaskFile::try_from(parsed).expect("converting to Zed debug templates");
+
+        pretty_assertions::assert_eq!(
+            zed,
+            DebugTaskFile(vec![DebugScenario {
+                label: ".NET Core Attach".into(),
+                adapter: "netcoredbg".into(),
+                config: json!({
+                    "request": "attach",
+                    "processId": format!("${{{}}}", VariableName::PickProcessId),
                 }),
                 tcp_connection: None,
                 build: None

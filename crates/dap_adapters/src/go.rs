@@ -570,8 +570,8 @@ impl DebugAdapter for GoDebugAdapter {
     }
 }
 
-// delve doesn't do anything with the envFile setting, so we intercept it
-async fn handle_envs(
+// Neither delve nor netcoredbg reads the envFile setting, so we intercept it
+pub(crate) async fn handle_envs(
     config: &mut Map<String, Value>,
     envs: &mut HashMap<String, String>,
     cwd: Option<&Path>,

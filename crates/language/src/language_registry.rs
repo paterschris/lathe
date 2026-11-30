@@ -2,8 +2,10 @@ use crate::available_languages::{AvailableLanguage, LanguageOrigin};
 use crate::{
     CachedLspAdapter, File, Language, LanguageConfig, LanguageId, LanguageMatcher,
     LanguageServerName, LspAdapter, ManifestName, PLAIN_TEXT, ToolchainLister,
-    available_languages::AvailableLanguages, language_settings::all_language_settings,
-    task_context::ContextProvider, with_parser,
+    available_languages::AvailableLanguages,
+    language_settings::all_language_settings,
+    task_context::{ContextProvider, LayeredContextProvider},
+    with_parser,
 };
 use anyhow::{Context as _, Result, anyhow};
 use collections::{FxHashMap, HashMap, HashSet, hash_map};
@@ -110,6 +112,7 @@ struct LanguageRegistryState {
     theme: Option<Arc<Theme>>,
     version: usize,
     reload_count: usize,
+    native_context_providers: HashMap<LanguageName, Arc<dyn ContextProvider>>,
 
     #[cfg(any(test, feature = "test-support"))]
     fake_server_entries: HashMap<LanguageServerName, FakeLanguageServerEntry>,
@@ -184,6 +187,7 @@ impl LanguageRegistry {
                 theme: Default::default(),
                 version: 0,
                 reload_count: 0,
+                native_context_providers: HashMap::default(),
 
                 #[cfg(any(test, feature = "test-support"))]
                 fake_server_entries: Default::default(),
@@ -536,6 +540,39 @@ impl LanguageRegistry {
 
     /// Adds grammars to the registry. Language configurations reference a grammar by name. The
     /// grammar controls how the source code is parsed.
+    /// Adds a built-in task provider to a language that may only be defined by
+    /// an extension. It is layered over the extension's own tasks whenever the
+    /// language loads.
+    pub fn register_native_context_provider(
+        &self,
+        language_name: LanguageName,
+        provider: Arc<dyn ContextProvider>,
+    ) {
+        self.state
+            .write()
+            .native_context_providers
+            .insert(language_name, provider);
+    }
+
+    fn layered_context_provider(
+        &self,
+        language_name: &LanguageName,
+        loaded: Option<Arc<dyn ContextProvider>>,
+    ) -> Option<Arc<dyn ContextProvider>> {
+        let native = self
+            .state
+            .read()
+            .native_context_providers
+            .get(language_name)
+            .cloned();
+        match (native, loaded) {
+            (Some(native), Some(loaded)) => {
+                Some(Arc::new(LayeredContextProvider { native, loaded }))
+            }
+            (native, loaded) => native.or(loaded),
+        }
+    }
+
     pub fn register_native_grammars(
         &self,
         grammars: impl IntoIterator<Item = (impl Into<Arc<str>>, impl Into<tree_sitter::Language>)>,
@@ -808,7 +845,11 @@ impl LanguageRegistry {
                 self.executor
                     .spawn(async move {
                         let language = async {
-                            let loaded_language = (language_load)().await?;
+                            let mut loaded_language = (language_load)().await?;
+                            loaded_language.context_provider = this.layered_context_provider(
+                                &loaded_language.config.name,
+                                loaded_language.context_provider.take(),
+                            );
                             if let Some(grammar) = loaded_language.config.grammar.clone() {
                                 let grammar = Some(this.get_or_load_grammar(grammar).await?);
 

@@ -3163,6 +3163,7 @@ dependencies = [
  "windows 0.62.2",
  "worktree",
  "zed_credentials_provider",
+ "zed_env_vars",
 ]
 
 [[package]]
@@ -14432,9 +14433,11 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "serde_json_lenient",
  "settings",
  "sha2",
  "shellexpand",
+ "shlex 2.0.1",
  "smallvec",
  "smol",
  "snippet",

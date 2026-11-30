@@ -160,3 +160,86 @@ OmniSharp can be configured in a Zed settings file with:
   }
 }
 ```
+
+## Debugging
+
+Lathe debugs .NET with [netcoredbg](https://github.com/Samsung/netcoredbg), the open-source .NET debugger. Microsoft's own debugger, `vsdbg`, is licensed only for Visual Studio and VS Code, so no other editor can use it. Lathe downloads netcoredbg the first time you debug, unless it is already on your `PATH`. Builds are published for macOS on Apple silicon, Linux (x64 and arm64), and Windows x64. On other platforms, build netcoredbg yourself and point Lathe at it:
+
+```json [settings]
+{
+  "dap": {
+    "netcoredbg": {
+      "binary": "/path/to/netcoredbg"
+    }
+  }
+}
+```
+
+You need the .NET SDK (`dotnet`) on your `PATH`.
+
+### Without any configuration
+
+Open a C# file and run {#action debugger::Start} ({#kb debugger::Start}). Lathe finds the project the file belongs to, and every project in the solutions around it, and lists:
+
+- `dotnet run <Project>` for each console app, web app, and worker service. If the project's `Properties/launchSettings.json` has more than one `Project` profile, each profile gets its own entry, such as `dotnet run Api (https)`.
+- `dotnet test <Project>` for each test project.
+- `dotnet test <Project>: <test>` for the test method or class under your cursor.
+
+The same tasks are available to run without the debugger from {#action task::Spawn}.
+
+Debugging a `dotnet run` entry builds the project, asks MSBuild where the assembly landed, and launches it the way `dotnet run` would. The launch profile's `environmentVariables`, `applicationUrl` (as `ASPNETCORE_URLS`), `commandLineArgs`, and `workingDirectory` are applied. When no profile is named, the first `Project` profile is used, just like `dotnet run`. Arguments after `--` are passed to your program. For a project that targets several frameworks, the first one in `TargetFrameworks` is debugged unless the task passes `-f <framework>`.
+
+Debugging a `dotnet test` entry builds the test project, starts the tests with the test host paused, and attaches to it. This works with VSTest (xUnit, NUnit, MSTest). Projects on Microsoft.Testing.Platform are run through its VSTest bridge for debugging, since the platform itself can't pause for a debugger outside Windows. Projects that use MSTest.Sdk, or xUnit/NUnit with their usual adapters, have the bridge. The test run's output goes to the Lathe log ({#action zed::OpenLog}). Debug one test project at a time: when a run starts several test hosts, only the first one is attached to.
+
+Your own `dotnet run` and `dotnet test` tasks in `.zed/tasks.json` get the same treatment.
+
+### Debug configurations
+
+For more control, add scenarios to `.zed/debug.json`:
+
+```json [debug]
+[
+  {
+    "label": "Debug API",
+    "adapter": "netcoredbg",
+    "request": "launch",
+    "program": "$ZED_WORKTREE_ROOT/src/Api/bin/Debug/net9.0/Api.dll",
+    "cwd": "$ZED_WORKTREE_ROOT/src/Api",
+    "env": { "ASPNETCORE_ENVIRONMENT": "Development" },
+    "stopAtEntry": false,
+    "justMyCode": true
+  },
+  {
+    "label": "Build and debug API",
+    "adapter": "netcoredbg",
+    // Builds first, then launches the result with the launch profile applied.
+    "build": {
+      "command": "dotnet",
+      "args": ["run", "--project", "src/Api/Api.csproj", "--launch-profile", "https"],
+      "cwd": "$ZED_WORKTREE_ROOT"
+    }
+  },
+  {
+    "label": "Attach to process",
+    "adapter": "netcoredbg",
+    "request": "attach",
+    "processId": "$ZED_PICK_PID"
+  }
+]
+```
+
+`.vscode/launch.json` files are also read. Configurations of type `coreclr` use netcoredbg. `preLaunchTask` isn't supported, so build first or use a `build` as shown above.
+
+Supported options:
+
+- `program`: the built `.dll` (or the app's executable) to launch.
+- `args`, `cwd`, `env`, and `envFile` (one or more dotenv files).
+- `stopAtEntry`: break on the first line of `Main`.
+- `justMyCode`: skip framework and library code when stepping and breaking. On by default.
+- `enableStepFiltering`: step over properties and operators.
+- `symbolOptions.searchPaths`: extra directories to search for `.pdb` files.
+- `processId`: the process to attach to. `$ZED_PICK_PID` shows a picker.
+
+### Limitations
+
+netcoredbg doesn't support Hot Reload, and it can't debug .NET Framework (only .NET Core 3.1 and later, including .NET 5+).

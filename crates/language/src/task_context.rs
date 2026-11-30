@@ -45,6 +45,73 @@ pub trait ContextProvider: Send + Sync {
     }
 }
 
+/// Layers a built-in provider over one loaded with an extension's language, so
+/// Lathe can add tasks to a language it doesn't define without dropping the
+/// tasks the extension ships.
+pub(crate) struct LayeredContextProvider {
+    pub(crate) native: Arc<dyn ContextProvider>,
+    pub(crate) loaded: Arc<dyn ContextProvider>,
+}
+
+impl ContextProvider for LayeredContextProvider {
+    fn build_context(
+        &self,
+        variables: &TaskVariables,
+        location: ContextLocation<'_>,
+        project_env: Option<HashMap<String, String>>,
+        toolchains: Arc<dyn LanguageToolchainStore>,
+        cx: &mut App,
+    ) -> Task<Result<TaskVariables>> {
+        let loaded = self.loaded.build_context(
+            variables,
+            ContextLocation {
+                fs: location.fs.clone(),
+                worktree_root: location.worktree_root.clone(),
+                file_location: location.file_location,
+            },
+            project_env.clone(),
+            toolchains.clone(),
+            cx,
+        );
+        let native = self
+            .native
+            .build_context(variables, location, project_env, toolchains, cx);
+        cx.spawn(async move |_| {
+            let mut variables = loaded.await?;
+            variables.extend(native.await?);
+            Ok(variables)
+        })
+    }
+
+    fn associated_tasks(
+        &self,
+        buffer: Option<Entity<Buffer>>,
+        cx: &App,
+    ) -> Task<Option<TaskTemplates>> {
+        let loaded = self.loaded.associated_tasks(buffer.clone(), cx);
+        let native = self.native.associated_tasks(buffer, cx);
+        cx.spawn(async move |_| {
+            let mut templates = loaded.await.unwrap_or_default();
+            if let Some(native) = native.await {
+                templates.0.extend(native.0);
+            }
+            (!templates.0.is_empty()).then_some(templates)
+        })
+    }
+
+    fn lsp_task_source(&self) -> Option<LanguageServerName> {
+        self.native
+            .lsp_task_source()
+            .or_else(|| self.loaded.lsp_task_source())
+    }
+
+    fn runnable_resolver(&self) -> Option<Arc<dyn RunnableResolver>> {
+        self.native
+            .runnable_resolver()
+            .or_else(|| self.loaded.runnable_resolver())
+    }
+}
+
 /// Metadata about the place in the project we gather the context for.
 pub struct ContextLocation<'a> {
     pub fs: Option<Arc<dyn Fs>>,

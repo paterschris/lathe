@@ -2,6 +2,7 @@ mod codelldb;
 mod gdb;
 mod go;
 mod javascript;
+mod netcoredbg;
 mod python;
 
 #[cfg(test)]
@@ -22,6 +23,7 @@ use gdb::GdbDebugAdapter;
 use go::GoDebugAdapter;
 use gpui::{App, BorrowAppContext};
 use javascript::JsDebugAdapter;
+use netcoredbg::NetcoredbgDebugAdapter;
 use python::PythonDebugAdapter;
 use serde_json::json;
 use task::{DebugScenario, ZedDebugConfig};
@@ -33,6 +35,7 @@ pub fn init(cx: &mut App) {
         registry.add_adapter(Arc::from(JsDebugAdapter::default()));
         registry.add_adapter(Arc::from(GoDebugAdapter::default()));
         registry.add_adapter(Arc::from(GdbDebugAdapter));
+        registry.add_adapter(Arc::from(NetcoredbgDebugAdapter::default()));
 
         #[cfg(any(test, feature = "test-support"))]
         {
