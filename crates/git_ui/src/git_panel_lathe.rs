@@ -13,6 +13,7 @@
 //! module.
 
 use super::*;
+use futures::channel::oneshot;
 
 /// One rendered row in the Explorer's flat row list. Headers are interleaved
 /// with their section's entries, indexed back into `explorer_entries`.

@@ -1,4 +1,3 @@
-mod agent_notification;
 mod end_trial_upsell;
 mod hold_for_default;
 mod mention_crease;
@@ -9,7 +8,6 @@ mod session_notice;
 mod terminal_tool_header;
 mod undo_reject_toast;
 
-pub use agent_notification::*;
 pub use end_trial_upsell::*;
 pub use hold_for_default::*;
 pub use language_model_selector::{
