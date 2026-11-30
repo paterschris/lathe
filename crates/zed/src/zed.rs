@@ -6399,6 +6399,7 @@ mod tests {
                 "encoding_selector",
                 "extension",
                 "feedback",
+                "file",
                 "file_finder",
                 "git",
                 "git_activity_panel",

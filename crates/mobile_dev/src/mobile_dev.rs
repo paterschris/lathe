@@ -692,7 +692,9 @@ impl MobileDevPanel {
     }
 
     fn spawn_apple_toolchain_detection(cx: &mut Context<Self>) -> Task<()> {
-        if !cfg!(target_os = "macos") {
+        // Detection runs `xcode-select` and `xcodebuild` as async child processes,
+        // whose reaper thread breaks the deterministic scheduler in app tests.
+        if !cfg!(target_os = "macos") || cx.is_test() {
             return Task::ready(());
         }
         cx.spawn(async move |this, cx| {

@@ -1035,6 +1035,9 @@ mod tests {
                     (32..40, function_highlight),
                     (51..57, type_highlight),
                     (60..66, type_highlight),
+                    // Lathe colors `=>` by closure depth (`function.closure.depth_N`),
+                    // which falls back to `function` in this theme.
+                    (67..69, function_highlight),
                 ],
                 "{} highlights should exclude annotation whitespace and the arrow body",
                 language.name()

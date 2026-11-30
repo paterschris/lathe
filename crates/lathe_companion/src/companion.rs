@@ -125,7 +125,6 @@ impl Global for GlobalCompanion {}
 impl EventEmitter<CompanionEvent> for Companion {}
 
 pub(crate) fn init(cx: &mut App) {
-    prefetch_computer_name(cx);
     let channel = ReleaseChannel::try_global(cx).unwrap_or(ReleaseChannel::Dev);
     let companion = cx.new(|cx| {
         let mut companion = Companion::new(channel, load_devices(channel, cx));
@@ -281,6 +280,11 @@ impl Companion {
             return;
         }
 
+        // Only when enabled: the name is only needed for pairing, and spawning a
+        // process on every launch would also break deterministic app tests.
+        if COMPUTER_NAME.get().is_none() {
+            prefetch_computer_name(cx);
+        }
         self.set_status(ConnectionStatus::Connecting, cx);
         let channel = self.channel;
         self._start = Some(cx.spawn(async move |this, cx| {
