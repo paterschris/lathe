@@ -776,7 +776,8 @@ impl AutoUpdater {
             let prefer_appimage = asset == "zed" && util::running_appimage().is_some();
             let ping = lathe_update::UpdatePing {
                 installation_id: client.telemetry().installation_id(),
-                metrics_enabled: client.telemetry().metrics_enabled(),
+                metrics_enabled: client.telemetry().metrics_enabled()
+                    && !client::telemetry::Telemetry::lathe_usage_pings_disabled(),
                 version: this.read_with(cx, |this, _| this.current_version.to_string()),
                 channel: release_channel,
                 os: os.to_owned(),

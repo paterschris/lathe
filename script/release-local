@@ -147,9 +147,10 @@ echo "  bundle, signature and notarization ok"
 # ZED_STATELESS skips the single-instance check: the instance port is per
 # channel, not per data dir, so an installed Lathe of the same channel that's
 # already open would otherwise take the workspace and this copy would exit.
+# LATHE_NO_USAGE_PING keeps this throwaway launch out of the install counts.
 launch_dir=$(mktemp -d)
 echo "release smoke test" > "$launch_dir/README.md"
-ZED_STATELESS=1 "$app/Contents/MacOS/zed" --user-data-dir "$launch_dir/data" "$launch_dir" \
+LATHE_NO_USAGE_PING=1 ZED_STATELESS=1 "$app/Contents/MacOS/zed" --user-data-dir "$launch_dir/data" "$launch_dir" \
     >"$launch_dir/stdout" 2>"$launch_dir/stderr" &
 launch_pid=$!
 sleep 8

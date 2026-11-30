@@ -819,7 +819,9 @@ impl ExtensionStore {
         let install_hash = self
             .telemetry
             .as_ref()
-            .filter(|telemetry| telemetry.metrics_enabled())
+            .filter(|telemetry| {
+                telemetry.metrics_enabled() && !Telemetry::lathe_usage_pings_disabled()
+            })
             .and_then(|telemetry| telemetry.installation_id())
             .filter(|installation_id| !installation_id.is_empty())
             .map(|installation_id| registry::install_hash(&installation_id));

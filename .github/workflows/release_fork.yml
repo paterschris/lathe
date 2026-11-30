@@ -245,6 +245,9 @@ jobs:
         # `open -n -a` triggered AppKit's automatic termination on the
         # headless runner; direct binary invocation keeps the process
         # observable by pgrep.
+        env:
+          # Keep the runner's fresh install out of Lathe's install counts.
+          LATHE_NO_USAGE_PING: "1"
         run: |
           # Strip quarantine so Gatekeeper doesn't block on first launch in
           # the sandboxed runner home.

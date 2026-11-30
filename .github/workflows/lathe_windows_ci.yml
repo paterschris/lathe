@@ -249,6 +249,8 @@ jobs:
           # "could not find zed-cli" on real Windows installs: the cli
           # --version check above only exercises the cli->editor direction.
           # Runners have an interactive desktop and D3D falls back to WARP.
+          # Keep the runner's fresh install out of Lathe's install counts.
+          $env:LATHE_NO_USAGE_PING = '1'
           $editor = Start-Process -FilePath $editorExe -PassThru
           Start-Sleep -Seconds 15
           if ($editor.HasExited) {

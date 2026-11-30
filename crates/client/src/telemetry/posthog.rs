@@ -73,6 +73,9 @@ fn batch(body: &EventRequestBody) -> Option<Value> {
 }
 
 pub(super) fn build_request(body: &EventRequestBody) -> Result<Option<Request<AsyncBody>>> {
+    if super::Telemetry::lathe_usage_pings_disabled() {
+        return Ok(None);
+    }
     let Some(batch) = batch(body) else {
         return Ok(None);
     };

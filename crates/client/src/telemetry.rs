@@ -406,6 +406,13 @@ impl Telemetry {
         self.state.lock().settings.metrics
     }
 
+    /// Whether this launch must stay out of Lathe's install counts. A stateless
+    /// launch keeps its installation ID in memory, so every run would look like
+    /// a new install; release smoke tests set `LATHE_NO_USAGE_PING` for the same reason.
+    pub fn lathe_usage_pings_disabled() -> bool {
+        *zed_env_vars::LATHE_NO_USAGE_PING || *zed_env_vars::ZED_STATELESS
+    }
+
     pub fn diagnostics_enabled(self: &Arc<Self>) -> bool {
         self.state.lock().settings.diagnostics
     }
