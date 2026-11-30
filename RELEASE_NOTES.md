@@ -2,6 +2,38 @@
 
 Most recent releases first. Beta releases (`-beta` suffix) ship as GitHub pre-releases and typically batch new features ahead of a stable cut.
 
+## v1.26.0-beta - 2026-11-30
+
+Synced with upstream Zed again. 226 commits, so this one's mostly theirs: a lot of performance work, a pile of dev container fixes, and a few agent features.
+
+### Agent
+
+- **Thread-only picks.** In the Zed Agent's model, profile or thinking effort picker, `cmd-enter` (`ctrl-enter` on Linux and Windows) or cmd/ctrl-click changes just the current thread and leaves your defaults alone. A dot next to the selectors marks the thread; click it to reset or save as default.
+- External agents keep Lathe's behavior: `cmd-enter` in their model picker still toggles the default model.
+- Ultrafast response speed for supported OpenAI models, Extra High thinking effort, and thinking levels for Ollama.
+- ACP agents can show markdown plans and subagents. Terminal output from ACP agents no longer comes out misaligned.
+- Global skills from the remote machine show up in remote projects.
+- The thread switcher takes arrow keys and `ctrl-n`/`ctrl-p`.
+
+### Dev containers
+
+- `runServices` now starts the primary `service` too, even when it isn't in the list. That's what the spec says it should do.
+- `readonly` mounts are respected. Restarts run `initializeCommand` again. `${localEnv:...}` resolves instead of coming out empty.
+- Fixes for SELinux, Podman uploads, containers without `CAP_CHOWN`, and Python debugging inside a container.
+
+### Faster
+
+Projects scan faster when they open. Big multibuffers (project search, Uncommitted Changes) stay responsive. Lots of cursors, lots of filesystem churn, streaming agent responses, terminal rendering: all cheaper now. Input latency on macOS 14+ is lower too.
+
+### Everything else
+
+- The commit editor has a model picker for generating commit messages.
+- `editor: fold at current indentation level`.
+- Project search can start from the active file's directory.
+- Vim's `*` and `#` work like Neovim's now.
+- The project panel hides the chevron on empty folders.
+- Plus a long list of small fixes. TS/TSX highlighting, regex replace dropping `$1`, pinned tabs closing, `.env` values showing over SSH, and more.
+
 ## v1.25.0-beta - 2026-11-30
 
 .NET debugging, VS Code's file compare commands, and attaching to a container that's already running.
