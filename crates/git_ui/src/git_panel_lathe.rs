@@ -1373,6 +1373,23 @@ impl super::GitPanel {
                 });
             }
 
+            if is_head && !is_remote {
+                let name = branch_name.clone();
+                let repo = repo.clone();
+                let workspace = workspace.clone();
+                menu = menu.entry("Rename…", None, move |window, cx| {
+                    let name = name.to_string();
+                    let repo = repo.clone();
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            workspace.toggle_modal(window, cx, |window, cx| {
+                                crate::RenameBranchModal::new(name, repo, window, cx)
+                            });
+                        })
+                        .ok();
+                });
+            }
+
             let can_merge_or_rebase = !is_head && current_branch_name.is_some();
             if can_merge_or_rebase {
                 let current = current_branch_name.clone().unwrap_or_default();

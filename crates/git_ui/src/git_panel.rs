@@ -15300,6 +15300,97 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_explorer_context_menu_renames_current_branch(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/project"),
+            json!({ ".git": {}, "tracked": "tracked\n" }),
+        )
+        .await;
+        fs.insert_branches(path!("/project/.git").as_ref(), &["main", "feature"]);
+        fs.set_branch_name(path!("/project/.git").as_ref(), Some("main"));
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        let panel = workspace.update_in(cx, GitPanel::new);
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.open_panel::<GitPanel>(window, cx);
+        });
+        panel.update_in(cx, |panel, window, cx| {
+            panel.set_active_tab(GitPanelTab::Explorer, window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+
+        let modifiers = gpui::Modifiers::default();
+        let feature_row = cx
+            .debug_bounds("git-explorer-row-feature")
+            .expect("feature branch row should render in the Explorer");
+        cx.simulate_mouse_down(feature_row.center(), MouseButton::Right, modifiers);
+        cx.simulate_mouse_up(feature_row.center(), MouseButton::Right, modifiers);
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("MENU_ITEM-Checkout").is_some(),
+            "right-clicking a branch should open its context menu"
+        );
+        assert!(
+            cx.debug_bounds("MENU_ITEM-Rename…").is_none(),
+            "only the current branch should offer Rename"
+        );
+        cx.dispatch_action(menu::Cancel);
+        cx.run_until_parked();
+
+        let main_row = cx
+            .debug_bounds("git-explorer-row-main")
+            .expect("main branch row should render in the Explorer");
+        cx.simulate_mouse_down(main_row.center(), MouseButton::Right, modifiers);
+        cx.simulate_mouse_up(main_row.center(), MouseButton::Right, modifiers);
+        cx.run_until_parked();
+        let rename_item = cx
+            .debug_bounds("MENU_ITEM-Rename…")
+            .expect("the current branch's context menu should offer Rename");
+        cx.simulate_click(rename_item.center(), modifiers);
+        cx.run_until_parked();
+
+        let modal = workspace
+            .read_with(cx, |workspace, cx| {
+                workspace.active_modal::<crate::RenameBranchModal>(cx)
+            })
+            .expect("choosing Rename should open the rename modal");
+        modal.update_in(cx, |modal, window, cx| {
+            modal.editor.update(cx, |editor, cx| {
+                editor.set_text("trunk", window, cx);
+            });
+            modal.confirm(&menu::Confirm, window, cx);
+        });
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("git-explorer-row-trunk").is_some(),
+            "the Explorer should list the branch under its new name"
+        );
+        assert!(
+            cx.debug_bounds("git-explorer-row-main").is_none(),
+            "the old branch name should be gone from the Explorer"
+        );
+        let head_branch = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .and_then(|repo| repo.read(cx).branch.as_ref().map(|b| b.name().to_string()))
+        });
+        assert_eq!(head_branch.as_deref(), Some("trunk"));
+    }
+
+    #[gpui::test]
     async fn test_auto_fetch(cx: &mut TestAppContext) {
         use collections::HashSet;
         use project::trusted_worktrees::{DbTrustedPaths, PathTrust, TrustedWorktrees};
