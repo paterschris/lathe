@@ -4,7 +4,7 @@ Most recent releases first. Beta releases (`-beta` suffix) ship as GitHub pre-re
 
 ## v1.26.0-beta - 2026-11-30
 
-Synced with upstream Zed again. 226 commits, so this one's mostly theirs: a lot of performance work, a pile of dev container fixes, and a few agent features.
+Synced with upstream Zed again. 237 commits, so this one's mostly theirs: a lot of performance work, a pile of dev container fixes, and a few agent features.
 
 ### Agent
 
@@ -14,6 +14,7 @@ Synced with upstream Zed again. 226 commits, so this one's mostly theirs: a lot 
 - ACP agents can show markdown plans and subagents. Terminal output from ACP agents no longer comes out misaligned.
 - Global skills from the remote machine show up in remote projects.
 - The thread switcher takes arrow keys and `ctrl-n`/`ctrl-p`.
+- Alerts when an agent or terminal thread finishes in the background (or needs your OK) are native OS notifications now, not Lathe's own popup windows. The `notify_when_agent_waiting` values `primary_screen` and `all_screens` both just mean `always` now.
 
 ### Dev containers
 
@@ -28,6 +29,10 @@ Projects scan faster when they open. Big multibuffers (project search, Uncommitt
 ### Everything else
 
 - The commit editor has a model picker for generating commit messages.
+- The Git panel's file diff shows the staged or unstaged side, matching which list you clicked in. Before it always showed the uncommitted diff.
+- Git stops calling every failure "dubious ownership."
+- If a newer Lathe has already migrated your database, an older one now tells you so instead of failing to open a window.
+- Settings profiles with Live Preview only apply once you confirm.
 - `editor: fold at current indentation level`.
 - Project search can start from the active file's directory.
 - Vim's `*` and `#` work like Neovim's now.
