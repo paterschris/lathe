@@ -7559,6 +7559,32 @@ impl Editor {
         });
     }
 
+    pub(crate) fn insert_text_at_drop(
+        &mut self,
+        target: DisplayPoint,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let display_map = self.display_map.update(cx, |map, cx| map.snapshot(cx));
+        let insert_point = display_map
+            .clip_point(target, Bias::Left)
+            .to_point(&display_map);
+        let buffer = display_map.buffer_snapshot();
+        let insert_anchor = buffer.anchor_before(insert_point);
+        // Right-biased, so it lands after the inserted text and the cursor follows the link.
+        let cursor_anchor = buffer.anchor_after(insert_point);
+        self.transact(window, cx, |this, window, cx| {
+            this.buffer.update(cx, |buffer, cx| {
+                buffer.edit([(insert_anchor..insert_anchor, text)], None, cx);
+            });
+            this.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_anchor_ranges([cursor_anchor..cursor_anchor]);
+            });
+        });
+        window.focus(&self.focus_handle, cx);
+    }
+
     pub fn clear_selection_drag_state(&mut self) {
         self.selection_drag_state = SelectionDragState::None;
     }

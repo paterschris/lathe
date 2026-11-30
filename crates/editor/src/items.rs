@@ -14,8 +14,9 @@ use fs::MTime;
 use futures::{channel::oneshot, future::try_join_all};
 use git::status::GitSummary;
 use gpui::{
-    AnyElement, App, AsyncWindowContext, Context, Entity, EntityId, EventEmitter, Font,
-    IntoElement, ParentElement, Pixels, SharedString, Styled, Task, WeakEntity, Window, point,
+    AnyElement, App, AsyncWindowContext, Context, Entity, EntityId, EventEmitter, ExternalPaths,
+    Font, IntoElement, ParentElement, Pixels, SharedString, Styled, Task, WeakEntity, Window,
+    point,
 };
 use language::{
     Bias, Buffer, BufferRow, CharKind, CharScopeContext, HighlightedText, LocalFile, PLAIN_TEXT,
@@ -63,7 +64,7 @@ use workspace::{
     },
 };
 use workspace::{
-    Pane, TabBarSettings, WorkspaceSettings,
+    DraggedSelection, Pane, TabBarSettings, WorkspaceSettings,
     item::{FollowEvent, ProjectItemKind},
     searchable::SearchOptions,
 };
@@ -727,6 +728,45 @@ impl Item for Editor {
 
     fn telemetry_event_text(&self) -> Option<&'static str> {
         None
+    }
+
+    fn handle_drop(
+        &self,
+        active_pane: &Pane,
+        dropped: &dyn Any,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        if !window.modifiers().shift || self.read_only(cx) {
+            return false;
+        }
+        let Some(position_map) = self.last_position_map.clone() else {
+            return false;
+        };
+        let mouse_position = window.mouse_position();
+        if !position_map.text_hitbox.bounds.contains(&mouse_position) {
+            return false;
+        }
+        // This editor is mid-update here, so the edit has to go through its handle once the
+        // drop finishes. The pane only offers drops to its active item, which is this editor.
+        let Some(editor) = active_pane
+            .active_item()
+            .and_then(|item| item.downcast::<Editor>())
+        else {
+            return false;
+        };
+        let Some(links) = self.markdown_links_for_drop(dropped, cx) else {
+            return false;
+        };
+        let target = position_map
+            .point_for_position(mouse_position)
+            .nearest_valid;
+        window.defer(cx, move |window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.insert_text_at_drop(target, &links, window, cx);
+            });
+        });
+        true
     }
 
     fn tab_content_text(&self, detail: usize, cx: &App) -> SharedString {
@@ -2604,6 +2644,183 @@ pub(crate) fn handle_lsp_show_document(
     })
 }
 
+const MARKDOWN_IMAGE_EXTENSIONS: &[&str] = &[
+    "apng", "avif", "bmp", "gif", "ico", "jpeg", "jpg", "png", "svg", "webp",
+];
+
+impl Editor {
+    /// Builds relative Markdown links (`[name](../path.md)`) for files dropped onto a Markdown
+    /// buffer, written so they resolve when the file is rendered on GitHub.
+    fn markdown_links_for_drop(&self, dropped: &dyn Any, cx: &App) -> Option<String> {
+        let buffer = self.buffer.read(cx).as_singleton()?;
+        let buffer = buffer.read(cx);
+        if buffer.language()?.name() != "Markdown" {
+            return None;
+        }
+        let project = self.project.as_ref()?.read(cx);
+        let file = File::from_dyn(buffer.file());
+
+        let links = if project.is_local() {
+            let from_directory = match file {
+                Some(file) => project
+                    .absolute_path(
+                        &ProjectPath {
+                            worktree_id: file.worktree_id(cx),
+                            path: file.path.clone(),
+                        },
+                        cx,
+                    )?
+                    .parent()?
+                    .to_path_buf(),
+                None => project
+                    .visible_worktrees(cx)
+                    .next()?
+                    .read(cx)
+                    .abs_path()
+                    .to_path_buf(),
+            };
+            let targets = if let Some(paths) = dropped.downcast_ref::<ExternalPaths>() {
+                paths.paths().to_vec()
+            } else if let Some(selection) = dropped.downcast_ref::<DraggedSelection>() {
+                selection
+                    .items()
+                    .filter_map(|entry| {
+                        let project_path = project.path_for_entry(entry.entry_id, cx)?;
+                        project.absolute_path(&project_path, cx)
+                    })
+                    .collect()
+            } else {
+                return None;
+            };
+            let from_components = absolute_path_components(&from_directory);
+            targets
+                .iter()
+                .filter_map(|target| {
+                    let target_components = absolute_path_components(target);
+                    // Paths on different Windows drives have no relative form.
+                    if target_components.first() != from_components.first() {
+                        return None;
+                    }
+                    markdown_link_for_drop(&from_components, &target_components)
+                })
+                .collect::<Vec<_>>()
+        } else {
+            // A remote host's path style may not match this machine's, so stay inside the
+            // buffer's worktree, where every path is a separator-agnostic `RelPath`.
+            let selection = dropped.downcast_ref::<DraggedSelection>()?;
+            let file = file?;
+            let worktree_id = file.worktree_id(cx);
+            let from_components = file
+                .path
+                .parent()?
+                .components()
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            selection
+                .items()
+                .filter(|entry| entry.worktree_id == worktree_id)
+                .filter_map(|entry| {
+                    let project_path = project.path_for_entry(entry.entry_id, cx)?;
+                    let target_components = project_path
+                        .path
+                        .components()
+                        .map(str::to_string)
+                        .collect::<Vec<_>>();
+                    markdown_link_for_drop(&from_components, &target_components)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        if links.is_empty() {
+            None
+        } else {
+            Some(links.join("\n"))
+        }
+    }
+}
+
+fn absolute_path_components(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// `from_directory` and `target` must be component lists rooted at the same place.
+fn markdown_link_for_drop(from_directory: &[String], target: &[String]) -> Option<String> {
+    let file_name = target.last()?;
+    let common_length = from_directory
+        .iter()
+        .zip(target)
+        .take_while(|(from, to)| from == to)
+        .count();
+    let destination_components =
+        std::iter::repeat_n(Cow::Borrowed(".."), from_directory.len() - common_length)
+            .chain(
+                target[common_length..]
+                    .iter()
+                    .map(|component| encode_markdown_link_component(component)),
+            )
+            .collect::<Vec<_>>();
+    let destination = if destination_components.is_empty() {
+        ".".to_string()
+    } else {
+        destination_components.join("/")
+    };
+
+    let (stem, extension) = match file_name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, Some(extension)),
+        _ => (file_name.as_str(), None),
+    };
+    let is_image = extension.is_some_and(|extension| {
+        MARKDOWN_IMAGE_EXTENSIONS
+            .iter()
+            .any(|image_extension| extension.eq_ignore_ascii_case(image_extension))
+    });
+    let image_marker = if is_image { "!" } else { "" };
+    let label = escape_markdown_link_label(stem);
+    Some(format!("{image_marker}[{label}]({destination})"))
+}
+
+fn encode_markdown_link_component(component: &str) -> Cow<'_, str> {
+    // Spaces and parentheses would end or break the link destination, and `#`/`?` would be read
+    // as a fragment or query, so GitHub needs them percent-encoded.
+    fn needs_encoding(character: char) -> bool {
+        character.is_control()
+            || character.is_whitespace()
+            || matches!(
+                character,
+                '%' | '(' | ')' | '<' | '>' | '#' | '?' | '[' | ']' | '\\' | '"' | '`'
+            )
+    }
+
+    if !component.chars().any(needs_encoding) {
+        return Cow::Borrowed(component);
+    }
+    let mut encoded = String::with_capacity(component.len() + 8);
+    for character in component.chars() {
+        if needs_encoding(character) {
+            let mut utf8 = [0; 4];
+            for byte in character.encode_utf8(&mut utf8).bytes() {
+                encoded.push_str(&format!("%{byte:02X}"));
+            }
+        } else {
+            encoded.push(character);
+        }
+    }
+    Cow::Owned(encoded)
+}
+
+fn escape_markdown_link_label(label: &str) -> String {
+    let mut escaped = String::with_capacity(label.len());
+    for character in label.chars() {
+        if matches!(character, '\\' | '[' | ']') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
+}
+
 #[cfg(test)]
 mod tests {
     use crate::editor_tests::init_test;
@@ -2649,6 +2866,37 @@ mod tests {
             multibuffer_editor.toggle_read_only(window, cx);
             assert_eq!(multibuffer.read(cx).capability(), Capability::ReadWrite);
         });
+    }
+
+    #[test]
+    fn test_markdown_link_for_drop() {
+        fn components(path: &str) -> Vec<String> {
+            path.split('/').map(str::to_string).collect()
+        }
+        let link = |from: &str, to: &str| {
+            markdown_link_for_drop(&components(from), &components(to)).unwrap_or_default()
+        };
+
+        assert_eq!(
+            link("/repo/docs", "/repo/docs/setup.md"),
+            "[setup](setup.md)"
+        );
+        assert_eq!(
+            link("/repo/docs/guides", "/repo/README.md"),
+            "[README](../../README.md)"
+        );
+        assert_eq!(
+            link("/repo", "/repo/assets/logo.PNG"),
+            "![logo](assets/logo.PNG)"
+        );
+        assert_eq!(
+            link("/repo", "/repo/my notes (draft)#2.md"),
+            "[my notes (draft)#2](my%20notes%20%28draft%29%232.md)"
+        );
+        assert_eq!(link("/repo", "/repo/[wip].md"), r"[\[wip\]](%5Bwip%5D.md)");
+        assert_eq!(link("/repo", "/repo/.github"), "[.github](.github)");
+        assert_eq!(link("/repo/docs", "/repo/docs"), "[docs](.)");
+        assert_eq!(link("/repo/docs", "/other/a.md"), "[a](../../other/a.md)");
     }
 
     #[gpui::test]
