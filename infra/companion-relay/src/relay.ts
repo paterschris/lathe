@@ -548,7 +548,16 @@ export class Relay {
       .filter((device) => !device.push_kinds || device.push_kinds.includes(kind))
       // A connected app already shows the update.
       .filter((device) => !online.has(device.device_id));
-    const allowed = await Promise.all(candidates.map((device) => this.entitlements.allows(device.device_id)));
+    // One device whose check fails (RevenueCat or KV) is left out, not every
+    // device: a throw here used to drop the whole push.
+    const allowed = await Promise.all(
+      candidates.map((device) =>
+        this.entitlements.allows(device.device_id).catch((error) => {
+          console.error(`companion relay: subscription check for ${device.device_id} failed`, error);
+          return false;
+        }),
+      ),
+    );
     const devices = candidates.filter((_, index) => allowed[index]);
     if (devices.length === 0) return;
 

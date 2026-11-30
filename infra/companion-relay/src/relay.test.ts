@@ -532,6 +532,11 @@ describe("subscription gate", () => {
       return JSON.parse(entry.value);
     }
     async put(key: string, value: string, options?: { expirationTtl?: number }) {
+      // As Workers KV does.
+      const ttl = options?.expirationTtl;
+      if (ttl !== undefined && !(ttl >= -2147483648 && ttl <= 2147483647)) {
+        throw new TypeError("Value out of range. Must be between -2147483648 and 2147483647 (inclusive).");
+      }
       this.data.set(key, { value, expiresAt: options?.expirationTtl ? now + options.expirationTtl * 1000 : undefined });
     }
     async delete(key: string) {
@@ -590,6 +595,38 @@ describe("subscription gate", () => {
     await say(socket, { type: "auth", signature: await (await identity()).sign(nonceOf(socket)) });
     expect(socket.closed?.code).toBe(CLOSE_UNAUTHORIZED);
     expect(revenueCatCalls).toEqual([]);
+  });
+
+  it("lets in a lifetime grant that expires generations from now", async () => {
+    const desktopSocket = await connectDesktop();
+    const phone = await pairPhone(desktopSocket);
+    subscriptions.set(phone.id, "2226-01-01T00:00:00Z");
+    expect((await connectPhone(phone)).types()).toContain("auth_ok");
+    expect(kv.data.has(`last:${phone.id}`)).toBe(true);
+  });
+
+  it("still pushes to the other devices when one device's check fails", async () => {
+    const desktopSocket = await connectDesktop();
+    const good = await pairPhone(desktopSocket);
+    const broken = await pairPhone(desktopSocket);
+    for (const phone of [good, broken]) {
+      subscriptions.set(phone.id, inHours(24));
+      const socket = await connectPhone(phone);
+      await say(socket, { type: "register_push", expo_push_token: `ExponentPushToken[${phone.id}]` });
+      disconnect(socket);
+    }
+    // Both are cached now; drop the cache and make one device's lookup throw.
+    kv.data.clear();
+    const realGet = kv.get.bind(kv);
+    kv.get = async (key: string) => {
+      if (key.endsWith(broken.id)) throw new Error("KV is having a bad day");
+      return realGet(key);
+    };
+    fetcher.mockClear();
+    await say(desktopSocket, { type: "push", kind: "finished", thread_id: "t1" });
+    const pushCall = fetcher.mock.calls.find(([url]) => !String(url).startsWith(REVENUECAT));
+    expect(pushCall).toBeDefined();
+    expect(JSON.parse(pushCall![1].body).map((message: { to: string }) => message.to)).toEqual([`ExponentPushToken[${good.id}]`]);
   });
 
   it("treats a missing expiry as lifetime access", async () => {

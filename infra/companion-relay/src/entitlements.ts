@@ -17,6 +17,11 @@ const CACHE_MS = 60 * 60 * 1000;
 export const OUTAGE_GRACE_MS = 24 * 60 * 60 * 1000;
 // KV rejects expirations less than a minute away.
 const MIN_KV_TTL_SECONDS = 60;
+// KV takes an expiry up to a 32-bit second count (about 68 years) and throws
+// past it, which a lifetime promotional grant from the RevenueCat dashboard
+// (expiring in the 2100s) reached. The outage record only matters for a day
+// after the subscription ends, so a year is plenty; it's rewritten on renewal.
+const MAX_KV_TTL_SECONDS = 365 * 24 * 60 * 60;
 const MAX_DESKTOPS_PER_DEVICE = 50;
 
 export interface Kv {
@@ -136,7 +141,10 @@ export class Entitlements {
     if (last?.until !== until) {
       writes.push(
         kv.put(`last:${deviceId}`, JSON.stringify({ until } satisfies ActiveRecord), {
-          expirationTtl: until === null ? undefined : Math.max(MIN_KV_TTL_SECONDS, Math.floor((until + OUTAGE_GRACE_MS - now) / 1000)),
+          expirationTtl:
+            until === null
+              ? undefined
+              : Math.min(MAX_KV_TTL_SECONDS, Math.max(MIN_KV_TTL_SECONDS, Math.floor((until + OUTAGE_GRACE_MS - now) / 1000))),
         }),
       );
     }
