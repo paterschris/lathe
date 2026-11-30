@@ -34,6 +34,9 @@ pub struct FileDiffView {
     editor: Entity<SplittableEditor>,
     old_buffer: Entity<Buffer>,
     new_buffer: Entity<Buffer>,
+    /// Lathe: names the left side when it isn't a project file, such as the
+    /// saved copy in "Compare Active File with Saved".
+    old_label: Option<SharedString>,
     buffer_changes_tx: watch::Sender<()>,
     _recalculate_diff_task: Task<Result<()>>,
 }
@@ -182,6 +185,7 @@ impl FileDiffView {
             buffer_changes_tx,
             old_buffer,
             new_buffer,
+            old_label: None,
             _recalculate_diff_task: cx.spawn(async move |this, cx| {
                 while buffer_changes_rx.recv().await.is_ok() {
                     loop {
@@ -216,6 +220,33 @@ impl FileDiffView {
                 Ok(())
             }),
         }
+    }
+}
+
+impl FileDiffView {
+    pub fn old_buffer(&self) -> &Entity<Buffer> {
+        &self.old_buffer
+    }
+
+    pub fn new_buffer(&self) -> &Entity<Buffer> {
+        &self.new_buffer
+    }
+
+    pub fn set_old_label(&mut self, label: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let label = label.into();
+        let new_path = self
+            .new_buffer
+            .read(cx)
+            .file()
+            .map(|file| file.full_path(cx).compact().to_string_lossy().into_owned())
+            .unwrap_or_else(|| MultiBuffer::DEFAULT_TITLE.into());
+        self.editor.update(cx, |editor, cx| {
+            editor.rhs_editor().update(cx, |editor, _| {
+                editor.set_breadcrumb_header(format!("{label} ↔ {new_path}"));
+            });
+        });
+        self.old_label = Some(label);
+        cx.notify();
     }
 }
 
@@ -282,7 +313,11 @@ impl Item for FileDiffView {
                 })
                 .unwrap_or_else(|| MultiBuffer::DEFAULT_TITLE.into())
         };
-        let old_filename = title_text(&self.old_buffer);
+        let old_filename = self
+            .old_label
+            .as_ref()
+            .map(|label| label.to_string())
+            .unwrap_or_else(|| title_text(&self.old_buffer));
         let new_filename = title_text(&self.new_buffer);
 
         format!("{old_filename} ↔ {new_filename}").into()
@@ -296,7 +331,11 @@ impl Item for FileDiffView {
                 .map(|file| file.full_path(cx).compact().to_string_lossy().into_owned())
                 .unwrap_or_else(|| MultiBuffer::DEFAULT_TITLE.into())
         };
-        let old_path = path(&self.old_buffer);
+        let old_path = self
+            .old_label
+            .as_ref()
+            .map(|label| label.to_string())
+            .unwrap_or_else(|| path(&self.old_buffer));
         let new_path = path(&self.new_buffer);
 
         Some(format!("{old_path} ↔ {new_path}").into())

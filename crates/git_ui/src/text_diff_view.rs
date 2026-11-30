@@ -102,8 +102,52 @@ impl TextDiffView {
             }
         });
 
+        Some(Self::open_range(
+            diff_data.clipboard_text.clone(),
+            source_editor,
+            source_buffer,
+            expanded_selection_range,
+            false,
+            workspace,
+            window,
+            cx,
+        ))
+    }
+
+    /// Lathe: "Compare Active File with Clipboard" diffs the clipboard against
+    /// the whole file, whatever is selected, like VS Code does.
+    pub fn open_whole_buffer(
+        clipboard_text: String,
+        source_editor: Entity<Editor>,
+        workspace: &Workspace,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Task<Result<Entity<Self>>>> {
+        let source_buffer = source_editor.read(cx).buffer().read(cx).as_singleton()?;
+        let full_range = Point::new(0, 0)..source_buffer.read(cx).max_point();
+        Some(Self::open_range(
+            clipboard_text,
+            source_editor,
+            source_buffer,
+            full_range,
+            true,
+            workspace,
+            window,
+            cx,
+        ))
+    }
+
+    fn open_range(
+        mut clipboard_text: String,
+        source_editor: Entity<Editor>,
+        source_buffer: Entity<Buffer>,
+        expanded_selection_range: Range<Point>,
+        whole_buffer: bool,
+        workspace: &Workspace,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Entity<Self>>> {
         let source_buffer_snapshot = source_buffer.read(cx).snapshot();
-        let mut clipboard_text = diff_data.clipboard_text.clone();
 
         if !clipboard_text.ends_with("\n") {
             clipboard_text.push_str("\n");
@@ -128,7 +172,7 @@ impl TextDiffView {
 
         let expanded_selection_range =
             source_buffer_snapshot.anchor_range_outside(expanded_selection_range);
-        let task = window.spawn(cx, async move |cx| {
+        window.spawn(cx, async move |cx| {
             update_diff_buffer(&diff_buffer, &source_buffer, &clipboard_buffer, cx).await;
 
             workspace.update_in(cx, |workspace, window, cx| {
@@ -142,6 +186,7 @@ impl TextDiffView {
                         source_editor,
                         source_buffer,
                         source_range,
+                        whole_buffer,
                         diff_buffer,
                         project,
                         workspace_entity,
@@ -157,9 +202,7 @@ impl TextDiffView {
 
                 diff_view
             })
-        });
-
-        Some(task)
+        })
     }
 
     pub fn new(
@@ -167,6 +210,7 @@ impl TextDiffView {
         source_editor: Entity<Editor>,
         source_buffer: Entity<Buffer>,
         source_range: Range<Point>,
+        whole_buffer: bool,
         diff_buffer: Entity<BufferDiff>,
         project: Entity<Project>,
         workspace: Entity<Workspace>,
@@ -211,7 +255,11 @@ impl TextDiffView {
 
         let editor = source_editor.read(cx);
         let title = editor.buffer().read(cx).title(cx).to_string();
-        let selection_location_text = selection_location_text(editor, cx);
+        let selection_location_text = if whole_buffer {
+            None
+        } else {
+            selection_location_text(editor, cx)
+        };
         let selection_location_title = selection_location_text
             .as_ref()
             .map(|text| format!("{} @ {}", title, text))
@@ -487,6 +535,65 @@ mod tests {
                 });
             });
             theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_whole_buffer_diff_ignores_selection(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/test"), json!({ "text.txt": "one\ntwo\nthree\n" }))
+            .await;
+        let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/test/text.txt"), cx)
+            })
+            .await
+            .unwrap();
+        let editor = cx.new_window_entity(|window, cx| {
+            let mut editor = Editor::for_buffer(buffer, None, window, cx);
+            editor.change_selections(Default::default(), window, cx, |s| {
+                s.select_ranges([MultiBufferOffset(4)..MultiBufferOffset(7)])
+            });
+            editor
+        });
+
+        let diff_view = workspace
+            .update_in(cx, |workspace, window, cx| {
+                TextDiffView::open_whole_buffer(
+                    "ONE\ntwo\nTHREE\n".to_string(),
+                    editor,
+                    workspace,
+                    window,
+                    cx,
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        cx.executor().run_until_parked();
+
+        assert_state_with_diff(
+            &diff_view.read_with(cx, |diff_view, cx| {
+                diff_view.diff_editor.read(cx).rhs_editor().clone()
+            }),
+            cx,
+            &unindent(
+                "
+                - ONE
+                + ˇone
+                  two
+                - THREE
+                + three
+                ",
+            ),
+        );
+        diff_view.read_with(cx, |diff_view, cx| {
+            assert_eq!(diff_view.tab_content_text(0, cx), "Clipboard ↔ text.txt");
         });
     }
 
@@ -956,6 +1063,7 @@ mod tests {
                 editor,
                 buffer.clone(),
                 Point::new(0, 0)..Point::new(1, 0),
+                false,
                 diff_buffer.clone(),
                 project,
                 workspace,

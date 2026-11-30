@@ -154,6 +154,7 @@ pub struct ProjectPanel {
     folded_directory_drag_target: Option<FoldedDirectoryDragTarget>,
     drag_target_entry: Option<DragTarget>,
     marked_entries: Vec<SelectedEntry>,
+    compare_source: Option<SelectedEntry>,
     selection: Option<SelectedEntry>,
     context_menu: Option<DeployedContextMenu>,
     filename_editor: Entity<Editor>,
@@ -457,6 +458,14 @@ actions!(
         SelectPrevDirectory,
         /// Opens a diff view to compare two marked files.
         CompareMarkedFiles,
+        /// Remembers the selected file as the left side of a later
+        /// "Compare with Selected".
+        SelectForCompare,
+        /// Forgets the file picked with "Select for Compare".
+        DeselectForCompare,
+        /// Opens a diff view of the file picked with "Select for Compare"
+        /// against the selected file.
+        CompareWithSelected,
         /// Undoes the last file operation.
         Undo,
         /// Redoes the last undone file operation.
@@ -940,6 +949,7 @@ impl ProjectPanel {
                 folded_directory_drag_target: None,
                 drag_target_entry: None,
                 marked_entries: Default::default(),
+                compare_source: None,
                 selection: None,
                 context_menu: None,
                 filename_editor,
@@ -1212,6 +1222,17 @@ impl ProjectPanel {
                 && (cfg!(target_os = "windows")
                     || (settings.hide_root && visible_worktrees_count == 1));
             let should_show_compare = !is_dir && self.file_abs_paths_to_diff(cx).is_some();
+            let can_select_for_compare = !is_dir && is_local;
+            let is_compare_source = self
+                .compare_source
+                .is_some_and(|source| source.entry_id == entry.id);
+            let compare_with_selected_label = (can_select_for_compare && !is_compare_source)
+                .then(|| self.compare_source_abs_path(cx))
+                .flatten()
+                .and_then(|path| {
+                    path.file_name()
+                        .map(|name| format!("Compare with \"{}\"", name.to_string_lossy()))
+                });
 
             let (has_git_repo, has_history) = {
                 let project_path = project::ProjectPath {
@@ -1272,9 +1293,24 @@ impl ProjectPanel {
                             .when(is_foldable, |menu| {
                                 menu.action("Fold Directory", Box::new(FoldDirectory))
                             })
-                            .when(should_show_compare, |menu| {
+                            .when(can_select_for_compare || should_show_compare, |menu| {
                                 menu.separator()
-                                    .action("Compare Marked Files", Box::new(CompareMarkedFiles))
+                            })
+                            .when(can_select_for_compare, |menu| {
+                                if is_compare_source {
+                                    menu.action(
+                                        "Deselect for Compare",
+                                        Box::new(DeselectForCompare),
+                                    )
+                                } else {
+                                    menu.action("Select for Compare", Box::new(SelectForCompare))
+                                }
+                            })
+                            .when_some(compare_with_selected_label, |menu, label| {
+                                menu.action(label, Box::new(CompareWithSelected))
+                            })
+                            .when(should_show_compare, |menu| {
+                                menu.action("Compare Marked Files", Box::new(CompareMarkedFiles))
                             })
                             .when(!is_remote && !is_collab, |menu| {
                                 menu.separator().action("Refresh", Box::new(Refresh))
@@ -4250,6 +4286,66 @@ impl ProjectPanel {
         }
     }
 
+    fn selected_file_abs_path(&self, cx: &App) -> Option<PathBuf> {
+        let (worktree, entry) = self.selected_entry(cx)?;
+        entry.is_file().then(|| worktree.absolutize(&entry.path))
+    }
+
+    /// Resolved from the entry ID on each use, so the pick follows a rename
+    /// and stops applying once the file is deleted.
+    fn compare_source_abs_path(&self, cx: &App) -> Option<PathBuf> {
+        let source = self.compare_source?;
+        let worktree = self
+            .project
+            .read(cx)
+            .worktree_for_id(source.worktree_id, cx)?
+            .read(cx);
+        let entry = worktree.entry_for_id(source.entry_id)?;
+        entry.is_file().then(|| worktree.absolutize(&entry.path))
+    }
+
+    fn select_for_compare(&mut self, _: &SelectForCompare, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((worktree, entry)) = self.selected_entry(cx)
+            && entry.is_file()
+        {
+            self.compare_source = Some(SelectedEntry {
+                worktree_id: worktree.id(),
+                entry_id: entry.id,
+            });
+            cx.notify();
+        }
+    }
+
+    fn deselect_for_compare(
+        &mut self,
+        _: &DeselectForCompare,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.compare_source = None;
+        cx.notify();
+    }
+
+    fn compare_with_selected(
+        &mut self,
+        _: &CompareWithSelected,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source) = self.compare_source_abs_path(cx) else {
+            return;
+        };
+        let Some(target) = self.selected_file_abs_path(cx) else {
+            return;
+        };
+        if source == target {
+            return;
+        }
+        let workspace = self.workspace.clone();
+        FileDiffView::open(source, target, None, workspace.clone(), window, cx)
+            .detach_and_notify_err(workspace, window, cx);
+    }
+
     fn open_system(&mut self, _: &OpenWithSystem, _: &mut Window, cx: &mut Context<Self>) {
         if let Some((worktree, entry)) = self.selected_entry(cx) {
             let abs_path = worktree.absolutize(&entry.path);
@@ -6192,6 +6288,7 @@ impl ProjectPanel {
         };
 
         let is_marked = self.marked_entries.contains(&selection);
+        let is_compare_source = self.compare_source == Some(selection);
         let is_active = self
             .selection
             .is_some_and(|selection| selection.entry_id == entry_id);
@@ -6718,7 +6815,8 @@ impl ProjectPanel {
                     .when(
                         canonical_path.is_some()
                             || diagnostic_count.is_some()
-                            || git_indicator.is_some(),
+                            || git_indicator.is_some()
+                            || is_compare_source,
                         |this| {
                             let symlink_element = canonical_path.map(|path| {
                                 div()
@@ -6742,6 +6840,18 @@ impl ProjectPanel {
                                     .gap_1()
                                     .flex_none()
                                     .pr_3()
+                                    .when(is_compare_source, |this| {
+                                        this.child(
+                                            div()
+                                                .id("compare_source_icon")
+                                                .tooltip(Tooltip::text("Selected for Compare"))
+                                                .child(
+                                                    Icon::new(IconName::Diff)
+                                                        .size(IconSize::Small)
+                                                        .color(Color::Accent),
+                                                ),
+                                        )
+                                    })
                                     .when_some(diagnostic_count, |this, count| {
                                         this.when(count.error_count > 0, |this| {
                                             this.child(
@@ -7776,6 +7886,9 @@ impl Render for ProjectPanel {
                 .on_action(cx.listener(Self::fold_directory))
                 .on_action(cx.listener(Self::remove_from_project))
                 .on_action(cx.listener(Self::compare_marked_files))
+                .on_action(cx.listener(Self::select_for_compare))
+                .on_action(cx.listener(Self::deselect_for_compare))
+                .on_action(cx.listener(Self::compare_with_selected))
                 .on_action(cx.listener(Self::open_context_menu))
                 .when(!project.is_read_only(cx), |el| {
                     el.on_action(cx.listener(Self::new_file))

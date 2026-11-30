@@ -44,6 +44,7 @@ pub mod commit_context_menu;
 mod commit_modal;
 pub mod commit_tooltip;
 pub mod commit_view;
+pub mod compare_files;
 pub mod conflict_resolution;
 mod conflict_view;
 mod diff_multibuffer;
@@ -136,6 +137,7 @@ pub fn init(cx: &mut App) {
         // Repository dashboard now lives inline in the git panel's repos strip.
         repository_selector::register(workspace);
         git_picker::register(workspace);
+        compare_files::register(workspace);
         // PR panel + picker are registered from zed.rs (in the `pr_ui` crate).
 
         workspace.register_action(|workspace, _: &git::ResolveConflicts, window, cx| {

@@ -30,11 +30,11 @@ Roughly ordered by how far each one is from stock Zed. One caveat on the git ent
 6. [AI agent integration](docs/features.md#ai-agent-integration) - sign into several accounts, control approval levels, per-workspace thread history
 7. [Lathe Companion](docs/features.md#lathe-companion) - follow and answer your agents, terminals and pull requests from your phone ([iPhone](https://apps.apple.com/us/app/lathe-companion/id6825627989), [Android](https://play.google.com/store/apps/details?id=com.lathe.companion))
 8. [Theme and syntax highlighting](docs/features.md#theme-and-syntax-highlighting) - the default theme, plus a live customizer for all 200+ colors
-9. [Git additions](docs/features.md#git-additions) - explorer tab, branch tree, compare any two commits, graph context menus, multi-select, undo, Git Flow
+9. [Git additions](docs/features.md#git-additions) - explorer tab, branch tree, rename the current branch, compare any two commits, graph context menus, multi-select, undo, Git Flow
 10. [Jupyter notebooks](docs/features.md#jupyter-notebooks) - saving keeps your outputs, cells share one document, and the kernel picker finds your project's venv
 11. [Docks and panels](docs/features.md#docks-and-panels) - two panels per dock, drag panels to any dock, every panel allowed in the bottom dock
 12. [Terminal, windows, and workspaces](docs/features.md#terminal-windows-and-workspaces) - extra windows for editors and terminals, an awaiting-input indicator, workspace groups, per-window zoom
-13. [Editor additions](docs/features.md#editor-additions) - color swatches and a color picker, Search Everywhere, Open Recent File, project panel refresh
+13. [Editor additions](docs/features.md#editor-additions) - color swatches and a color picker, Search Everywhere, Open Recent File, [VS Code style file comparison](docs/features.md#compare-files), project panel refresh
 14. [AWS profiles](docs/features.md#aws-profiles) - a per-window profile selector
 15. [Separate data from Zed](docs/features.md#separate-data-from-zed) - Lathe's own settings and data folders, imported from Zed on first launch
 

@@ -14,11 +14,11 @@ Roughly ordered by how far each one is from stock Zed. One caveat on the git ent
 6. [AI agent integration](#ai-agent-integration) - sign into several accounts, control approval levels, per-workspace thread history
 7. [Lathe Companion](#lathe-companion) - follow and answer your agents, terminals and pull requests from your phone
 8. [Theme and syntax highlighting](#theme-and-syntax-highlighting) - the default theme, plus a live customizer for all 200+ colors
-9. [Git additions](#git-additions) - explorer tab, branch tree, compare any two commits, graph context menus, multi-select, undo, Git Flow
+9. [Git additions](#git-additions) - explorer tab, branch tree, rename the current branch, compare any two commits, graph context menus, multi-select, undo, Git Flow
 10. [Jupyter notebooks](#jupyter-notebooks) - saving keeps your outputs, cells share one document, and the kernel picker finds your project's venv
 11. [Docks and panels](#docks-and-panels) - two panels per dock, drag panels to any dock, every panel allowed in the bottom dock
 12. [Terminal, windows, and workspaces](#terminal-windows-and-workspaces) - extra windows for editors and terminals, an awaiting-input indicator, workspace groups, per-window zoom
-13. [Editor additions](#editor-additions) - color swatches and a color picker, Search Everywhere, Open Recent File, project panel refresh
+13. [Editor additions](#editor-additions) - color swatches and a color picker, Search Everywhere, Open Recent File, VS Code style file comparison, project panel refresh
 14. [AWS profiles](#aws-profiles) - a per-window profile selector
 15. [Separate data from Zed](#separate-data-from-zed) - Lathe's own settings and data folders, imported from Zed on first launch
 
@@ -37,6 +37,12 @@ The panel will also create Pixel phone, Pixel Tablet, and Pixel Fold AVDs withou
 Both toolchain sections report their own state, so you hear about a missing JDK or an unaccepted SDK license before a build fails instead of after. The action row follows whichever platform you're targeting: iOS gets **Boot simulator** and **Install pods**, Android swaps those out for **adb reverse** and builds against the emulator or device you've selected. Targets aren't exclusive either. An Android emulator and an iOS simulator can both be running, and both can take a build and deploy in the same pass. Physically connected devices show up in that same list, so live testing on real hardware doesn't mean leaving the editor either.
 
 ![Mobile Panel, Android](../assets/screenshots/mobile-panel-android.png)
+
+---
+
+## .NET debugging
+
+Open a C# file and start the debugger: Lathe lists a `dotnet run` entry for every app in your solution (one per launch profile), a `dotnet test` entry for every test project, and one for the test under your cursor. You don't have to write a `debug.json`. Launch profiles from `launchSettings.json` are applied the way `dotnet run` applies them (environment variables, URLs, arguments). Debugging a test starts the test host paused and attaches to it. Lathe downloads [netcoredbg](https://github.com/Samsung/netcoredbg) on first use, and `.vscode/launch.json` files with `coreclr` configurations work too. Details are in [docs/src/languages/csharp.md](src/languages/csharp.md#debugging).
 
 ---
 
@@ -225,7 +231,7 @@ Lathe adds a third **Explorer** tab to the git panel, next to upstream's Changes
 
 ### Branch and commit context menus
 
-Right-click a branch: checkout, **Branch from here**, copy branch name, merge into the current branch, rebase the current branch onto it, delete. Right-click a commit and you additionally get tag creation, cherry-pick onto the current branch, drop, revert, the three reset modes, rebase onto that commit, and copy of the full or short SHA. Menu labels name the branch they're about to act on instead of saying "the current branch", so a reset reads as **Reset main to here (hard, discard changes)** before you click it. Not after.
+Right-click a branch: checkout, **Branch from here**, copy branch name, merge into the current branch, rebase the current branch onto it, delete. Right-click the current branch in the Explorer and you get **Rename…** instead of checkout and delete; it renames the local branch only, so a branch already pushed keeps its old name on the remote. Right-click a commit and you additionally get tag creation, cherry-pick onto the current branch, drop, revert, the three reset modes, rebase onto that commit, and copy of the full or short SHA. Menu labels name the branch they're about to act on instead of saying "the current branch", so a reset reads as **Reset main to here (hard, discard changes)** before you click it. Not after.
 
 ![Lathe commit context menu with branch, tag, reset, and rebase actions](../assets/screenshots/commit-actions.png)
 
@@ -409,6 +415,25 @@ Hex, `0x` hex, `rgb()`, and `hsl()` values get a small swatch in front of them, 
 ### Open Recent File
 
 **Open Recent File** in the File menu and on the welcome page (`alt-cmd-shift-o` on macOS) reopens files you've had open recently, not just projects.
+
+### Compare files
+
+The same ways to compare files that VS Code has. Each one opens a diff tab. The split/unified buttons switch its layout, edits to the right side are live, and the diff updates as you type.
+
+From the command palette, with a file open:
+
+- **`file: compare active file with`** opens a file picker. Recent files show first, and typing searches the whole project. The last row, **Browse for a file outside the project…**, opens the system file dialog. The file you pick goes on the left and the active file on the right, scrolled to where your cursor was.
+- **`file: compare active file with clipboard`** (`cmd-k c` on macOS, `ctrl-k c` elsewhere) diffs the clipboard against the whole file, whatever is selected. For just the selection, upstream's `editor: diff clipboard with selection` is still there.
+- **`file: compare active file with saved`** (`cmd-k d` / `ctrl-k d`) diffs the copy on disk against your unsaved edits. When you save, the left side updates to the new saved copy.
+
+From the project panel's right-click menu:
+
+- **Select for Compare** on one file, then **Compare with "<name>"** on another. The first file goes on the left. The picked file shows a compare icon in its row until you right-click it and choose **Deselect for Compare**.
+- **Compare Marked Files** (upstream) still works when you've marked two files.
+
+`zed --diff old new` from a terminal (after `cli: install`) opens the same diff.
+
+Limits: comparing only works in local projects, not over SSH or collab, and "with saved" needs a file that's been saved at least once. VS Code's **Compare New Untitled Text Files** isn't here, because the left side of the diff view can't be edited.
 
 ### Project panel refresh
 

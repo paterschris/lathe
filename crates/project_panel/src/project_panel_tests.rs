@@ -11100,6 +11100,81 @@ async fn test_compare_selected_files(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_select_for_compare_then_compare_with_selected(cx: &mut gpui::TestAppContext) {
+    init_test_with_editor(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/root",
+        json!({
+            "file1.txt": "content of file1",
+            "dir1": {
+                "file2.txt": "content of file2"
+            }
+        }),
+    )
+    .await;
+
+    let project = Project::test(fs.clone(), ["/root".as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(cx, ProjectPanel::new);
+    cx.run_until_parked();
+
+    select_path(&panel, "root/file1.txt", cx);
+    panel.update_in(cx, |panel, window, cx| {
+        panel.compare_with_selected(&CompareWithSelected, window, cx);
+    });
+    cx.run_until_parked();
+    workspace.update_in(cx, |workspace, _, cx| {
+        assert!(
+            workspace.active_item(cx).is_none(),
+            "Compare with Selected should do nothing before Select for Compare"
+        );
+    });
+
+    panel.update_in(cx, |panel, window, cx| {
+        panel.select_for_compare(&SelectForCompare, window, cx);
+    });
+    panel.update(cx, |panel, cx| {
+        assert_eq!(
+            panel.compare_source_abs_path(cx),
+            Some(PathBuf::from("/root/file1.txt")),
+            "Select for Compare should remember the selected file"
+        );
+        assert_eq!(
+            panel.compare_source, panel.selection,
+            "The remembered file is the one the row indicator marks"
+        );
+    });
+    toggle_expand_dir(&panel, "root/dir1", cx);
+    select_path(&panel, "root/dir1/file2.txt", cx);
+    panel.update_in(cx, |panel, window, cx| {
+        panel.compare_with_selected(&CompareWithSelected, window, cx);
+    });
+    cx.run_until_parked();
+
+    workspace.update_in(cx, |workspace, _, cx| {
+        let diff_view = workspace
+            .active_item(cx)
+            .and_then(|item| item.downcast::<FileDiffView>())
+            .expect("Compare with Selected should open a FileDiffView");
+        assert_eq!(diff_view.tab_content_text(0, cx), "file1.txt ↔ file2.txt");
+    });
+
+    panel.update_in(cx, |panel, window, cx| {
+        panel.deselect_for_compare(&DeselectForCompare, window, cx);
+        assert!(
+            panel.compare_source.is_none(),
+            "Deselect for Compare should forget the remembered file"
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_compare_files_context_menu(cx: &mut gpui::TestAppContext) {
     init_test_with_editor(cx);
 

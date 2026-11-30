@@ -591,6 +591,8 @@
       "cmd-shift-l": "editor::SelectAllMatches", // Select all occurrences of current selection
       "cmd-f2": "editor::SelectAllMatches", // Select all occurrences of current word
       "cmd-k cmd-d": ["editor::SelectNext", { "replace_newest": true }], // editor.action.moveSelectionToNextFindMatch / find_under_expand_skip
+      "cmd-k c": "file::CompareActiveFileWithClipboard", // workbench.files.action.compareWithClipboard
+      "cmd-k d": "file::CompareActiveFileWithSaved", // workbench.files.action.compareWithSaved
       // macOS binds `ctrl-cmd-d` to Show Dictionary which breaks these two binds
       // To use `ctrl-cmd-d` or `ctrl-k ctrl-cmd-d` in Zed you must execute this command and then restart:
       //   defaults write com.apple.symbolichotkeys AppleSymbolicHotKeys -dict-add 70 '<dict><key>enabled</key><false/></dict>'
