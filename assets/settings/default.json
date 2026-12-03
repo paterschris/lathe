@@ -1862,10 +1862,14 @@
     "enable_status": true,
     // Whether to enable git diff display.
     "enable_diff": true,
-    // Control whether the git gutter is shown. May take 2 values:
-    // 1. Show the gutter
+    // Control whether the git gutter is shown. May take 3 values:
+    // 1. Show the gutter for files tracked by git
     //      "git_gutter": "tracked_files"
-    // 2. Hide the gutter
+    // 2. Show change marks for all files, comparing files outside a git
+    //    repository and unsaved buffers against their last saved or initial
+    //    contents (local projects only)
+    //      "git_gutter": "all_files"
+    // 3. Hide the gutter
     //      "git_gutter": "hide"
     "git_gutter": "tracked_files",
     // Sets the debounce threshold (in milliseconds) after which changes are reflected in the git gutter.

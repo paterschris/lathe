@@ -2357,6 +2357,39 @@ impl MultiBuffer {
         self.diffs.insert(buffer_id, DiffState::new(diff, cx));
     }
 
+    pub fn remove_diff(&mut self, buffer_id: BufferId, cx: &mut Context<Self>) {
+        if self.diffs.remove(&buffer_id).is_none() {
+            return;
+        }
+
+        let buffer = self.buffer(buffer_id);
+        let snapshot = self.sync_mut(cx);
+        remove_diff_state(&mut snapshot.diffs, buffer_id);
+
+        if let Some(buffer) = buffer
+            && let Some(path) = snapshot.path_for_buffer(buffer_id).cloned()
+        {
+            let buffer = buffer.read(cx);
+            let diff_change_range =
+                text::Anchor::min_max_range_for_buffer(buffer_id).to_offset(buffer);
+            let excerpt_edits = snapshot.excerpt_edits_for_diff_change(&path, diff_change_range);
+            let edits = Self::sync_diff_transforms(
+                snapshot,
+                excerpt_edits,
+                DiffChangeKind::DiffUpdated { base_changed: true },
+            );
+            if !edits.is_empty() {
+                self.subscriptions.publish(edits);
+            }
+        }
+        cx.emit(Event::Edited {
+            edited_buffer: None,
+            source: BufferEditSource::User,
+        });
+        cx.emit(Event::BufferDiffChanged);
+        cx.notify();
+    }
+
     pub fn add_inverted_diff(
         &mut self,
         diff: Entity<BufferDiff>,
