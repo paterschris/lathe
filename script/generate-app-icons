@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Regenerate every release channel's app icons from the Lathe icon layers.
+
+Channels share the same mark and differ only in background color, so a beta
+or dev build is easy to tell apart from stable in the Dock and taskbar. The
+color table below is the single source for all of them:
+
+- crates/zed/resources/app-icon{suffix}.png and @2x.png (Linux, macOS fallback,
+  About window)
+- crates/zed/resources/windows/app-icon{suffix}.ico
+- the layered macOS icon: AppIcon.icon/icon.json for stable, and
+  app-icon-channels/<channel>.icon.json, which script/build-fork swaps in for
+  other channels before compiling with actool.
+
+Needs macOS (Swift and CoreGraphics). Run from anywhere: script/generate-app-icons
+"""
+
+import copy
+import json
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+RESOURCES = ROOT / "crates/zed/resources"
+ICON_BUNDLE = RESOURCES / "AppIcon.icon"
+CHANNEL_FILLS = RESOURCES / "app-icon-channels"
+SMALL_LAYERS = RESOURCES / "app-icon-source"
+COMPOSER = ROOT / "script/compose-app-icon.swift"
+
+# channel: (file suffix, gradient top, gradient bottom)
+CHANNELS = {
+    "stable": ("", "3E3331", "141318"),
+    "beta": ("-beta", "24467A", "0C1629"),
+    "preview": ("-preview", "1F5457", "0A1B1D"),
+    "nightly": ("-nightly", "45306A", "150F24"),
+    "dev": ("-dev", "22543B", "0B1B13"),
+}
+
+# Linux and Windows app icons leave room around the tile; at 32 px and under
+# the tile fills more of the canvas and uses the simplified small layers.
+TILE_FRACTION = 0.9
+SMALL_TILE_FRACTION = 0.96
+ICO_SIZES = (256, 64, 48, 32, 24, 16)
+
+
+def icon_composer_color(hex_color: str) -> str:
+    channels = [int(hex_color[i : i + 2], 16) / 255 for i in (0, 2, 4)]
+    return "srgb:" + ",".join(f"{value:.5f}" for value in channels + [1.0])
+
+
+def icon_json_for(base: dict, top: str, bottom: str) -> dict:
+    icon = copy.deepcopy(base)
+    for fill in icon["fill-specializations"]:
+        # The default and dark looks are both the dark tile: actool renders the
+        # flat icon for macOS before 26 from the default look, so a light
+        # default would give older Macs the light tile. The dark look is spelled
+        # out so macOS 26 doesn't derive its own darker version in dark mode.
+        if fill.get("appearance", "dark") != "dark":
+            raise SystemExit(f"unexpected fill appearance {fill['appearance']!r} in icon.json")
+        fill["value"]["linear-gradient"] = [icon_composer_color(top), icon_composer_color(bottom)]
+    return icon
+
+
+def write_ico(path: Path, entries: list[tuple[int, bytes]]) -> None:
+    # PNG-compressed entries, supported since Windows Vista.
+    header = struct.pack("<HHH", 0, 1, len(entries))
+    offset = 6 + 16 * len(entries)
+    directory = b""
+    blobs = b""
+    for size, data in entries:
+        directory += struct.pack("<BBBBHHII", size % 256, size % 256, 0, 0, 1, 32, len(data), offset + len(blobs))
+        blobs += data
+    path.write_bytes(header + directory + blobs)
+
+
+def main() -> None:
+    if sys.platform != "darwin":
+        raise SystemExit("generate-app-icons needs macOS (Swift and CoreGraphics)")
+
+    base_icon = json.loads((ICON_BUNDLE / "icon.json").read_text())
+    large_layers = [ICON_BUNDLE / "Assets/graphite-mark.png", ICON_BUNDLE / "Assets/graphite-cursor.png"]
+    small_layers = [SMALL_LAYERS / "graphite-mark-small.png", SMALL_LAYERS / "graphite-cursor-small.png"]
+    CHANNEL_FILLS.mkdir(exist_ok=True)
+
+    with tempfile.TemporaryDirectory() as work:
+        work = Path(work)
+        composer = work / "compose-app-icon"
+        subprocess.run(["xcrun", "swiftc", "-O", str(COMPOSER), "-o", str(composer)], check=True)
+
+        def compose(destination: Path, size: int, top: str, bottom: str) -> None:
+            small = size <= 32
+            subprocess.run(
+                [
+                    str(composer),
+                    str(destination),
+                    str(size),
+                    str(SMALL_TILE_FRACTION if small else TILE_FRACTION),
+                    top,
+                    bottom,
+                    *map(str, small_layers if small else large_layers),
+                ],
+                check=True,
+            )
+
+        for channel, (suffix, top, bottom) in CHANNELS.items():
+            compose(RESOURCES / f"app-icon{suffix}@2x.png", 1024, top, bottom)
+            compose(RESOURCES / f"app-icon{suffix}.png", 512, top, bottom)
+
+            entries = []
+            for size in ICO_SIZES:
+                png = work / f"{channel}-{size}.png"
+                compose(png, size, top, bottom)
+                entries.append((size, png.read_bytes()))
+            write_ico(RESOURCES / f"windows/app-icon{suffix}.ico", entries)
+
+            icon_json = json.dumps(icon_json_for(base_icon, top, bottom), indent=2)
+            if channel == "stable":
+                (ICON_BUNDLE / "icon.json").write_text(icon_json)
+            else:
+                (CHANNEL_FILLS / f"{channel}.icon.json").write_text(icon_json)
+            print(f"{channel}: done")
+
+
+if __name__ == "__main__":
+    main()

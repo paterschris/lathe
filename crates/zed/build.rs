@@ -223,6 +223,7 @@ fn icon_path() -> std::path::PathBuf {
     let release_channel = option_env!("RELEASE_CHANNEL").unwrap_or("dev");
     let channel = match release_channel {
         "stable" => "",
+        "beta" => "-beta",
         "preview" => "-preview",
         "nightly" => "-nightly",
         "dev" => "-dev",
