@@ -239,6 +239,10 @@ if actool_output=$(xcrun actool "$icon_source" \
         --app-icon AppIcon --output-partial-info-plist "$icon_plist") \
     && /usr/libexec/PlistBuddy -c "Print :CFBundleIconName" "$icon_plist" > /dev/null 2>&1; then
     info_plist="${app_path}/Contents/Info.plist"
+    if old_icon=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIconFile" "$info_plist" 2>/dev/null) \
+        && [[ -n "$old_icon" && "$old_icon" != */* && "${old_icon%.icns}" != "AppIcon" ]]; then
+        rm -f "${app_path}/Contents/Resources/${old_icon%.icns}.icns"
+    fi
     for key in CFBundleIconFile CFBundleIconName; do
         if /usr/libexec/PlistBuddy -c "Print :$key" "$info_plist" > /dev/null 2>&1; then
             /usr/libexec/PlistBuddy -c "Delete :$key" "$info_plist"
