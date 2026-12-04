@@ -10355,14 +10355,9 @@ impl Editor {
             multi_buffer::Event::DirtyChanged => cx.emit(EditorEvent::DirtyChanged),
             multi_buffer::Event::Saved => cx.emit(EditorEvent::Saved),
             multi_buffer::Event::FileHandleChanged(buffer_id) => {
-                let changed_buffer = self.buffer.read(cx).buffer(*buffer_id);
-                if let Some(buffer) = changed_buffer.clone() {
+                if let Some(buffer) = self.buffer.read(cx).buffer(*buffer_id) {
                     jsx_tag_auto_close::refresh_enabled_for_buffer(self, &buffer, cx);
-                }
-
-                if let (Some(project), Some(buffer)) = (self.project.clone(), changed_buffer) {
-                    self.update_uncommitted_diff_for_buffer(&project, [buffer], cx)
-                        .detach();
+                    self.refresh_local_change_diff_for_moved_buffer(buffer, cx);
                 }
 
                 cx.emit(EditorEvent::TitleChanged);
