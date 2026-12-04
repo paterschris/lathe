@@ -3310,7 +3310,17 @@ Or add this to your settings.json:
 }
 ```
 
-2. Hide git gutter
+2. Show change marks in all files. Files in a git repository compare against git; other files compare against their last save, and unsaved buffers against their contents when they were opened or restored. Remote projects only show git changes.
+
+```json [settings]
+{
+  "git": {
+    "git_gutter": "all_files"
+  }
+}
+```
+
+3. Hide git gutter
 
 ```json [settings]
 {

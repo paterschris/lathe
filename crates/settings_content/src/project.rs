@@ -777,6 +777,10 @@ pub enum GitGutterSetting {
     /// Show git gutter in tracked files.
     #[default]
     TrackedFiles,
+    /// Show change marks for all files: git diffs for files in a repository,
+    /// and differences from the last save (or from the initial contents of a
+    /// scratch buffer) for everything else.
+    AllFiles,
     /// Hide git gutter
     Hide,
 }

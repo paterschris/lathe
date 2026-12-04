@@ -5,6 +5,7 @@ use crate::{
     edit_prediction_tests::FakeEditPredictionDelegate,
     element::header::StickyHeader,
     linked_editing_ranges::LinkedEditingRanges,
+    local_change_diff::LocalChangeDiffRegistry,
     mouse_context_menu::MenuPosition,
     runnables::RunnableTasks,
     scroll::scroll_amount::ScrollAmount,
@@ -23,8 +24,8 @@ use futures::{
     channel::{mpsc, oneshot},
 };
 use gpui::{
-    BackgroundExecutor, DismissEvent, Task, TaskExt, TestAppContext, UpdateGlobal,
-    VisualTestContext, WindowBounds, WindowOptions, div,
+    App, BackgroundExecutor, DismissEvent, Task, TaskExt, TestAppContext, UpdateGlobal,
+    VisualTestContext, WindowBounds, WindowHandle, WindowOptions, div,
 };
 use indoc::{formatdoc, indoc};
 use language::{
@@ -55,10 +56,10 @@ use project::{
 };
 use serde_json::{self, json};
 use settings::{
-    AllLanguageSettingsContent, DelayMs, EditorSettingsContent, GlobalLspSettingsContent,
-    GoToDefinitionScrollStrategy, IndentGuideBackgroundColoring, IndentGuideColoring,
-    InlayHintSettingsContent, ProjectSettingsContent, ScrollBeyondLastLine, SearchSettingsContent,
-    SettingsContent, SettingsStore,
+    AllLanguageSettingsContent, DelayMs, EditorSettingsContent, GitGutterSetting,
+    GlobalLspSettingsContent, GoToDefinitionScrollStrategy, IndentGuideBackgroundColoring,
+    IndentGuideColoring, InlayHintSettingsContent, ProjectSettingsContent, ScrollBeyondLastLine,
+    SearchSettingsContent, SettingsContent, SettingsStore,
 };
 use std::{
     borrow::Cow,
@@ -52119,4 +52120,850 @@ fn document_color_rows(
         .collect::<Vec<_>>();
     rows.sort();
     rows
+}
+
+fn set_git_gutter_setting(cx: &mut App, setting: GitGutterSetting) {
+    SettingsStore::update_global(cx, |store, cx| {
+        store.update_user_settings(cx, |settings| {
+            settings.git.get_or_insert_default().git_gutter = Some(setting);
+        });
+    });
+}
+
+fn display_diff_for_buffer(
+    editor: &WindowHandle<Editor>,
+    cx: &mut TestAppContext,
+) -> Option<usize> {
+    editor
+        .read_with(cx, |editor, cx| {
+            let multibuffer = editor.buffer().read(cx);
+            let buffer = multibuffer.as_singleton()?;
+            let buffer_id = buffer.read(cx).remote_id();
+            let diff = multibuffer.diff_for(buffer_id)?;
+            let snapshot = buffer.read(cx).snapshot();
+            Some(diff.read(cx).snapshot(cx).hunks(&snapshot).count())
+        })
+        .unwrap()
+}
+
+fn add_scratch_editor(
+    cx: &mut TestAppContext,
+    project: Entity<Project>,
+    buffer: Entity<language::Buffer>,
+) -> WindowHandle<Editor> {
+    let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
+    cx.add_window(|window, cx| build_editor_with_project(project, multibuffer, window, cx))
+}
+
+fn advance_local_change_debounce(cx: &mut TestAppContext) {
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+}
+
+fn display_hunk_count(editor: &WindowHandle<Editor>, cx: &mut TestAppContext) -> usize {
+    editor
+        .update(cx, |editor, window, cx| {
+            editor
+                .snapshot(window, cx)
+                .display_diff_hunks_for_rows(
+                    DisplayRow(0)..DisplayRow(u32::MAX),
+                    &Default::default(),
+                )
+                .count()
+        })
+        .unwrap()
+}
+
+fn local_change_diff_is_alive(buffer_id: BufferId, cx: &mut TestAppContext) -> bool {
+    cx.read(|cx| {
+        cx.try_global::<LocalChangeDiffRegistry>()
+            .and_then(|registry| registry.diffs.get(&buffer_id))
+            .and_then(|weak| weak.upgrade())
+            .is_some()
+    })
+}
+
+fn display_diff_entity_id(
+    editor: &WindowHandle<Editor>,
+    buffer: &Entity<language::Buffer>,
+    cx: &mut TestAppContext,
+) -> Option<gpui::EntityId> {
+    editor
+        .update(cx, |editor, _, cx| {
+            let buffer_id = buffer.read(cx).remote_id();
+            editor
+                .buffer()
+                .read(cx)
+                .diff_for(buffer_id)
+                .map(|diff| diff.entity_id())
+        })
+        .unwrap()
+}
+
+#[gpui::test]
+async fn test_local_change_diff_scratch_buffer(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({})).await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFiles));
+
+    let buffer = cx.new(|cx| language::Buffer::local("one\ntwo\n", cx));
+    let editor = add_scratch_editor(cx, project, buffer);
+    cx.run_until_parked();
+    assert_eq!(display_diff_for_buffer(&editor, cx), Some(0));
+
+    editor
+        .update(cx, |editor, window, cx| {
+            editor.set_text("one\nTWO\n", window, cx);
+        })
+        .unwrap();
+    advance_local_change_debounce(cx);
+    assert_eq!(display_diff_for_buffer(&editor, cx), Some(1));
+    assert_eq!(display_hunk_count(&editor, cx), 1);
+
+    editor
+        .update(cx, |editor, window, cx| {
+            editor.undo(&Undo, window, cx);
+        })
+        .unwrap();
+    advance_local_change_debounce(cx);
+    assert_eq!(display_diff_for_buffer(&editor, cx), Some(0));
+    assert_eq!(display_hunk_count(&editor, cx), 0);
+}
+
+#[gpui::test]
+async fn test_local_change_diff_non_git_file(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "file": "one\ntwo\n",
+        }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFiles));
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/root/file"), cx)
+        })
+        .await
+        .unwrap();
+    let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
+    let editor = cx.add_window(|window, cx| {
+        build_editor_with_project(project.clone(), multibuffer, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(display_diff_for_buffer(&editor, cx), Some(0));
+
+    editor
+        .update(cx, |editor, window, cx| {
+            editor.set_text("one\nTWO\n", window, cx);
+        })
+        .unwrap();
+    advance_local_change_debounce(cx);
+    assert_eq!(display_diff_for_buffer(&editor, cx), Some(1));
+
+    editor
+        .update(cx, |editor, window, cx| {
+            editor.save(
+                SaveOptions {
+                    format: false,
+                    force_format: false,
+                    autosave: false,
+                },
+                project.clone(),
+                window,
+                cx,
+            )
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    advance_local_change_debounce(cx);
+    assert_eq!(display_diff_for_buffer(&editor, cx), Some(0));
+    assert_eq!(
+        fs.load(path!("/root/file").as_ref()).await.unwrap(),
+        "one\nTWO\n"
+    );
+}
+
+#[gpui::test]
+async fn test_local_change_diff_uses_git_for_tracked_file(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            ".git": {},
+            "file": "ONE\n",
+        }),
+    )
+    .await;
+    fs.set_head_for_repo(
+        path!("/root/.git").as_ref(),
+        &[("file", "one\n".to_string())],
+        "deadbeef",
+    );
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFiles));
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/root/file"), cx)
+        })
+        .await
+        .unwrap();
+    let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
+    let editor = cx.add_window(|window, cx| {
+        build_editor_with_project(project.clone(), multibuffer, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(display_diff_for_buffer(&editor, cx), Some(1));
+}
+
+#[gpui::test]
+async fn test_local_change_diff_not_used_for_tracked_files_setting(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "file": "one\ntwo\n",
+        }),
+    )
+    .await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+
+    let file_buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/root/file"), cx)
+        })
+        .await
+        .unwrap();
+    let multibuffer = cx.new(|cx| MultiBuffer::singleton(file_buffer, cx));
+    let file_editor = cx.add_window(|window, cx| {
+        build_editor_with_project(project.clone(), multibuffer, window, cx)
+    });
+    file_editor
+        .update(cx, |editor, window, cx| {
+            editor.set_text("one\nTWO\n", window, cx);
+        })
+        .unwrap();
+    advance_local_change_debounce(cx);
+    assert_eq!(display_diff_for_buffer(&file_editor, cx), None);
+
+    let scratch_buffer = cx.new(|cx| language::Buffer::local("one\ntwo\n", cx));
+    let scratch_editor = add_scratch_editor(cx, project, scratch_buffer);
+    scratch_editor
+        .update(cx, |editor, window, cx| {
+            editor.set_text("one\nTWO\n", window, cx);
+        })
+        .unwrap();
+    advance_local_change_debounce(cx);
+    assert_eq!(display_diff_for_buffer(&scratch_editor, cx), None);
+}
+
+#[gpui::test]
+async fn test_local_change_diff_shared_between_editors(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({})).await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFiles));
+
+    let buffer = cx.new(|cx| language::Buffer::local("one\ntwo\n", cx));
+    let first_editor = add_scratch_editor(cx, project.clone(), buffer.clone());
+    cx.run_until_parked();
+
+    first_editor
+        .update(cx, |editor, window, cx| {
+            editor.set_text("one\nTWO\n", window, cx);
+        })
+        .unwrap();
+    advance_local_change_debounce(cx);
+    assert_eq!(display_diff_for_buffer(&first_editor, cx), Some(1));
+
+    let second_editor = add_scratch_editor(cx, project, buffer);
+    cx.run_until_parked();
+    assert_eq!(display_diff_for_buffer(&second_editor, cx), Some(1));
+}
+
+#[gpui::test]
+async fn test_local_change_diff_revert_restores_baseline(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({})).await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFiles));
+
+    let buffer = cx.new(|cx| language::Buffer::local("one\ntwo\n", cx));
+    let editor = add_scratch_editor(cx, project, buffer);
+    cx.run_until_parked();
+
+    editor
+        .update(cx, |editor, window, cx| {
+            editor.set_text("one\nTWO\n", window, cx);
+        })
+        .unwrap();
+    advance_local_change_debounce(cx);
+    assert_eq!(display_diff_for_buffer(&editor, cx), Some(1));
+
+    editor
+        .update(cx, |editor, window, cx| {
+            editor.select_all(&SelectAll, window, cx);
+            editor.git_restore(&Default::default(), window, cx);
+        })
+        .unwrap();
+    advance_local_change_debounce(cx);
+    assert_eq!(display_diff_for_buffer(&editor, cx), Some(0));
+    assert_eq!(
+        editor
+            .update(cx, |editor, _window, cx| editor.text(cx))
+            .unwrap(),
+        "one\ntwo\n"
+    );
+}
+
+#[gpui::test]
+async fn test_local_change_diff_scratch_buffer_captures_baseline_before_task(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({})).await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFiles));
+
+    let buffer = cx.new(|cx| language::Buffer::local("one\ntwo\n", cx));
+    let editor = add_scratch_editor(cx, project, buffer);
+
+    // Edit before the diff-attachment task has had a chance to run.
+    editor
+        .update(cx, |editor, window, cx| {
+            editor.set_text("one\nTWO\n", window, cx);
+        })
+        .unwrap();
+
+    advance_local_change_debounce(cx);
+    assert_eq!(display_diff_for_buffer(&editor, cx), Some(1));
+    assert_eq!(display_hunk_count(&editor, cx), 1);
+}
+
+#[gpui::test]
+async fn test_local_change_diff_restored_dirty_non_git_file_uses_disk_baseline(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "file": "one\ntwo\n",
+        }),
+    )
+    .await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFiles));
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/root/file"), cx)
+        })
+        .await
+        .unwrap();
+    // Simulate restored unsaved contents: the buffer is dirty before its
+    // editor exists, so the baseline has to come from disk.
+    buffer.update(cx, |buffer, cx| buffer.set_text("one\nTWO\n", cx));
+
+    let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
+    let editor = cx.add_window(|window, cx| {
+        build_editor_with_project(project.clone(), multibuffer, window, cx)
+    });
+    cx.run_until_parked();
+    advance_local_change_debounce(cx);
+    assert_eq!(display_diff_for_buffer(&editor, cx), Some(1));
+    assert_eq!(display_hunk_count(&editor, cx), 1);
+}
+
+#[gpui::test]
+async fn test_local_change_diff_external_reload_resets_baseline(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "file": "one\ntwo\n",
+        }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFiles));
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/root/file"), cx)
+        })
+        .await
+        .unwrap();
+    let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
+    let editor = cx.add_window(|window, cx| {
+        build_editor_with_project(project.clone(), multibuffer, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(display_diff_for_buffer(&editor, cx), Some(0));
+
+    editor
+        .update(cx, |editor, window, cx| {
+            editor.set_text("one\nTWO\n", window, cx);
+        })
+        .unwrap();
+    advance_local_change_debounce(cx);
+    assert_eq!(display_diff_for_buffer(&editor, cx), Some(1));
+
+    fs.write(path!("/root/file").as_ref(), b"one\nTWO\n")
+        .await
+        .unwrap();
+    buffer
+        .update(cx, |buffer, cx| buffer.reload(cx))
+        .await
+        .expect("buffer reload was canceled");
+    cx.run_until_parked();
+    advance_local_change_debounce(cx);
+    assert_eq!(display_diff_for_buffer(&editor, cx), Some(0));
+    assert_eq!(display_hunk_count(&editor, cx), 0);
+}
+
+#[gpui::test]
+async fn test_local_change_diff_saved_into_repo_switches_to_git(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "repo": {
+                ".git": {},
+            },
+        }),
+    )
+    .await;
+    fs.set_head_for_repo(path!("/root/repo/.git").as_ref(), &[], "deadbeef");
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFiles));
+
+    let buffer = project
+        .update(cx, |project, cx| project.create_buffer(None, false, cx))
+        .await
+        .unwrap();
+    let buffer_id = cx.read(|cx| buffer.read(cx).remote_id());
+    let editor = add_scratch_editor(cx, project.clone(), buffer.clone());
+    cx.run_until_parked();
+    assert!(local_change_diff_is_alive(buffer_id, cx));
+
+    editor
+        .update(cx, |editor, window, cx| {
+            editor.set_text("one\ntwo\n", window, cx);
+        })
+        .unwrap();
+    advance_local_change_debounce(cx);
+    assert_eq!(display_hunk_count(&editor, cx), 1);
+    let local_diff_id = display_diff_entity_id(&editor, &buffer, cx);
+    assert!(local_diff_id.is_some());
+
+    let worktree_id = project.update(cx, |project, cx| {
+        project.worktrees(cx).next().unwrap().read(cx).id()
+    });
+    project
+        .update(cx, |project, cx| {
+            project.save_buffer_as(
+                buffer.clone(),
+                ProjectPath {
+                    worktree_id,
+                    path: rel_path("repo/new.txt").into(),
+                },
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    advance_local_change_debounce(cx);
+
+    assert!(!local_change_diff_is_alive(buffer_id, cx));
+    let git_diff_id = display_diff_entity_id(&editor, &buffer, cx);
+    assert!(git_diff_id.is_some());
+    assert_ne!(git_diff_id, local_diff_id);
+    assert!(display_diff_for_buffer(&editor, cx).is_some());
+}
+
+#[gpui::test]
+async fn test_local_change_diff_saved_out_of_repo_gets_local_diff(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "repo": {
+                ".git": {},
+                "file": "one\ntwo\n",
+            },
+        }),
+    )
+    .await;
+    fs.set_head_for_repo(
+        path!("/root/repo/.git").as_ref(),
+        &[("file", "one\ntwo\n".to_string())],
+        "deadbeef",
+    );
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFiles));
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/root/repo/file"), cx)
+        })
+        .await
+        .unwrap();
+    let buffer_id = cx.read(|cx| buffer.read(cx).remote_id());
+    let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
+    let editor = cx.add_window(|window, cx| {
+        build_editor_with_project(project.clone(), multibuffer, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(display_diff_for_buffer(&editor, cx), Some(0));
+    assert!(!local_change_diff_is_alive(buffer_id, cx));
+
+    let worktree_id = project.update(cx, |project, cx| {
+        project.worktrees(cx).next().unwrap().read(cx).id()
+    });
+    project
+        .update(cx, |project, cx| {
+            project.save_buffer_as(
+                buffer.clone(),
+                ProjectPath {
+                    worktree_id,
+                    path: rel_path("outside.txt").into(),
+                },
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    advance_local_change_debounce(cx);
+    assert!(local_change_diff_is_alive(buffer_id, cx));
+
+    editor
+        .update(cx, |editor, window, cx| {
+            editor.set_text("one\nTWO\n", window, cx);
+        })
+        .unwrap();
+    advance_local_change_debounce(cx);
+    assert_eq!(display_diff_for_buffer(&editor, cx), Some(1));
+}
+
+#[gpui::test]
+async fn test_local_change_diff_dirty_file_saved_out_of_repo_gets_local_diff(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "repo": {
+                ".git": {},
+                "file": "one\ntwo\n",
+            },
+        }),
+    )
+    .await;
+    fs.set_head_for_repo(
+        path!("/root/repo/.git").as_ref(),
+        &[("file", "one\ntwo\n".to_string())],
+        "deadbeef",
+    );
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFiles));
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/root/repo/file"), cx)
+        })
+        .await
+        .unwrap();
+    let buffer_id = cx.read(|cx| buffer.read(cx).remote_id());
+    let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
+    let editor = cx.add_window(|window, cx| {
+        build_editor_with_project(project.clone(), multibuffer, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(display_diff_for_buffer(&editor, cx), Some(0));
+    assert!(!local_change_diff_is_alive(buffer_id, cx));
+
+    // Saving a dirty buffer reports the new file before the save completes,
+    // which takes the asynchronous disk-load path while the git diff is still
+    // attached.
+    editor
+        .update(cx, |editor, window, cx| {
+            editor.set_text("one\ntwo\nthree\n", window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let worktree_id = project.update(cx, |project, cx| {
+        project.worktrees(cx).next().unwrap().read(cx).id()
+    });
+    project
+        .update(cx, |project, cx| {
+            project.save_buffer_as(
+                buffer.clone(),
+                ProjectPath {
+                    worktree_id,
+                    path: rel_path("outside.txt").into(),
+                },
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    advance_local_change_debounce(cx);
+    assert!(local_change_diff_is_alive(buffer_id, cx));
+
+    editor
+        .update(cx, |editor, window, cx| {
+            editor.set_text("one\nTWO\nthree\n", window, cx);
+        })
+        .unwrap();
+    advance_local_change_debounce(cx);
+    assert_eq!(display_diff_for_buffer(&editor, cx), Some(1));
+}
+
+#[gpui::test]
+async fn test_local_change_diff_setting_toggle_removes_and_restores(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({})).await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFiles));
+
+    let buffer = cx.new(|cx| language::Buffer::local("one\ntwo\nthree\n", cx));
+    let editor = add_scratch_editor(cx, project, buffer);
+    cx.run_until_parked();
+
+    // Delete a line so that removing the diff also has to remove the deleted
+    // hunk that the multibuffer inserted.
+    editor
+        .update(cx, |editor, window, cx| {
+            editor.set_text("one\nthree\n", window, cx);
+        })
+        .unwrap();
+    advance_local_change_debounce(cx);
+    assert_eq!(display_hunk_count(&editor, cx), 1);
+
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::TrackedFiles));
+    cx.run_until_parked();
+    assert_eq!(display_diff_for_buffer(&editor, cx), None);
+    assert_eq!(display_hunk_count(&editor, cx), 0);
+
+    editor
+        .update(cx, |editor, window, cx| {
+            editor.set_text("one\nthree\nfour\n", window, cx);
+        })
+        .unwrap();
+    advance_local_change_debounce(cx);
+    assert_eq!(display_hunk_count(&editor, cx), 0);
+
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFiles));
+    cx.run_until_parked();
+    assert_eq!(display_diff_for_buffer(&editor, cx), Some(0));
+
+    editor
+        .update(cx, |editor, window, cx| {
+            editor.set_text("one\nthree\nfour\nfive\n", window, cx);
+        })
+        .unwrap();
+    advance_local_change_debounce(cx);
+    assert_eq!(display_hunk_count(&editor, cx), 1);
+}
+
+#[gpui::test]
+async fn test_local_change_diff_released_when_buffer_removed(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({})).await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFiles));
+
+    let buffer = cx.new(|cx| language::Buffer::local("one\ntwo\n", cx));
+    let buffer_id = cx.read(|cx| buffer.read(cx).remote_id());
+    let multibuffer = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::new(ReadWrite);
+        multibuffer.set_excerpts_for_path(
+            PathKey::for_buffer(&buffer, cx),
+            buffer.clone(),
+            [Point::new(0, 0)..Point::new(1, 0)],
+            0,
+            cx,
+        );
+        multibuffer
+    });
+    let _editor = cx.add_window(|window, cx| {
+        build_editor_with_project(project, multibuffer.clone(), window, cx)
+    });
+    cx.run_until_parked();
+    assert!(local_change_diff_is_alive(buffer_id, cx));
+
+    multibuffer.update(cx, |multibuffer, cx| {
+        multibuffer.remove_excerpts_for_buffer(buffer_id, cx)
+    });
+    cx.run_until_parked();
+    assert!(!local_change_diff_is_alive(buffer_id, cx));
+}
+
+#[gpui::test]
+async fn test_local_change_diff_restored_dirty_file_with_bom(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "file": "\u{feff}one\ntwo\nthree\n",
+        }),
+    )
+    .await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFiles));
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/root/file"), cx)
+        })
+        .await
+        .unwrap();
+    buffer.update(cx, |buffer, cx| buffer.set_text("one\ntwo\nTHREE\n", cx));
+
+    let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
+    let editor = cx.add_window(|window, cx| {
+        build_editor_with_project(project.clone(), multibuffer, window, cx)
+    });
+    cx.run_until_parked();
+    advance_local_change_debounce(cx);
+    assert_eq!(display_hunk_count(&editor, cx), 1);
+}
+
+#[gpui::test]
+async fn test_local_change_diff_edit_during_save_stays_marked(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "file": "one\ntwo\n",
+        }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFiles));
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/root/file"), cx)
+        })
+        .await
+        .unwrap();
+    let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
+    let editor = cx.add_window(|window, cx| {
+        build_editor_with_project(project.clone(), multibuffer, window, cx)
+    });
+    cx.run_until_parked();
+
+    buffer.update(cx, |buffer, cx| buffer.set_text("one\nTWO\n", cx));
+    let save = project.update(cx, |project, cx| project.save_buffer(buffer.clone(), cx));
+    buffer.update(cx, |buffer, cx| buffer.edit([(8..8, "three\n")], None, cx));
+    save.await.unwrap();
+    cx.run_until_parked();
+    advance_local_change_debounce(cx);
+
+    assert_eq!(
+        fs.load(path!("/root/file").as_ref()).await.unwrap(),
+        "one\nTWO\n"
+    );
+    assert!(buffer.read_with(cx, |buffer, _| buffer.is_dirty()));
+    assert_eq!(display_hunk_count(&editor, cx), 1);
+}
+
+#[gpui::test]
+async fn test_local_change_diff_repository_removed_switches_to_local(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "repo": {
+                ".git": {},
+                "file": "one\ntwo\n",
+            },
+        }),
+    )
+    .await;
+    fs.set_head_for_repo(
+        path!("/root/repo/.git").as_ref(),
+        &[("file", "one\ntwo\n".into())],
+        "deadbeef",
+    );
+    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFiles));
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/root/repo/file"), cx)
+        })
+        .await
+        .unwrap();
+    let buffer_id = cx.read(|cx| buffer.read(cx).remote_id());
+    let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
+    let _editor = cx.add_window(|window, cx| {
+        build_editor_with_project(project.clone(), multibuffer, window, cx)
+    });
+    cx.run_until_parked();
+    assert!(!local_change_diff_is_alive(buffer_id, cx));
+
+    fs.remove_dir(
+        path!("/root/repo/.git").as_ref(),
+        fs::RemoveOptions {
+            recursive: true,
+            ignore_if_not_exists: false,
+        },
+    )
+    .await
+    .unwrap();
+    cx.run_until_parked();
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.run_until_parked();
+    assert!(local_change_diff_is_alive(buffer_id, cx));
 }

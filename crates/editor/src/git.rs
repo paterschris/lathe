@@ -345,6 +345,9 @@ impl Editor {
 
         if !had_renderer && has_renderer {
             self.load_diff_task.take();
+            for buffer_id in self.local_change_diffs.keys().copied().collect::<Vec<_>>() {
+                self.remove_local_change_diff(buffer_id, cx);
+            }
         } else if had_renderer && !has_renderer {
             self.buffer.update(cx, |buffer, cx| {
                 buffer.set_all_diff_hunks_collapsed(cx);
@@ -3302,11 +3305,27 @@ impl Editor {
         buffers: impl IntoIterator<Item = Entity<Buffer>>,
         cx: &mut Context<Self>,
     ) -> Task<()> {
+        let show_changes_for_all_files = matches!(
+            ProjectSettings::get_global(cx).git.git_gutter,
+            GitGutterSetting::AllFiles
+        ) && project.read(cx).is_local();
         let mut tasks = Vec::new();
+        let mut local_change_buffers = Vec::new();
+        let mut remove_local_diffs = Vec::new();
         project.update(cx, |project, cx| {
             let git_store = project.git_store().clone();
             git_store.update(cx, |git_store, cx| {
                 for buffer in buffers {
+                    let buffer_id = buffer.read(cx).remote_id();
+                    let is_in_repository = git_store
+                        .repository_and_path_for_buffer_id(buffer_id, cx)
+                        .is_some();
+                    if show_changes_for_all_files && !is_in_repository {
+                        local_change_buffers.push(buffer);
+                        continue;
+                    }
+
+                    remove_local_diffs.push(buffer_id);
                     if project::File::from_dyn(buffer.read(cx).file()).is_some() {
                         tasks.push(git_store.open_display_diff(buffer, cx));
                     }
@@ -3314,17 +3333,37 @@ impl Editor {
             });
         });
 
+        for buffer_id in remove_local_diffs {
+            self.remove_local_change_diff(buffer_id, cx);
+        }
+
         let editor = cx.entity();
         let buffer = self.buffer.clone();
+        let local_change_task = if local_change_buffers.is_empty() {
+            Task::ready(())
+        } else {
+            self.update_local_change_diffs(local_change_buffers, cx)
+        };
         cx.spawn(async move |_, cx| {
-            let diffs = future::join_all(tasks).await;
+            let (diffs, ()) = future::join(future::join_all(tasks), local_change_task).await;
             if editor.read_with(cx, |editor, _cx| editor.diff_hunk_renderer.is_some()) {
                 return;
             }
 
+            // A buffer can leave its repository while its git diff is loading;
+            // the local diff attached since then must not be replaced.
+            let local_buffer_ids = editor.read_with(cx, |editor, _cx| {
+                editor
+                    .local_change_diffs
+                    .keys()
+                    .copied()
+                    .collect::<HashSet<_>>()
+            });
             buffer.update(cx, |buffer, cx| {
                 for diff in diffs.into_iter().flatten() {
-                    buffer.add_diff(diff, cx);
+                    if !local_buffer_ids.contains(&diff.read(cx).buffer_id) {
+                        buffer.add_diff(diff, cx);
+                    }
                 }
             });
         })

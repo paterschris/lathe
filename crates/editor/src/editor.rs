@@ -39,6 +39,7 @@ mod inline_input;
 pub mod items;
 mod jsx_tag_auto_close;
 mod linked_editing_ranges;
+mod local_change_diff;
 mod lsp_ext;
 mod mouse_context_menu;
 pub mod movement;
@@ -199,6 +200,7 @@ use language::{
 };
 use language_detection::detect_language;
 use linked_editing_ranges::refresh_linked_ranges;
+use local_change_diff::LocalChangeDiff;
 use lsp::{
     CodeActionKind, CompletionItemKind, CompletionTriggerKind, InsertTextFormat, InsertTextMode,
     LanguageServerId,
@@ -1194,6 +1196,11 @@ pub struct Editor {
     registered_buffers: HashMap<BufferId, OpenLspBufferHandle>,
     language_detection_task: Task<()>,
     load_diff_task: Option<Shared<Task<()>>>,
+    /// Keeps the change diffs for non-git buffers alive while this editor shows
+    /// them. The diffs are shared with other editors via a global registry.
+    local_change_diffs: HashMap<BufferId, Entity<LocalChangeDiff>>,
+    /// The `git.git_gutter` setting this editor last reacted to.
+    git_gutter_setting: GitGutterSetting,
     diff_hunk_renderer: Option<Arc<dyn DiffHunkRenderer>>,
     diff_hunk_action_target: Option<WeakEntity<Editor>>,
     selection_mark_mode: bool,
@@ -2301,6 +2308,16 @@ impl Editor {
                         GitStoreEvent::RepositoryAdded | GitStoreEvent::DiffBaseChanged(None) => {
                             this.buffer.read(cx).all_buffers()
                         }
+                        // Buffers from a removed repository switch to local
+                        // change marks; other settings keep their old diffs.
+                        GitStoreEvent::RepositoryRemoved(_)
+                            if matches!(
+                                ProjectSettings::get_global(cx).git.git_gutter,
+                                GitGutterSetting::AllFiles
+                            ) =>
+                        {
+                            this.buffer.read(cx).all_buffers()
+                        }
                         GitStoreEvent::DiffBaseChanged(Some(repo_id)) => this
                             .buffer
                             .read(cx)
@@ -2591,6 +2608,8 @@ impl Editor {
             serialize_folds: Task::ready(()),
             text_style_refinement: None,
             load_diff_task: None,
+            local_change_diffs: HashMap::default(),
+            git_gutter_setting: ProjectSettings::get_global(cx).git.git_gutter,
             diff_hunk_renderer: None,
             diff_hunk_action_target: None,
             minimap: None,
@@ -10260,6 +10279,7 @@ impl Editor {
                     self.semantic_token_state.invalidate_buffer(buffer_id);
                     self.lsp_document_symbols.remove(buffer_id);
                     self.lsp_document_links.per_buffer.remove(buffer_id);
+                    self.local_change_diffs.remove(buffer_id);
                     self.display_map.update(cx, |display_map, cx| {
                         display_map.invalidate_semantic_highlights(*buffer_id);
                         display_map.clear_lsp_folding_ranges(*buffer_id, cx);
@@ -10337,6 +10357,7 @@ impl Editor {
             multi_buffer::Event::FileHandleChanged(buffer_id) => {
                 if let Some(buffer) = self.buffer.read(cx).buffer(*buffer_id) {
                     jsx_tag_auto_close::refresh_enabled_for_buffer(self, &buffer, cx);
+                    self.refresh_local_change_diff_for_moved_buffer(buffer, cx);
                 }
 
                 cx.emit(EditorEvent::TitleChanged);
@@ -10453,6 +10474,18 @@ impl Editor {
             cx,
         );
         self.refresh_inline_values(cx);
+
+        let new_git_gutter_setting = ProjectSettings::get_global(cx).git.git_gutter;
+        if new_git_gutter_setting != self.git_gutter_setting {
+            self.git_gutter_setting = new_git_gutter_setting;
+            if let Some(project) = self.project.clone() {
+                let buffers = self.buffer.read(cx).all_buffers();
+                self.load_diff_task = Some(
+                    self.update_uncommitted_diff_for_buffer(&project, buffers, cx)
+                        .shared(),
+                );
+            }
+        }
 
         let old_cursor_shape = self.cursor_shape;
         let old_breadcrumbs_visible = self.breadcrumbs_visible();
@@ -12584,7 +12617,7 @@ impl EditorSnapshot {
             let show_git_gutter = self.show_git_diff_gutter.unwrap_or_else(|| {
                 matches!(
                     ProjectSettings::get_global(cx).git.git_gutter,
-                    GitGutterSetting::TrackedFiles
+                    GitGutterSetting::TrackedFiles | GitGutterSetting::AllFiles
                 )
             });
             let gutter_settings = EditorSettings::get_global(cx).gutter;
