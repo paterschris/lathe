@@ -58,6 +58,7 @@ pub use git_panel::{Event as GitPanelEvent, GitPanel};
 pub mod branch_from_commit_modal;
 pub mod interactive_rebase_modal;
 pub mod merge_editor_view;
+mod merge_regions;
 pub mod rebase_confirm_modal;
 // PR view + panel live in the dedicated `pr_ui` crate now; zed.rs takes care
 // of registration. We intentionally do NOT re-export from here to avoid a

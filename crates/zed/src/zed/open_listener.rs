@@ -1075,8 +1075,10 @@ async fn open_merge_tool(
                 window,
                 cx,
             );
-            cx.observe_release(&view, move |_, _, _| {
-                release_tx.send(()).ok();
+            // For a file that came without markers, the view may write
+            // conflicts of its own, which reach the file only when saved.
+            cx.observe_release(&view, move |_, view, cx| {
+                release_tx.send(view.has_written_conflicts_left(cx)).ok();
             })
         })
     })?;
@@ -1085,15 +1087,15 @@ async fn open_merge_tool(
     // it alive after its tab closes, and the wait would never end.
     let closed = async move {
         let _subscription = subscription;
-        release_rx.await.ok();
+        release_rx.await.unwrap_or(false)
     }
     .fuse();
     futures::pin_mut!(closed);
     let background = cx.background_executor().clone();
-    loop {
+    let written_conflicts_left = loop {
         let mut timer = background.timer(Duration::from_secs(1)).fuse();
         futures::select_biased! {
-            _ = closed => break,
+            left = closed => break left,
             _ = timer => {
                 // The caller gave up (Ctrl-C, or git was killed), so there's
                 // no one left to report to.
@@ -1102,13 +1104,13 @@ async fn open_merge_tool(
                 }
             }
         }
-    }
+    };
 
     let text = fs
         .load(&merged)
         .await
         .with_context(|| format!("reading {}", merged.display()))?;
-    if has_conflict_markers(&text) {
+    if has_conflict_markers(&text) || written_conflicts_left {
         responses
             .send(CliResponse::Stderr {
                 message: format!(
