@@ -638,14 +638,6 @@ pub struct AddAiAccount {
     pub agent_id: Option<String>,
 }
 
-impl ManageProfiles {
-    pub fn customize_tools(profile_id: AgentProfileId) -> Self {
-        Self {
-            customize_tools: Some(profile_id),
-        }
-    }
-}
-
 pub(crate) fn humanize_token_count(count: u64) -> String {
     match count {
         0..=999 => count.to_string(),
@@ -1250,6 +1242,7 @@ mod tests {
                 position: settings::SidebarDockPosition::Left,
             },
             thinking_display: Default::default(),
+            terminal_output_limit_bytes: agent_settings::DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES,
         };
 
         cx.update(|cx| {

@@ -1563,9 +1563,8 @@ impl Bridge {
             ErrorBody::new(ErrorCode::ThreadNotFound, "This thread no longer exists.")
         })?;
         let title = SharedString::from(title.to_string());
-        if !rename_in_open_views(metadata.thread_id, &title, cx)
-            && let Some(store) = ThreadMetadataStore::try_global(cx)
-        {
+        // The store notifies any open thread view, which updates its title editor.
+        if let Some(store) = ThreadMetadataStore::try_global(cx) {
             store.update(cx, |store, cx| {
                 store.set_title_override(metadata.thread_id, title.clone(), cx)
             });
@@ -1925,35 +1924,6 @@ fn workspace_list(threads: &[(ThreadSummary, PathList)], cx: &App) -> Vec<Worksp
         });
     }
     list
-}
-
-/// Returns whether any open view showed the thread.
-fn rename_in_open_views(thread_id: ThreadId, title: &SharedString, cx: &mut App) -> bool {
-    let mut renamed = false;
-    for (_, workspace, window) in open_workspace_paths(cx) {
-        renamed |= window
-            .update(cx, |_, window, cx| {
-                let Some(panel) = workspace
-                    .upgrade()
-                    .and_then(|workspace| workspace.read(cx).panel::<AgentPanel>(cx))
-                else {
-                    return false;
-                };
-                let Some(thread_view) = panel
-                    .read(cx)
-                    .conversation_view_for_id(&thread_id, cx)
-                    .and_then(|view| view.read(cx).root_thread_view())
-                else {
-                    return false;
-                };
-                thread_view.update(cx, |thread_view, cx| {
-                    thread_view.rename(title.clone(), window, cx)
-                });
-                true
-            })
-            .unwrap_or(false);
-    }
-    renamed
 }
 
 /// Opens the thread in the agent panel of a window showing its project, without
