@@ -3,8 +3,8 @@
     {
       "value": {
         "linear-gradient": [
-          "srgb:0.83137,0.94902,0.94510,1.00000",
-          "srgb:0.50980,0.78824,0.78431,1.00000"
+          "srgb:0.12157,0.32941,0.34118,1.00000",
+          "srgb:0.03922,0.10588,0.11373,1.00000"
         ],
         "orientation": {
           "start": {
@@ -13,7 +13,7 @@
           },
           "stop": {
             "x": 0.5,
-            "y": 1
+            "y": 0.9
           }
         }
       }
@@ -43,32 +43,9 @@
       "name": "cursor",
       "layers": [
         {
-          "image-name": "paper-cursor.png",
-          "name": "cursor-light",
-          "glass": false,
-          "hidden-specializations": [
-            {
-              "value": false
-            },
-            {
-              "appearance": "dark",
-              "value": true
-            }
-          ]
-        },
-        {
           "image-name": "graphite-cursor.png",
-          "name": "cursor-dark",
-          "glass": false,
-          "hidden-specializations": [
-            {
-              "value": true
-            },
-            {
-              "appearance": "dark",
-              "value": false
-            }
-          ]
+          "name": "cursor",
+          "glass": false
         }
       ],
       "shadow": {
@@ -85,32 +62,9 @@
       "name": "mark",
       "layers": [
         {
-          "image-name": "paper-mark.png",
-          "name": "mark-light",
-          "glass": false,
-          "hidden-specializations": [
-            {
-              "value": false
-            },
-            {
-              "appearance": "dark",
-              "value": true
-            }
-          ]
-        },
-        {
           "image-name": "graphite-mark.png",
-          "name": "mark-dark",
-          "glass": false,
-          "hidden-specializations": [
-            {
-              "value": true
-            },
-            {
-              "appearance": "dark",
-              "value": false
-            }
-          ]
+          "name": "mark",
+          "glass": false
         }
       ],
       "shadow": {

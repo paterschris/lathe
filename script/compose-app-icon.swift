@@ -1,9 +1,9 @@
-// compose-app-icon.swift <out.png> <canvas px> <tile fraction> <top colour> <bottom colour> <layer.png>...
+// compose-app-icon.swift <out.png> <canvas px> <tile fraction> <top color> <bottom color> <layer.png>...
 //
 // Draws a flat app icon tile for Windows, Linux and the macOS PNG fallback:
 // the channel's background gradient (no macOS glass rim) with the Blender
-// layers on top. Colours are hex RGB like 3E3331. The gradient reaches the
-// bottom colour at 90% of the height, matching the dark fill in AppIcon.icon.
+// layers on top. Colors are hex RGB like 3E3331. The gradient reaches the
+// bottom color at 90% of the height, matching the fill in AppIcon.icon.
 import CoreGraphics
 import Foundation
 import ImageIO

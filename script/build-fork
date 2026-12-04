@@ -210,14 +210,14 @@ popd > /dev/null
 cp "target/${target_triple}/release/cli" "${app_path}/Contents/MacOS/cli"
 
 # cargo bundle can only make a flat .icns from the PNGs. Compile the Icon
-# Composer icon with actool so macOS 26+ shows the layered icon (light/dark,
+# Composer icon with actool so macOS 26+ shows the layered icon (dark tile,
 # tinted, clear); actool also writes an AppIcon.icns fallback for older macOS.
 # Reading .icon files needs Xcode 26 or newer, so without it we keep the PNG icon.
 icon_plist=$(mktemp)
 icon_work=$(mktemp -d)
 trap 'rm -f "$icon_plist"; rm -rf "$icon_work"' EXIT
 icon_source="$PWD/crates/zed/resources/AppIcon.icon"
-# Other channels share the artwork but use their own background colours, from
+# Other channels share the artwork but use their own background colors, from
 # the fill-only icon.json that script/generate-app-icons writes per channel.
 if [[ "$channel" != "stable" ]]; then
     channel_icon_json="$PWD/crates/zed/resources/app-icon-channels/${channel}.icon.json"
