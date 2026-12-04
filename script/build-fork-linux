@@ -66,6 +66,10 @@ export CC=${CC:-$(which clang)}
 # release version (updater comparisons, version reporting).
 RELEASE_VERSION="$(grep '^version' crates/zed/Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')"
 export RELEASE_VERSION
+# crates/zed/build.rs picks the X11 window icon from this; unset, it falls
+# back to the dev icon whatever the channel.
+RELEASE_CHANNEL="$(<crates/zed/RELEASE_CHANNEL)"
+export RELEASE_CHANNEL
 # Embed the commit like upstream so the startup banner doesn't say
 # "sha unknown". CI sets this from github.sha (git inside build.rs can
 # fail in containers); locally git works.

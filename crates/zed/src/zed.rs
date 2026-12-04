@@ -1556,7 +1556,7 @@ fn open_about_window(cx: &mut App) {
             ReleaseChannel::Preview => {
                 include_bytes!("../resources/app-icon-preview.png").as_slice()
             }
-            ReleaseChannel::Beta => include_bytes!("../resources/app-icon-preview.png").as_slice(),
+            ReleaseChannel::Beta => include_bytes!("../resources/app-icon-beta.png").as_slice(),
             ReleaseChannel::Stable => include_bytes!("../resources/app-icon.png").as_slice(),
         };
 

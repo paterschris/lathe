@@ -214,11 +214,26 @@ cp "target/${target_triple}/release/cli" "${app_path}/Contents/MacOS/cli"
 # tinted, clear); actool also writes an AppIcon.icns fallback for older macOS.
 # Reading .icon files needs Xcode 26 or newer, so without it we keep the PNG icon.
 icon_plist=$(mktemp)
+icon_work=$(mktemp -d)
+trap 'rm -f "$icon_plist"; rm -rf "$icon_work"' EXIT
+icon_source="$PWD/crates/zed/resources/AppIcon.icon"
+# Other channels share the artwork but use their own background colours, from
+# the fill-only icon.json that script/generate-app-icons writes per channel.
+if [[ "$channel" != "stable" ]]; then
+    channel_icon_json="$PWD/crates/zed/resources/app-icon-channels/${channel}.icon.json"
+    if [[ ! -f "$channel_icon_json" ]]; then
+        echo "error: missing ${channel_icon_json}; run script/generate-app-icons" >&2
+        exit 1
+    fi
+    cp -R "$icon_source" "$icon_work/AppIcon.icon"
+    cp "$channel_icon_json" "$icon_work/AppIcon.icon/icon.json"
+    icon_source="$icon_work/AppIcon.icon"
+fi
 # actool exits 0 even when it compiles nothing (e.g. an Xcode too old to read
 # .icon files), so success is judged by the icon name in its partial plist.
 # The path must be absolute: actool resolved a missing relative .icon path to
 # a cached icon instead of reporting it.
-if actool_output=$(xcrun actool "$PWD/crates/zed/resources/AppIcon.icon" \
+if actool_output=$(xcrun actool "$icon_source" \
         --compile "${app_path}/Contents/Resources" \
         --platform macosx --minimum-deployment-target 12.0 \
         --app-icon AppIcon --output-partial-info-plist "$icon_plist") \
@@ -235,7 +250,6 @@ else
     echo "warning: actool couldn't compile AppIcon.icon (needs Xcode 26+); keeping the PNG app icon" >&2
     echo "${actool_output:-}" >&2
 fi
-rm -f "$icon_plist"
 
 echo ""
 echo "=== Bundle created ==="
