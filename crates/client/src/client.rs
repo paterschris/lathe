@@ -45,7 +45,6 @@ use std::{
     convert::TryFrom,
     future::Future,
     marker::PhantomData,
-    path::PathBuf,
     sync::{
         Arc, LazyLock, Weak,
         atomic::{AtomicU64, Ordering},
@@ -81,9 +80,6 @@ pub static ADMIN_API_TOKEN: LazyLock<Option<String>> = LazyLock::new(|| {
         .ok()
         .filter(|s| !s.is_empty())
 });
-
-pub static ZED_APP_PATH: LazyLock<Option<PathBuf>> =
-    LazyLock::new(|| std::env::var("ZED_APP_PATH").ok().map(PathBuf::from));
 
 pub static ZED_ALWAYS_ACTIVE: LazyLock<bool> =
     LazyLock::new(|| std::env::var("ZED_ALWAYS_ACTIVE").is_ok_and(|e| !e.is_empty()));

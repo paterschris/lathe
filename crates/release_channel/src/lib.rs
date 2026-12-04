@@ -249,16 +249,28 @@ impl ReleaseChannel {
         }
     }
 
-    /// Returns the application ID that's used by Wayland as application ID
-    /// and WM_CLASS on X11.
-    /// This also has to match the bundle identifier for Lathe on macOS.
+    /// Returns the platform-specific application ID for this release channel.
     pub fn app_id(&self) -> &'static str {
-        match self {
-            ReleaseChannel::Dev => "dev.lathe.lathe-Dev",
-            ReleaseChannel::Nightly => "dev.lathe.lathe-Nightly",
-            ReleaseChannel::Preview => "dev.lathe.lathe-Preview",
-            ReleaseChannel::Beta => "dev.lathe.lathe-Beta",
-            ReleaseChannel::Stable => "dev.lathe.lathe",
+        if cfg!(target_os = "windows") {
+            // Must match the AppUserModelID on the Windows installer's shortcuts
+            // (script/bundle-windows.ps1), which still uses upstream's IDs.
+            match self {
+                ReleaseChannel::Dev => "ZedIndustries.Zed.Dev",
+                ReleaseChannel::Nightly => "ZedIndustries.Zed.Nightly",
+                ReleaseChannel::Preview => "ZedIndustries.Zed.Preview",
+                ReleaseChannel::Beta => "ZedIndustries.Zed.Beta",
+                ReleaseChannel::Stable => "ZedIndustries.Zed",
+            }
+        } else {
+            // Used as the Wayland application ID and X11 WM_CLASS.
+            // Must also match the macOS bundle identifier.
+            match self {
+                ReleaseChannel::Dev => "dev.lathe.lathe-Dev",
+                ReleaseChannel::Nightly => "dev.lathe.lathe-Nightly",
+                ReleaseChannel::Preview => "dev.lathe.lathe-Preview",
+                ReleaseChannel::Beta => "dev.lathe.lathe-Beta",
+                ReleaseChannel::Stable => "dev.lathe.lathe",
+            }
         }
     }
 
