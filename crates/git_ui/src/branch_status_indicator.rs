@@ -62,22 +62,23 @@ impl Render for BranchStatusIndicator {
             return Empty.into_any_element();
         };
 
-        let focus_handle = self
+        let Some(focus_handle) = self
             .workspace
             .upgrade()
-            .map(|workspace| workspace.focus_handle(cx));
+            .map(|workspace| workspace.focus_handle(cx))
+        else {
+            return Empty.into_any_element();
+        };
 
-        match render_remote_button(
+        render_remote_button(
             "branch-status-indicator",
             &branch,
             focus_handle,
-            true,
+            None,
             None,
             PopoverMenuHandle::<ContextMenu>::default(),
-        ) {
-            Some(button) => button.into_any_element(),
-            None => Empty.into_any_element(),
-        }
+        )
+        .into_any_element()
     }
 }
 

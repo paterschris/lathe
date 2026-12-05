@@ -527,11 +527,13 @@ message Envelope {
     ResolveGlobalSkillPath resolve_global_skill_path = 502;
     ResolveGlobalSkillPathResponse resolve_global_skill_path_response = 503;
     ApplyGlobalSkillFileOperation apply_global_skill_file_operation = 504;
+    ResourceApprovalRequest resource_approval_request = 505;
+    ResourceApprovalResponse resource_approval_response = 506;
     // Lathe-only messages, renumbered past upstream's range on each sync.
-    GitFileHistory git_file_history = 505;
-    GitFileHistoryResponse git_file_history_response = 506;
-    GitChangeToCommit git_change_to_commit = 507;
-    LoadRangeDiff load_range_diff = 508; // current max
+    GitFileHistory git_file_history = 507;
+    GitFileHistoryResponse git_file_history_response = 508;
+    GitChangeToCommit git_change_to_commit = 509;
+    LoadRangeDiff load_range_diff = 510; // current max
   }
 
   reserved 87 to 88;
@@ -628,4 +630,13 @@ message SpawnKernelResponse {
 message KillKernel {
   string kernel_id = 1;
   uint64 project_id = 2;
+}
+
+message ResourceApprovalRequest {
+  uint64 project_id = 1;
+  string request_json = 2;
+}
+
+message ResourceApprovalResponse {
+  bool allowed = 1;
 }

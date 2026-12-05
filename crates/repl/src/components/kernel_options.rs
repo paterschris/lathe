@@ -187,7 +187,7 @@ pub struct KernelPickerDelegate {
     filtered_entries: Vec<KernelPickerEntry>,
     selected_kernelspec: Option<KernelSpecification>,
     selected_index: usize,
-    on_select: OnSelect,
+    on_select: Rc<dyn Fn(KernelSpecification, &mut Window, &mut App)>,
 }
 
 impl<T, TT> KernelSelector<T, TT>
@@ -493,44 +493,45 @@ where
     T: PopoverTrigger + ButtonCommon,
     TT: Fn(&mut Window, &mut App) -> AnyView + 'static,
 {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         // Kernel discovery deliberately does not happen here. It shells out to find
         // interpreters, and doing that from a render path makes the first paint of a
         // view spawn subprocesses, which also deadlocks anything trying to paint this
         // in a test. Call sites call `ReplStore::ensure_kernelspecs` when they are
         // created instead.
-        let store = ReplStore::global(cx).read(cx);
+        let on_select: Rc<dyn Fn(KernelSpecification, &mut Window, &mut App)> =
+            self.on_select.into();
+        let worktree_id = self.worktree_id;
 
-        let all_entries = build_grouped_entries(store, self.worktree_id);
-        let selected_kernelspec = store.active_kernelspec(self.worktree_id, None, cx);
-        let selected_index = all_entries
-            .iter()
-            .position(|entry| {
-                if let KernelPickerEntry::Kernel { spec, .. } = entry {
-                    selected_kernelspec.as_ref() == Some(spec)
-                } else {
-                    false
-                }
-            })
-            .unwrap_or_else(|| KernelPickerDelegate::first_selectable_index(&all_entries));
-
-        let on_select = self.on_select;
-
-        // Built when the menu opens, not here. Creating a `Picker` entity spawns work to
-        // compute its matches, so doing it during render allocated an entity and started
-        // a task on every frame, then dropped both when the frame ended. Besides the
-        // waste, dropping a picker mid-flight blocks on the task it spawned, which
-        // deadlocks anything painting this in a test.
-        let menu_entries = all_entries;
+        // The picker is built when the menu opens, not here. Creating a `Picker` entity
+        // spawns work to compute its matches, so doing it during render allocated an
+        // entity and started a task on every frame.
         PopoverMenu::new("kernel-switcher")
             .menu(move |window, cx| {
+                let store = ReplStore::global(cx);
+                let store = store.read(cx);
+
+                let all_entries = build_grouped_entries(store, worktree_id);
+                let selected_kernelspec = store.active_kernelspec(worktree_id, None, cx);
+                let selected_index = all_entries
+                    .iter()
+                    .position(|entry| {
+                        if let KernelPickerEntry::Kernel { spec, .. } = entry {
+                            selected_kernelspec.as_ref() == Some(spec)
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or_else(|| KernelPickerDelegate::first_selectable_index(&all_entries));
+
                 let delegate = KernelPickerDelegate {
                     on_select: on_select.clone(),
-                    all_entries: menu_entries.clone(),
-                    filtered_entries: menu_entries.clone(),
-                    selected_kernelspec: selected_kernelspec.clone(),
+                    all_entries: all_entries.clone(),
+                    filtered_entries: all_entries,
+                    selected_kernelspec,
                     selected_index,
                 };
+
                 Some(cx.new(|cx| {
                     let picker = cx.new(|cx| {
                         Picker::list(delegate, window, cx)

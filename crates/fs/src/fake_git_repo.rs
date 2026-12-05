@@ -71,6 +71,7 @@ pub struct FakeGitRepositoryState {
     pub oids: HashMap<Oid, Vec<u8>>,
     pub blames: HashMap<RepoPath, Blame>,
     pub blames_at_revision: HashMap<(RepoPath, Oid), Blame>,
+    pub paths_with_filter_or_ident: HashSet<RepoPath>,
     pub current_branch_name: Option<String>,
     pub default_branch_ref: Option<String>,
     pub branches: HashSet<String>,
@@ -105,6 +106,7 @@ impl FakeGitRepositoryState {
             conflict_stages: Default::default(),
             blames: Default::default(),
             blames_at_revision: Default::default(),
+            paths_with_filter_or_ident: Default::default(),
             current_branch_name: Default::default(),
             default_branch_ref: Some("refs/remotes/origin/main".into()),
             branches: Default::default(),
@@ -442,6 +444,24 @@ impl GitRepository for FakeGitRepository {
                 .collect())
         });
         self.executor.spawn(fut).boxed()
+    }
+
+    fn load_textconv_revision(&self, revision: String) -> BoxFuture<'_, Result<Vec<u8>>> {
+        let contents = self.load_revisions(vec![revision]);
+        async move {
+            contents
+                .await?
+                .pop()
+                .flatten()
+                .context("revision not found")
+        }
+        .boxed()
+    }
+
+    fn has_filter_or_ident_attribute(&self, path: RepoPath) -> BoxFuture<'_, Result<bool>> {
+        self.with_state_async(false, move |state| {
+            Ok(state.paths_with_filter_or_ident.contains(&path))
+        })
     }
 
     fn show(&self, commit: String) -> BoxFuture<'_, Result<CommitDetails>> {

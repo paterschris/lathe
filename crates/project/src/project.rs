@@ -103,8 +103,8 @@ use lsp::{
 pub use lsp_command::EditPredictionDefinition;
 use lsp_command::*;
 use lsp_store::{CompletionDocumentation, LspFormatTarget, OpenLspBufferHandle};
+use managed_resources::ManagedResourceStore;
 pub use manifest_tree::ManifestProvidersStore;
-use node_runtime::NodeRuntime;
 use parking_lot::Mutex;
 pub use prettier_store::PrettierStore;
 use project_settings::{ProjectSettings, SettingsObserver, SettingsObserverEvent};
@@ -245,7 +245,7 @@ pub struct Project {
     remotely_created_models: Arc<Mutex<RemotelyCreatedModels>>,
     terminals: Terminals,
     active_aws_profile: terminals::ActiveAwsProfile,
-    node: Option<NodeRuntime>,
+    node: Option<Entity<ManagedResourceStore>>,
     search_history: SearchHistory,
     search_included_history: SearchHistory,
     search_excluded_history: SearchHistory,
@@ -336,6 +336,18 @@ pub struct ToastLink {
     pub url: &'static str,
 }
 
+#[derive(Clone, Debug)]
+pub struct ResourceApprovalRequest {
+    pub request: managed_resources::ResourcePermissionRequest,
+    pub response: async_channel::Sender<bool>,
+}
+
+impl PartialEq for ResourceApprovalRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.request == other.request && self.response.same_channel(&other.response)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     LanguageServerAdded(LanguageServerId, LanguageServerName, Option<WorktreeId>),
@@ -367,6 +379,7 @@ pub enum Event {
         notification_id: SharedString,
     },
     LanguageServerPrompt(LanguageServerPromptRequest),
+    ResourceApproval(ResourceApprovalRequest),
     LanguageServerShowDocument(LanguageServerShowDocumentRequest),
     LanguageNotFound(Entity<Buffer>),
     ActiveEntryChanged(Option<ProjectEntryId>),
@@ -446,8 +459,6 @@ pub enum Event {
         source: BufferEditSource,
     },
 }
-
-pub struct AgentLocationChanged;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub struct ProjectPath {
@@ -1293,7 +1304,7 @@ impl Project {
 
     pub fn local(
         client: Arc<Client>,
-        node: NodeRuntime,
+        node: Entity<ManagedResourceStore>,
         user_store: Entity<UserStore>,
         languages: Arc<LanguageRegistry>,
         fs: Arc<dyn Fs>,
@@ -1501,7 +1512,7 @@ impl Project {
     pub fn remote(
         remote: Entity<RemoteClient>,
         client: Arc<Client>,
-        node: NodeRuntime,
+        node: Entity<ManagedResourceStore>,
         user_store: Entity<UserStore>,
         languages: Arc<LanguageRegistry>,
         fs: Arc<dyn Fs>,
@@ -1759,6 +1770,7 @@ impl Project {
             remote_proto.add_entity_message_handler(Self::handle_global_skills_changed);
             remote_proto.add_entity_message_handler(Self::handle_telemetry_event);
             remote_proto.add_entity_request_handler(Self::handle_language_server_prompt_request);
+            remote_proto.add_entity_request_handler(Self::handle_resource_approval_request);
             remote_proto
                 .add_entity_request_handler(Self::handle_language_server_show_document_request);
             remote_proto.add_entity_message_handler(Self::handle_hide_toast);
@@ -2155,7 +2167,7 @@ impl Project {
         let project = cx.update(|cx| {
             Project::local(
                 client,
-                node_runtime::NodeRuntime::unavailable(),
+                cx.new(|_| ManagedResourceStore::default()),
                 user_store,
                 Arc::new(languages),
                 fs,
@@ -2215,7 +2227,7 @@ impl Project {
         let project = cx.update(|cx| {
             Project::local(
                 client,
-                node_runtime::NodeRuntime::unavailable(),
+                cx.new(|_| ManagedResourceStore::default()),
                 user_store,
                 Arc::new(languages),
                 fs,
@@ -2360,7 +2372,7 @@ impl Project {
     }
 
     #[inline]
-    pub fn node_runtime(&self) -> Option<&NodeRuntime> {
+    pub fn managed_resources(&self) -> Option<&Entity<ManagedResourceStore>> {
         self.node.as_ref()
     }
 
@@ -5904,6 +5916,25 @@ impl Project {
                 .log_err();
         });
         Ok(())
+    }
+
+    async fn handle_resource_approval_request(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::ResourceApprovalRequest>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::ResourceApprovalResponse> {
+        let request = serde_json::from_str(&envelope.payload.request_json)?;
+        let (response, receiver) = async_channel::bounded(1);
+        this.update(&mut cx, |_, cx| {
+            cx.emit(Event::ResourceApproval(ResourceApprovalRequest {
+                request,
+                response,
+            }));
+        });
+        drop(this);
+        Ok(proto::ResourceApprovalResponse {
+            allowed: receiver.recv().await.unwrap_or(false),
+        })
     }
 
     async fn handle_language_server_prompt_request(

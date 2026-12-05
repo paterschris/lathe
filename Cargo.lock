@@ -1214,7 +1214,6 @@ dependencies = [
  "async-global-executor",
  "async-io",
  "async-lock",
- "async-process",
  "crossbeam-utils",
  "futures-channel",
  "futures-core",
@@ -1255,15 +1254,18 @@ dependencies = [
 
 [[package]]
 name = "async-tar"
-version = "0.6.1"
-source = "git+https://github.com/zed-industries/async-tar?rev=bd3ad6f89df9a9da7a8535958756d6bf465936a0#bd3ad6f89df9a9da7a8535958756d6bf465936a0"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "943595197b025ff19fadcca5d6db0ba3d0be059a8de984baa1d52125090e4fe9"
 dependencies = [
- "async-std",
- "filetime",
+ "async-fs",
+ "blocking",
  "futures-core",
+ "futures-lite 2.6.1",
  "libc",
- "redox_syscall 0.7.5",
+ "redox_syscall 0.9.5",
  "xattr",
+ "zerocopy",
 ]
 
 [[package]]
@@ -3372,7 +3374,6 @@ dependencies = [
  "menu",
  "multi_buffer",
  "nanoid",
- "node_runtime",
  "notifications",
  "parking_lot",
  "pretty_assertions",
@@ -3586,7 +3587,6 @@ dependencies = [
  "gpui_platform",
  "language",
  "log",
- "node_runtime",
  "notifications",
  "project",
  "release_channel",
@@ -3769,6 +3769,7 @@ dependencies = [
  "language",
  "log",
  "lsp",
+ "managed_resources",
  "node_runtime",
  "parking_lot",
  "paths",
@@ -4628,7 +4629,7 @@ dependencies = [
  "http_client",
  "language",
  "log",
- "node_runtime",
+ "managed_resources",
  "parking_lot",
  "paths",
  "proto",
@@ -4669,6 +4670,7 @@ dependencies = [
  "http_client",
  "language",
  "log",
+ "managed_resources",
  "node_runtime",
  "paths",
  "serde_json",
@@ -5483,8 +5485,8 @@ dependencies = [
  "languages",
  "log",
  "lsp",
+ "managed_resources",
  "menu",
- "node_runtime",
  "ollama",
  "open_ai",
  "parking_lot",
@@ -5551,7 +5553,7 @@ dependencies = [
  "languages",
  "libc",
  "log",
- "node_runtime",
+ "managed_resources",
  "open_ai",
  "paths",
  "pretty_assertions",
@@ -5563,7 +5565,6 @@ dependencies = [
  "serde",
  "serde_json",
  "settings",
- "shellexpand",
  "similar",
  "smol",
  "sqlez",
@@ -5575,7 +5576,6 @@ dependencies = [
  "toml 0.9.8",
  "util",
  "wasmtime",
- "watch",
  "workspace",
  "zeta_prompt",
 ]
@@ -6135,7 +6135,7 @@ dependencies = [
  "language_model",
  "language_models",
  "languages",
- "node_runtime",
+ "managed_resources",
  "paths",
  "project",
  "prompt_store",
@@ -6144,12 +6144,10 @@ dependencies = [
  "serde",
  "serde_json",
  "settings",
- "shellexpand",
  "terminal_view",
  "theme",
  "theme_settings",
  "util",
- "watch",
 ]
 
 [[package]]
@@ -6317,6 +6315,7 @@ dependencies = [
  "language_extension",
  "log",
  "lsp",
+ "managed_resources",
  "moka",
  "node_runtime",
  "parking_lot",
@@ -6600,16 +6599,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "filetime"
-version = "0.2.29"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c287a33c7f0a620c38e641e7f60827713987b3c0f26e8ddc9462cc69cf75759"
-dependencies = [
- "cfg-if",
- "libc",
-]
-
-[[package]]
 name = "find-msvc-tools"
 version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6846,7 +6835,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
- "async-std",
  "async-tar",
  "async-trait",
  "collections",
@@ -7708,7 +7696,6 @@ dependencies = [
  "backtrace",
  "bench_metrics",
  "bitflags 2.13.1",
- "chrono",
  "criterion",
  "derive_more",
  "dioxus-cli-config",
@@ -7731,6 +7718,7 @@ dependencies = [
  "image",
  "inventory",
  "itertools 0.14.0",
+ "jiff",
  "libc",
  "log",
  "lyon_extra",
@@ -8029,6 +8017,7 @@ dependencies = [
  "raw-window-handle",
  "smallvec",
  "swash",
+ "ttf-parser",
  "unicode-bidi",
  "unicode-segmentation",
  "web-sys",
@@ -9416,10 +9405,12 @@ checksum = "be1f93b8b1eb69c77f24bbb0afdf66f54b632ee39af40ca21c4365a1d7347e49"
 dependencies = [
  "jiff-static",
  "jiff-tzdb-platform",
+ "js-sys",
  "log",
  "portable-atomic",
  "portable-atomic-util",
  "serde",
+ "wasm-bindgen",
  "windows-sys 0.59.0",
 ]
 
@@ -9576,6 +9567,7 @@ dependencies = [
  "feature_flags",
  "fs",
  "gpui",
+ "jsonschema",
  "language",
  "parking_lot",
  "paths",
@@ -10168,14 +10160,17 @@ dependencies = [
  "globset",
  "gpui",
  "grammars",
+ "http_client",
  "indoc",
  "itertools 0.14.0",
  "json_schema_store",
  "language",
  "log",
  "lsp",
+ "managed_resources",
  "node_runtime",
  "parking_lot",
+ "paths",
  "pet",
  "pet-conda",
  "pet-core",
@@ -11027,6 +11022,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
+name = "managed_resources"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures 0.3.34",
+ "gpui",
+ "semver",
+ "serde",
+ "serde_json",
+ "settings",
+ "settings_content",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "manatee"
 version = "0.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11063,9 +11073,9 @@ dependencies = [
  "languages",
  "linkify",
  "log",
+ "managed_resources",
  "markup5ever_rcdom",
  "mermaid_render",
- "node_runtime",
  "pulldown-cmark 0.13.6",
  "settings",
  "smallvec",
@@ -11880,17 +11890,20 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-compression",
- "async-std",
  "async-tar",
  "async-trait",
  "chrono",
  "futures 0.3.34",
+ "gpui",
  "http_client",
  "log",
+ "managed_resources",
  "paths",
  "semver",
  "serde",
  "serde_json",
+ "settings",
+ "shellexpand",
  "smol",
  "tempfile",
  "thiserror 2.0.21",
@@ -14398,6 +14411,7 @@ dependencies = [
  "language",
  "log",
  "lsp",
+ "managed_resources",
  "node_runtime",
  "parking_lot",
  "paths",
@@ -14621,6 +14635,7 @@ dependencies = [
  "language",
  "log",
  "lsp",
+ "managed_resources",
  "markdown",
  "node_runtime",
  "parking_lot",
@@ -14684,14 +14699,13 @@ dependencies = [
  "gpui_platform",
  "http_client",
  "language",
- "node_runtime",
+ "managed_resources",
  "project",
  "release_channel",
  "remote",
  "rpassword",
  "semver",
  "settings",
- "watch",
 ]
 
 [[package]]
@@ -15546,7 +15560,6 @@ dependencies = [
  "language",
  "log",
  "menu",
- "node_runtime",
  "open_path_prompt",
  "ordered-float 5.5.0",
  "paths",
@@ -15582,9 +15595,9 @@ dependencies = [
 
 [[package]]
 name = "redox_syscall"
-version = "0.7.5"
+version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4666a1a60d8412eab19d94f6d13dcc9cea0a5ef4fdf6a5db306537413c661b1b"
+checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags 2.13.1",
 ]
@@ -15796,8 +15809,8 @@ dependencies = [
  "libc",
  "log",
  "lsp",
+ "managed_resources",
  "net",
- "node_runtime",
  "paths",
  "pretty_assertions",
  "project",
@@ -15825,7 +15838,6 @@ dependencies = [
  "unindent",
  "util",
  "uuid",
- "watch",
  "workspace",
  "worktree",
  "zlog",
@@ -16520,7 +16532,6 @@ version = "0.1.0"
 dependencies = [
  "async-task",
  "backtrace",
- "chrono",
  "flume 0.12.0",
  "futures 0.3.34",
  "parking_lot",
@@ -17388,7 +17399,6 @@ dependencies = [
  "language_model",
  "log",
  "menu",
- "node_runtime",
  "notifications",
  "platform_title_bar",
  "pretty_assertions",
@@ -18633,10 +18643,11 @@ dependencies = [
 
 [[package]]
 name = "taffy"
-version = "0.15.0"
+version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c8480887e8803986d96a7173729565520d4bbb721ad6b7ad6941a22897207aa"
+checksum = "0540afe6467b1fe9ac55f748212d517f3ae349e77c00aaafb3e57095576c2c8b"
 dependencies = [
+ "rustc-hash 2.1.3",
  "serde",
  "slotmap",
  "smallvec",
@@ -18699,8 +18710,8 @@ dependencies = [
  "itertools 0.14.0",
  "language",
  "languages",
+ "managed_resources",
  "menu",
- "node_runtime",
  "picker",
  "project",
  "serde_json",
@@ -20306,7 +20317,6 @@ dependencies = [
  "schemars 1.0.4",
  "serde",
  "serde_json",
- "serde_json_lenient",
  "shlex 2.0.1",
  "smol",
  "tempfile",
@@ -22772,10 +22782,11 @@ dependencies = [
  "language",
  "log",
  "lsp",
+ "managed_resources",
  "markdown",
  "menu",
- "node_runtime",
  "parking_lot",
+ "paths",
  "postage",
  "pretty_assertions",
  "project",
@@ -23042,6 +23053,7 @@ dependencies = [
  "itertools 0.14.0",
  "regex",
  "reqwest_client",
+ "semver",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -23350,6 +23362,7 @@ dependencies = [
  "log",
  "lsp_command_selector",
  "lsp_locations",
+ "managed_resources",
  "markdown",
  "markdown_preview",
  "menu",
@@ -23358,7 +23371,6 @@ dependencies = [
  "miniprofiler_ui",
  "mobile_dev",
  "nix 0.30.1",
- "node_runtime",
  "notifications",
  "onboarding",
  "outline",
@@ -23395,7 +23407,6 @@ dependencies = [
  "settings",
  "settings_profile_selector",
  "settings_ui",
- "shellexpand",
  "sidebar",
  "smol",
  "snippet_provider",
@@ -23427,7 +23438,6 @@ dependencies = [
  "uuid",
  "vim",
  "vim_mode_setting",
- "watch",
  "web_search",
  "web_search_providers",
  "which_key",

@@ -795,15 +795,6 @@ impl MessageEditor {
             .all(char::is_whitespace)
     }
 
-    pub fn is_completions_menu_visible(&self, cx: &App) -> bool {
-        self.editor
-            .read(cx)
-            .context_menu()
-            .borrow()
-            .as_ref()
-            .is_some_and(|menu| matches!(menu, CodeContextMenu::Completions(_)) && menu.visible())
-    }
-
     #[cfg(test)]
     pub fn mention_set(&self) -> &Entity<MentionSet> {
         &self.mention_set
@@ -1129,10 +1120,6 @@ impl MessageEditor {
             });
         }
         cx.emit(MessageEditorEvent::Send)
-    }
-
-    pub fn trigger_completion_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.insert_context_prefix("@", window, cx);
     }
 
     pub fn insert_context_type(
