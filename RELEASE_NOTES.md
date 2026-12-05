@@ -2,6 +2,39 @@
 
 Most recent releases first. Beta releases (`-beta` suffix) ship as GitHub pre-releases and typically batch new features ahead of a stable cut.
 
+## v1.27.0-beta - 2026-12-05
+
+A new app icon, change marks for files outside git, and another upstream Zed sync (99 commits, heavy on performance and leak fixes).
+
+### Lathe
+
+- **New app icon.** A simpler mark (code braces around a copper cursor) on its own color for each channel, so you can tell Stable, Beta, Preview, Nightly and Dev apart in the Dock and taskbar. macOS 26 gets the tinted and clear styles. Beta no longer borrows other channels' icons on Linux and in the About window.
+- **Change marks everywhere.** Set `"git": { "git_gutter": "all_files" }` to get gutter change marks in files outside a git repository (against their last save) and in scratch tabs (against their contents when opened or restored). Hunk revert works against that baseline too. Off by default; `"tracked_files"` is unchanged.
+
+### Node.js and npm downloads
+
+Zed now routes every Node.js and npm download through a new permissions system, configured under `experimental.permissions` (allows everything by default). Lathe's `allow_binary_downloads` and `prompt_before_binary_downloads` no longer cover Node.js or npm; they still cover language servers, debug adapters and extension downloads.
+
+### Agent
+
+- Thread titles sync both ways with ACP agents that support it.
+- `terminal_tool` output limit is configurable.
+- New action to open the thread import modal from the sidebar.
+- Fixes for Anthropic ordering after interrupted thinking, Google AI responses without a role, and ChatGPT Subscription model discovery after network failures.
+
+### Faster, leaner
+
+- Less per-frame work in the editor, Git panel and tab menus, tree-sitter queries compiled in parallel, and project search caps matches per buffer.
+- Memory leaks fixed in status toasts, the Git panel, View Commit, inline assists and the GPU sprite atlas.
+
+### Also
+
+- macOS Quick Look in the Project Panel.
+- Git graph shows more references when there's room, and file diffs reuse tabs better with multi-selection.
+- Markdown Preview uses the selected theme for all of its styling.
+- Outline items no longer preview on hover.
+- Fixes for cut on the last line, blame in non-UTF-8 files, inlay hints duplicating on server restart, launch.json imports with trailing commas, and several Windows issues (caption buttons, RTL text, pop-up borders, taskbar grouping).
+
 ## v1.26.0-beta - 2026-11-30
 
 Synced with upstream Zed again. 237 commits, so this one's mostly theirs: a lot of performance work, a pile of dev container fixes, and a few agent features.
