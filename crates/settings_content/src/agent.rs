@@ -336,6 +336,11 @@ pub struct AgentSettingsContent {
     ///
     /// Default: false
     pub single_file_review: Option<bool>,
+    /// Whether to put changes that external agents write to files themselves (with their
+    /// own tools, outside the editor) up for review, like the Zed agent's edits.
+    ///
+    /// Default: false
+    pub review_external_agent_edits: Option<bool>,
     /// Additional parameters for language model requests. When making a request
     /// to a model, parameters will be taken from the last entry in this list
     /// that matches the model's provider and name. In each entry, both provider

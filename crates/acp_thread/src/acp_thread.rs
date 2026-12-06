@@ -6,6 +6,7 @@ mod connection;
 pub mod content;
 mod diff;
 pub mod elicitation;
+mod external_edits;
 mod mention;
 pub mod notices;
 pub mod prompt_capabilities;
@@ -3862,6 +3863,10 @@ pub struct AcpThread {
     project: Entity<Project>,
     action_log: Entity<ActionLog>,
     shared_buffers: HashMap<Entity<Buffer>, BufferSnapshot>,
+    /// Tool calls whose reported file changes were already put up for review.
+    reviewed_external_edits: HashSet<acp_v2::ToolCallId>,
+    /// Reported file changes waiting for their file to reload, to be reviewed together.
+    pending_external_edits: HashMap<PathBuf, Vec<external_edits::ReportedEdit>>,
     turn_id: u32,
     running_turn: Option<RunningTurn>,
     connection: Rc<dyn AgentConnection>,
@@ -4199,6 +4204,8 @@ impl AcpThread {
             },
             action_log,
             shared_buffers: Default::default(),
+            reviewed_external_edits: HashSet::default(),
+            pending_external_edits: HashMap::default(),
             entries: Default::default(),
             notices: Vec::new(),
             next_notice_id: 0,
@@ -26657,5 +26664,738 @@ mod tests {
             .expect("backend should still be running");
         request.await.expect("turn should complete");
         assert_eq!(cx.active_idle_sleep_preventions(), 0);
+    }
+
+    fn set_review_external_agent_edits(enabled: bool, cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |content| {
+                    content
+                        .agent
+                        .get_or_insert_default()
+                        .review_external_agent_edits = Some(enabled);
+                });
+            });
+        });
+    }
+
+    /// Applies a live update the way the ACP connection does, then lets the thread
+    /// review the tool call's reported edits.
+    fn report_tool_call(
+        thread: &Entity<AcpThread>,
+        id: &str,
+        update: acp_v1::SessionUpdate,
+        cx: &mut TestAppContext,
+    ) {
+        thread.update(cx, |thread, cx| {
+            thread.handle_session_update(update, cx).unwrap();
+            thread.review_external_agent_edits(&acp_v2::ToolCallId::new(id), cx);
+        });
+        cx.run_until_parked();
+    }
+
+    /// Reports an edit the way T3 Code's adapter does: the call starts with only the
+    /// file's location, finishes, and then sends its diff.
+    fn report_external_edit(
+        thread: &Entity<AcpThread>,
+        id: &str,
+        path: &Path,
+        old_text: &str,
+        new_text: &str,
+        cx: &mut TestAppContext,
+    ) {
+        report_tool_call(
+            thread,
+            id,
+            acp_v1::SessionUpdate::ToolCall(
+                acp_v1::ToolCall::new(id.to_string(), "Edit file")
+                    .kind(acp_v1::ToolKind::Edit)
+                    .status(acp_v1::ToolCallStatus::InProgress)
+                    .locations(vec![acp_v1::ToolCallLocation::new(path.to_path_buf())]),
+            ),
+            cx,
+        );
+        report_tool_call(
+            thread,
+            id,
+            acp_v1::SessionUpdate::ToolCallUpdate(acp_v1::ToolCallUpdate::new(
+                id.to_string(),
+                acp_v1::ToolCallUpdateFields::new().status(acp_v1::ToolCallStatus::Completed),
+            )),
+            cx,
+        );
+        report_tool_call(
+            thread,
+            id,
+            acp_v1::SessionUpdate::ToolCallUpdate(acp_v1::ToolCallUpdate::new(
+                id.to_string(),
+                acp_v1::ToolCallUpdateFields::new()
+                    .status(acp_v1::ToolCallStatus::Completed)
+                    .content(vec![acp_v1::ToolCallContent::Diff(
+                        acp_v1::Diff::new(path.to_path_buf(), new_text).old_text(old_text),
+                    )]),
+            )),
+            cx,
+        );
+        // Let a review that's waiting for more reports go ahead.
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+    }
+
+    /// The old text of each hunk waiting for review, by file name.
+    fn review_hunks(thread: &Entity<AcpThread>, cx: &TestAppContext) -> Vec<(String, Vec<String>)> {
+        cx.read(|cx| {
+            thread
+                .read(cx)
+                .action_log()
+                .read(cx)
+                .changed_buffers(cx)
+                .map(|(buffer, diff)| {
+                    let snapshot = buffer.read(cx).snapshot();
+                    let name = buffer
+                        .read(cx)
+                        .file()
+                        .map(|file| file.file_name(cx).to_string())
+                        .unwrap_or_default();
+                    let diff = diff.read(cx);
+                    let old_texts = diff
+                        .snapshot(cx)
+                        .hunks(&snapshot)
+                        .map(|hunk| {
+                            diff.base_text(cx)
+                                .text_for_range(hunk.diff_base_byte_range)
+                                .collect::<String>()
+                        })
+                        .collect();
+                    (name, old_texts)
+                })
+                .collect()
+        })
+    }
+
+    async fn thread_for_external_edits(
+        fs: &Arc<FakeFs>,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Project>, Entity<AcpThread>) {
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let connection = Rc::new(FakeAgentConnection::new());
+        let thread = cx
+            .update(|cx| {
+                connection.new_session(
+                    project.clone(),
+                    PathList::new(&[Path::new(path!("/project"))]),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        (project, thread)
+    }
+
+    #[gpui::test]
+    async fn test_external_agent_edits_are_reviewed(cx: &mut TestAppContext) {
+        init_test(cx);
+        set_review_external_agent_edits(true, cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({ "open.txt": "a\nb\nc\n", "closed.txt": "x\ny\nz\n" }),
+        )
+        .await;
+        let (project, thread) = thread_for_external_edits(&fs, cx).await;
+        let open_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("project/open.txt", cx)
+            })
+            .unwrap();
+        let open_buffer = project
+            .update(cx, |project, cx| project.open_buffer(open_path, cx))
+            .await
+            .unwrap();
+
+        // The agent writes both files on disk, then reports the edits.
+        fs.insert_file(path!("/project/open.txt"), b"a\nB\nc\n".to_vec())
+            .await;
+        fs.insert_file(path!("/project/closed.txt"), b"x\nY\nz\n".to_vec())
+            .await;
+        cx.run_until_parked();
+        assert_eq!(
+            open_buffer.read_with(cx, |buffer, _| buffer.text()),
+            "a\nB\nc\n"
+        );
+        assert_eq!(review_hunks(&thread, cx), vec![]);
+
+        report_external_edit(
+            &thread,
+            "edit-open",
+            Path::new(path!("/project/open.txt")),
+            "b",
+            "B",
+            cx,
+        );
+        report_external_edit(
+            &thread,
+            "edit-closed",
+            Path::new(path!("/project/closed.txt")),
+            "y",
+            "Y",
+            cx,
+        );
+        let mut hunks = review_hunks(&thread, cx);
+        hunks.sort();
+        assert_eq!(
+            hunks,
+            vec![
+                ("closed.txt".to_string(), vec!["y\n".to_string()]),
+                ("open.txt".to_string(), vec!["b\n".to_string()]),
+            ]
+        );
+
+        // A repeated update of a reviewed call isn't applied twice.
+        report_tool_call(
+            &thread,
+            "edit-open",
+            acp_v1::SessionUpdate::ToolCallUpdate(acp_v1::ToolCallUpdate::new(
+                "edit-open",
+                acp_v1::ToolCallUpdateFields::new().title("Edited open.txt"),
+            )),
+            cx,
+        );
+        let mut hunks = review_hunks(&thread, cx);
+        hunks.sort();
+        assert_eq!(hunks[1], ("open.txt".to_string(), vec!["b\n".to_string()]));
+
+        // Reject puts the original text back on disk.
+        thread
+            .read_with(cx, |thread, _| thread.action_log().clone())
+            .update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        assert_eq!(
+            String::from_utf8(fs.read_file_sync(path!("/project/open.txt")).unwrap()).unwrap(),
+            "a\nb\nc\n"
+        );
+        assert_eq!(
+            String::from_utf8(fs.read_file_sync(path!("/project/closed.txt")).unwrap()).unwrap(),
+            "x\ny\nz\n"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_external_agent_edits_wait_for_the_reload(cx: &mut TestAppContext) {
+        init_test(cx);
+        set_review_external_agent_edits(true, cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ "file.txt": "a\nb\nc\n" }))
+            .await;
+        let (project, thread) = thread_for_external_edits(&fs, cx).await;
+        let path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("project/file.txt", cx)
+            })
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(path, cx))
+            .await
+            .unwrap();
+
+        // The editor hasn't noticed the write when the agent reports it.
+        fs.pause_events();
+        fs.insert_file(path!("/project/file.txt"), b"a\nB\nc\n".to_vec())
+            .await;
+        report_external_edit(
+            &thread,
+            "edit",
+            Path::new(path!("/project/file.txt")),
+            "b",
+            "B",
+            cx,
+        );
+        assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), "a\nb\nc\n");
+        assert_eq!(review_hunks(&thread, cx), vec![]);
+
+        fs.unpause_events_and_flush();
+        cx.executor().advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
+        assert_eq!(
+            review_hunks(&thread, cx),
+            vec![("file.txt".to_string(), vec!["b\n".to_string()])]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_external_agent_edits_need_the_setting(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ "file.txt": "a\nb\nc\n" }))
+            .await;
+        let (_project, thread) = thread_for_external_edits(&fs, cx).await;
+
+        fs.insert_file(path!("/project/file.txt"), b"a\nB\nc\n".to_vec())
+            .await;
+        report_external_edit(
+            &thread,
+            "edit",
+            Path::new(path!("/project/file.txt")),
+            "b",
+            "B",
+            cx,
+        );
+        assert_eq!(review_hunks(&thread, cx), vec![]);
+    }
+
+    #[gpui::test]
+    async fn test_external_agent_edits_that_cant_be_placed_are_skipped(cx: &mut TestAppContext) {
+        init_test(cx);
+        set_review_external_agent_edits(true, cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ "file.txt": "B\nB\n" }))
+            .await;
+        let (_project, thread) = thread_for_external_edits(&fs, cx).await;
+
+        // The new text appears twice, so the edit could have been either line.
+        fs.insert_file(path!("/project/file.txt"), b"B\nB\nc\n".to_vec())
+            .await;
+        report_external_edit(
+            &thread,
+            "edit",
+            Path::new(path!("/project/file.txt")),
+            "b",
+            "B",
+            cx,
+        );
+        assert_eq!(review_hunks(&thread, cx), vec![]);
+    }
+
+    #[gpui::test]
+    async fn test_replayed_external_agent_edits_stay_out_of_review(cx: &mut TestAppContext) {
+        init_test(cx);
+        set_review_external_agent_edits(true, cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ "file.txt": "a\nB\nc\n" }))
+            .await;
+        let (_project, thread) = thread_for_external_edits(&fs, cx).await;
+
+        // The connection skips calls replayed from history; a later live update to one
+        // doesn't bring its edit back.
+        thread.update(cx, |thread, _| {
+            thread.skip_external_agent_edits(&acp_v2::ToolCallId::new("old-edit"))
+        });
+        report_external_edit(
+            &thread,
+            "old-edit",
+            Path::new(path!("/project/file.txt")),
+            "b",
+            "B",
+            cx,
+        );
+        assert_eq!(review_hunks(&thread, cx), vec![]);
+    }
+
+    #[gpui::test]
+    async fn test_edits_written_through_the_editor_are_reviewed_once(cx: &mut TestAppContext) {
+        init_test(cx);
+        set_review_external_agent_edits(true, cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ "file.txt": "a\nb\nc\nd\n" }))
+            .await;
+        let (_project, thread) = thread_for_external_edits(&fs, cx).await;
+
+        // The agent writes through the editor and also reports the diff.
+        thread
+            .update(cx, |thread, cx| {
+                thread.write_text_file(
+                    path!("/project/file.txt").into(),
+                    "a\nB\nc\nd\n".to_string(),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        let written = review_hunks(&thread, cx);
+        assert_eq!(
+            written,
+            vec![("file.txt".to_string(), vec!["b\n".to_string()])]
+        );
+        report_external_edit(
+            &thread,
+            "edit",
+            Path::new(path!("/project/file.txt")),
+            "b",
+            "B",
+            cx,
+        );
+        assert_eq!(review_hunks(&thread, cx), written);
+    }
+
+    #[gpui::test]
+    async fn test_quick_external_agent_edits_to_one_file(cx: &mut TestAppContext) {
+        init_test(cx);
+        set_review_external_agent_edits(true, cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ "file.txt": "a\nb\nc\n" }))
+            .await;
+        let (project, thread) = thread_for_external_edits(&fs, cx).await;
+        let path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("project/file.txt", cx)
+            })
+            .unwrap();
+        let _buffer = project
+            .update(cx, |project, cx| project.open_buffer(path, cx))
+            .await
+            .unwrap();
+
+        // Two edits land before the editor reloads the file.
+        fs.pause_events();
+        fs.insert_file(path!("/project/file.txt"), b"a\nB\nc\n".to_vec())
+            .await;
+        report_external_edit(
+            &thread,
+            "edit-1",
+            Path::new(path!("/project/file.txt")),
+            "b",
+            "B",
+            cx,
+        );
+        fs.insert_file(path!("/project/file.txt"), b"a\nB\nC\n".to_vec())
+            .await;
+        report_external_edit(
+            &thread,
+            "edit-2",
+            Path::new(path!("/project/file.txt")),
+            "c",
+            "C",
+            cx,
+        );
+        fs.unpause_events_and_flush();
+        cx.executor().advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
+        assert_eq!(
+            review_hunks(&thread, cx),
+            vec![("file.txt".to_string(), vec!["b\nc\n".to_string()])]
+        );
+
+        thread
+            .read_with(cx, |thread, _| thread.action_log().clone())
+            .update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        assert_eq!(
+            String::from_utf8(fs.read_file_sync(path!("/project/file.txt")).unwrap()).unwrap(),
+            "a\nb\nc\n"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_external_agent_edit_reported_after_the_reload(cx: &mut TestAppContext) {
+        init_test(cx);
+        set_review_external_agent_edits(true, cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ "file.txt": "a\nb\nc\n" }))
+            .await;
+        let (project, thread) = thread_for_external_edits(&fs, cx).await;
+        let path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("project/file.txt", cx)
+            })
+            .unwrap();
+        let _buffer = project
+            .update(cx, |project, cx| project.open_buffer(path, cx))
+            .await
+            .unwrap();
+
+        // The second write reaches the same reload, but its report comes after it.
+        fs.pause_events();
+        fs.insert_file(path!("/project/file.txt"), b"a\nB\nc\n".to_vec())
+            .await;
+        report_external_edit(
+            &thread,
+            "edit-1",
+            Path::new(path!("/project/file.txt")),
+            "b",
+            "B",
+            cx,
+        );
+        fs.insert_file(path!("/project/file.txt"), b"a\nB\nC\n".to_vec())
+            .await;
+        fs.unpause_events_and_flush();
+        cx.executor().advance_clock(Duration::from_millis(60));
+        cx.run_until_parked();
+        report_external_edit(
+            &thread,
+            "edit-2",
+            Path::new(path!("/project/file.txt")),
+            "c",
+            "C",
+            cx,
+        );
+        cx.executor().advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
+        assert_eq!(
+            review_hunks(&thread, cx),
+            vec![("file.txt".to_string(), vec!["b\nc\n".to_string()])]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_external_agent_edits_wait_for_the_file_to_settle(cx: &mut TestAppContext) {
+        init_test(cx);
+        set_review_external_agent_edits(true, cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ "file.txt": "y\nx\n" }))
+            .await;
+        let (project, thread) = thread_for_external_edits(&fs, cx).await;
+        let path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("project/file.txt", cx)
+            })
+            .unwrap();
+        let _buffer = project
+            .update(cx, |project, cx| project.open_buffer(path, cx))
+            .await
+            .unwrap();
+
+        // The first edit is reported right away...
+        fs.insert_file(path!("/project/file.txt"), b"y\ny\n".to_vec())
+            .await;
+        cx.run_until_parked();
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new("edit-1", "Edit file")
+                            .kind(acp_v1::ToolKind::Edit)
+                            .status(acp_v1::ToolCallStatus::Completed)
+                            .content(vec![acp_v1::ToolCallContent::Diff(
+                                acp_v1::Diff::new(path!("/project/file.txt"), "y").old_text("x"),
+                            )]),
+                    ),
+                    cx,
+                )
+                .unwrap();
+            thread.review_external_agent_edits(&acp_v2::ToolCallId::new("edit-1"), cx);
+        });
+        cx.run_until_parked();
+        // ...and a second write that overwrites it reloads while the review waits.
+        cx.executor().advance_clock(Duration::from_millis(900));
+        fs.insert_file(path!("/project/file.txt"), b"y\nz\n".to_vec())
+            .await;
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        report_external_edit(
+            &thread,
+            "edit-2",
+            Path::new(path!("/project/file.txt")),
+            "y\ny",
+            "y\nz",
+            cx,
+        );
+        // Undoing both edits leaves "y" on both lines, so the first edit can't be placed.
+        // It's left out of review rather than marking a line the agent didn't touch.
+        assert_eq!(review_hunks(&thread, cx), vec![]);
+        thread
+            .read_with(cx, |thread, _| thread.action_log().clone())
+            .update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        assert_eq!(
+            String::from_utf8(fs.read_file_sync(path!("/project/file.txt")).unwrap()).unwrap(),
+            "y\nz\n"
+        );
+    }
+
+    /// Reports a finished edit with its diff in one update, the way Codex's edits
+    /// arrive, without letting the clock run.
+    fn report_finished_edit(
+        thread: &Entity<AcpThread>,
+        id: &str,
+        path: &Path,
+        old_text: &str,
+        new_text: &str,
+        cx: &mut TestAppContext,
+    ) {
+        report_tool_call(
+            thread,
+            id,
+            acp_v1::SessionUpdate::ToolCall(
+                acp_v1::ToolCall::new(id.to_string(), "Edit file")
+                    .kind(acp_v1::ToolKind::Edit)
+                    .status(acp_v1::ToolCallStatus::Completed)
+                    .locations(vec![acp_v1::ToolCallLocation::new(path.to_path_buf())])
+                    .content(vec![acp_v1::ToolCallContent::Diff(
+                        acp_v1::Diff::new(path.to_path_buf(), new_text).old_text(old_text),
+                    )]),
+            ),
+            cx,
+        );
+    }
+
+    async fn open_project_file(
+        project: &Entity<Project>,
+        path: &str,
+        cx: &mut TestAppContext,
+    ) -> Entity<Buffer> {
+        let path = project
+            .read_with(cx, |project, cx| project.find_project_path(path, cx))
+            .unwrap();
+        project
+            .update(cx, |project, cx| project.open_buffer(path, cx))
+            .await
+            .unwrap()
+    }
+
+    async fn reject_all_external_edits(thread: &Entity<AcpThread>, cx: &mut TestAppContext) {
+        thread
+            .read_with(cx, |thread, _| thread.action_log().clone())
+            .update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_external_agent_edit_announced_before_its_write(cx: &mut TestAppContext) {
+        init_test(cx);
+        set_review_external_agent_edits(true, cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ "file.txt": "a\nb\nc\n" }))
+            .await;
+        let (project, thread) = thread_for_external_edits(&fs, cx).await;
+        let _buffer = open_project_file(&project, "project/file.txt", cx).await;
+        let path = Path::new(path!("/project/file.txt"));
+
+        // Announced, written, then reported: the usual order for Claude's edits.
+        report_tool_call(
+            &thread,
+            "edit",
+            acp_v1::SessionUpdate::ToolCall(
+                acp_v1::ToolCall::new("edit", "Edit file")
+                    .kind(acp_v1::ToolKind::Edit)
+                    .status(acp_v1::ToolCallStatus::InProgress)
+                    .locations(vec![acp_v1::ToolCallLocation::new(path.to_path_buf())]),
+            ),
+            cx,
+        );
+        fs.insert_file(path, b"a\nB\nc\n".to_vec()).await;
+        cx.run_until_parked();
+        report_external_edit(&thread, "edit", path, "b", "B", cx);
+        assert_eq!(
+            review_hunks(&thread, cx),
+            vec![("file.txt".to_string(), vec!["b\n".to_string()])]
+        );
+        reject_all_external_edits(&thread, cx).await;
+        assert_eq!(
+            String::from_utf8(fs.read_file_sync(path).unwrap()).unwrap(),
+            "a\nb\nc\n"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_unreported_write_after_an_announced_edit(cx: &mut TestAppContext) {
+        init_test(cx);
+        set_review_external_agent_edits(true, cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ "file.txt": "foo\nbar\n" }))
+            .await;
+        let (project, thread) = thread_for_external_edits(&fs, cx).await;
+        let _buffer = open_project_file(&project, "project/file.txt", cx).await;
+        let path = Path::new(path!("/project/file.txt"));
+
+        report_tool_call(
+            &thread,
+            "edit",
+            acp_v1::SessionUpdate::ToolCall(
+                acp_v1::ToolCall::new("edit", "Edit file")
+                    .kind(acp_v1::ToolKind::Edit)
+                    .status(acp_v1::ToolCallStatus::InProgress)
+                    .locations(vec![acp_v1::ToolCallLocation::new(path.to_path_buf())]),
+            ),
+            cx,
+        );
+        fs.insert_file(path, b"baz\nbar\n".to_vec()).await;
+        cx.run_until_parked();
+        // Something else (say, a formatter the agent runs) rewrites the file before
+        // the edit is reported, moving the edit's text to another line.
+        fs.insert_file(path, b"qux\nbaz\n".to_vec()).await;
+        cx.run_until_parked();
+        report_external_edit(&thread, "edit", path, "foo", "baz", cx);
+
+        // The report doesn't match what reloaded, so nothing is put up for review.
+        assert_eq!(review_hunks(&thread, cx), vec![]);
+        reject_all_external_edits(&thread, cx).await;
+        assert_eq!(
+            String::from_utf8(fs.read_file_sync(path).unwrap()).unwrap(),
+            "qux\nbaz\n"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_external_agent_edit_undone_while_settling(cx: &mut TestAppContext) {
+        init_test(cx);
+        set_review_external_agent_edits(true, cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ "file.txt": "X\na\np\n" }))
+            .await;
+        let (project, thread) = thread_for_external_edits(&fs, cx).await;
+        let _buffer = open_project_file(&project, "project/file.txt", cx).await;
+        let path = Path::new(path!("/project/file.txt"));
+
+        fs.insert_file(path, b"X\nZ\np\n".to_vec()).await;
+        cx.run_until_parked();
+        report_finished_edit(&thread, "edit-1", path, "a", "Z", cx);
+        cx.executor().advance_clock(Duration::from_millis(900));
+        // A second edit is written and reported, then a third undoes it before its
+        // report arrives.
+        fs.insert_file(path, b"X\nZ\nX\n".to_vec()).await;
+        cx.run_until_parked();
+        report_finished_edit(&thread, "edit-2", path, "p", "X", cx);
+        fs.insert_file(path, b"X\nZ\np\n".to_vec()).await;
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(150));
+        cx.run_until_parked();
+        report_finished_edit(&thread, "edit-3", path, "Z\nX", "Z\np", cx);
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+
+        // Line 1 was never edited, so rejecting must leave it alone.
+        reject_all_external_edits(&thread, cx).await;
+        let text = String::from_utf8(fs.read_file_sync(path).unwrap()).unwrap();
+        assert!(text.starts_with("X\n"), "line 1 changed: {text:?}");
+    }
+
+    #[gpui::test]
+    async fn test_replayed_unfinished_edit_does_not_hold_up_review(cx: &mut TestAppContext) {
+        init_test(cx);
+        set_review_external_agent_edits(true, cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ "file.txt": "a\nb\nc\n" }))
+            .await;
+        let (_project, thread) = thread_for_external_edits(&fs, cx).await;
+        let path = Path::new(path!("/project/file.txt"));
+
+        // History holds an edit to the file that never finished.
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new("old-edit", "Edit file")
+                            .kind(acp_v1::ToolKind::Edit)
+                            .status(acp_v1::ToolCallStatus::InProgress)
+                            .locations(vec![acp_v1::ToolCallLocation::new(path.to_path_buf())]),
+                    ),
+                    cx,
+                )
+                .unwrap();
+            thread.skip_external_agent_edits(&acp_v2::ToolCallId::new("old-edit"));
+        });
+
+        fs.insert_file(path, b"a\nB\nc\n".to_vec()).await;
+        cx.run_until_parked();
+        report_external_edit(&thread, "edit", path, "b", "B", cx);
+        assert_eq!(
+            review_hunks(&thread, cx),
+            vec![("file.txt".to_string(), vec!["b\n".to_string()])]
+        );
     }
 }

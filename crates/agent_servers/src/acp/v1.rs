@@ -10956,7 +10956,7 @@ fn handle_session_notification(
 ) {
     let session_id = acp_v2::SessionId::new(notification.session_id.0);
     // Extract everything we need from the session while briefly borrowing.
-    let (thread, session_modes, config_opts_data) = {
+    let (thread, session_modes, config_opts_data, replaying) = {
         let sessions = ctx.sessions.borrow();
         let Some(session) = sessions.get(&session_id) else {
             log::warn!(
@@ -10981,6 +10981,7 @@ fn handle_session_notification(
                 .config_options
                 .as_ref()
                 .map(|opts| (opts.config_options.clone(), opts.tx.clone())),
+            session.is_replaying(&session_id),
         )
     };
     // Borrow is dropped here.
@@ -11092,6 +11093,25 @@ fn handle_session_notification(
             "Failed to handle session update for {:?}: {err:?}",
             session_id
         );
+    }
+
+    // Replayed history describes edits that were already reviewed, or never will be.
+    let tool_call_id = match &notification.update {
+        acp::SessionUpdate::ToolCall(tool_call) => Some(&tool_call.tool_call_id),
+        acp::SessionUpdate::ToolCallUpdate(update) => Some(&update.tool_call_id),
+        _ => None,
+    };
+    if let Some(tool_call_id) = tool_call_id {
+        let tool_call_id = acp_v2::ToolCallId::new(tool_call_id.0.clone());
+        thread
+            .update(cx, |thread, cx| {
+                if replaying {
+                    thread.skip_external_agent_edits(&tool_call_id);
+                } else {
+                    thread.review_external_agent_edits(&tool_call_id, cx);
+                }
+            })
+            .log_err();
     }
 
     // Post-handle: stream terminal output/exit if present on ToolCallUpdate meta.

@@ -10,6 +10,7 @@ use language::{Anchor, Buffer, BufferEvent, Point, ToOffset, ToPoint};
 use project::{Project, ProjectItem, lsp_store::OpenLspBufferHandle};
 use std::{
     cmp,
+    collections::VecDeque,
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
@@ -196,6 +197,8 @@ impl ActionLog {
                     version: buffer.read(cx).version(),
                     diff,
                     diff_update: diff_update_tx,
+                    user_updates: VecDeque::new(),
+                    awaiting_agent_write: false,
                     _open_lsp_handle: open_lsp_handle,
                     _maintain_diff: cx.spawn({
                         let buffer = buffer.clone();
@@ -332,35 +335,88 @@ impl ActionLog {
         buffer_snapshot: text::BufferSnapshot,
         cx: &mut AsyncApp,
     ) -> Result<()> {
-        let rebase = this.update(cx, |this, cx| {
+        let (rebase, old_text, old_base) = this.update(cx, |this, cx| {
             let tracked_buffer = this
                 .tracked_buffers
                 .get_mut(buffer)
                 .context("buffer not tracked")?;
+            let old_text = tracked_buffer.snapshot.as_rope().clone();
+            let old_base = tracked_buffer.diff_base.clone();
 
             let rebase = cx.background_spawn({
                 let mut base_text = tracked_buffer.diff_base.clone();
                 let old_snapshot = tracked_buffer.snapshot.clone();
                 let new_snapshot = buffer_snapshot.clone();
                 let unreviewed_edits = tracked_buffer.unreviewed_edits.clone();
+                let user_updates = tracked_buffer.user_updates.clone();
+                let awaiting_agent_write = tracked_buffer.awaiting_agent_write;
                 let edits = diff_snapshots(&old_snapshot, &new_snapshot);
                 async move {
-                    if let ChangeAuthor::User = author {
-                        apply_non_conflicting_edits(
-                            &unreviewed_edits,
-                            edits,
-                            &mut base_text,
-                            new_snapshot.as_rope(),
-                        );
-                    }
+                    let history = match author {
+                        ChangeAuthor::User => {
+                            apply_non_conflicting_edits(
+                                &unreviewed_edits,
+                                edits,
+                                &mut base_text,
+                                new_snapshot.as_rope(),
+                            );
+                            UserUpdateHistory::Record
+                        }
+                        ChangeAuthor::Agent => UserUpdateHistory::Clear,
+                        ChangeAuthor::AgentOnDisk {
+                            before,
+                            newly_tracked,
+                        } => {
+                            if newly_tracked || awaiting_agent_write {
+                                base_text = before;
+                                UserUpdateHistory::Clear
+                            } else if let Some(base) =
+                                (old_snapshot.version == new_snapshot.version)
+                                    .then(|| {
+                                        base_before_user_updates(
+                                            &user_updates,
+                                            &before,
+                                            &base_text,
+                                            new_snapshot.as_rope(),
+                                        )
+                                    })
+                                    .flatten()
+                            {
+                                base_text = base;
+                                UserUpdateHistory::Clear
+                            } else {
+                                log::info!(
+                                    "Not reviewing an agent's write: the buffer changed in other ways since"
+                                );
+                                // Anything that changed since the last update is the user's.
+                                apply_non_conflicting_edits(
+                                    &unreviewed_edits,
+                                    edits,
+                                    &mut base_text,
+                                    new_snapshot.as_rope(),
+                                );
+                                if old_snapshot.version == new_snapshot.version {
+                                    UserUpdateHistory::Keep
+                                } else {
+                                    UserUpdateHistory::Record
+                                }
+                            }
+                        }
+                    };
 
-                    (Arc::from(base_text.to_string().as_str()), base_text)
+                    (
+                        Arc::from(base_text.to_string().as_str()),
+                        base_text,
+                        history,
+                    )
                 }
             });
 
-            anyhow::Ok(rebase)
+            anyhow::Ok((rebase, old_text, old_base))
         })??;
-        let (new_base_text, new_diff_base) = rebase.await;
+        let (new_base_text, new_diff_base, history) = rebase.await;
+        let text_after = buffer_snapshot.as_rope().clone();
+        let base_after = new_diff_base.clone();
 
         Self::update_diff(
             this,
@@ -370,7 +426,30 @@ impl ActionLog {
             new_diff_base,
             cx,
         )
-        .await
+        .await?;
+
+        // Remember how the user's updates changed the base, so a later claim that the agent
+        // wrote them can restore the base from before.
+        this.update(cx, |this, _| {
+            if let Some(tracked_buffer) = this.tracked_buffers.get_mut(buffer) {
+                tracked_buffer.awaiting_agent_write = false;
+                match history {
+                    UserUpdateHistory::Record => {
+                        if tracked_buffer.user_updates.len() == MAX_USER_UPDATES {
+                            tracked_buffer.user_updates.pop_front();
+                        }
+                        tracked_buffer.user_updates.push_back(UserUpdate {
+                            text_before: old_text,
+                            base_before: old_base,
+                            text_after,
+                            base_after,
+                        });
+                    }
+                    UserUpdateHistory::Keep => {}
+                    UserUpdateHistory::Clear => tracked_buffer.user_updates.clear(),
+                }
+            }
+        })
     }
 
     async fn keep_committed_edits(
@@ -603,6 +682,71 @@ impl ActionLog {
 
         tracked_buffer.version = new_version;
         tracked_buffer.schedule_diff_update(ChangeAuthor::Agent, cx);
+    }
+
+    /// Starts tracking a buffer whose file an agent is about to write itself, so the
+    /// reload of that write is recorded and [`Self::agent_wrote_file`] can check the
+    /// agent's report against it exactly.
+    pub fn agent_will_write_file(&mut self, buffer: Entity<Buffer>, cx: &mut Context<Self>) {
+        if let Some(linked_action_log) = &self.linked_action_log {
+            linked_action_log.update(cx, |log, cx| {
+                log.agent_will_write_file(buffer.clone(), cx);
+            });
+        }
+        if !self.tracked_buffers.contains_key(&buffer) {
+            self.track_buffer_internal(buffer, false, cx)
+                .awaiting_agent_write = true;
+        }
+    }
+
+    /// Marks a change that an agent wrote to the buffer's file itself, outside the editor
+    /// (for example an external agent using its own tools), as made by the agent, so it
+    /// can be reviewed like edits made through the editor.
+    ///
+    /// The buffer must already hold the text the agent wrote. `before` is its text from
+    /// before that write, or `None` when the agent created the file.
+    pub fn agent_wrote_file(
+        &mut self,
+        buffer: Entity<Buffer>,
+        before: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(linked_action_log) = &self.linked_action_log {
+            linked_action_log.update(cx, |log, cx| {
+                log.agent_wrote_file(buffer.clone(), before.clone(), cx);
+            });
+        }
+        let was_tracked = self.tracked_buffers.contains_key(&buffer);
+        match before {
+            None if !was_tracked => {
+                let tracked_buffer = self.track_buffer_internal(buffer, true, cx);
+                tracked_buffer.status = TrackedBufferStatus::Created {
+                    existing_file_content: None,
+                };
+                tracked_buffer.diff_base = Rope::default();
+                tracked_buffer.schedule_diff_update(ChangeAuthor::Agent, cx);
+            }
+            before => {
+                // Re-tracking a tracked buffer would reset what it knows about the user's
+                // edits since, which Reject relies on.
+                let tracked_buffer = if was_tracked {
+                    self.tracked_buffers.get_mut(&buffer).unwrap()
+                } else {
+                    self.track_buffer_internal(buffer, false, cx)
+                };
+                if let TrackedBufferStatus::Deleted = tracked_buffer.status {
+                    tracked_buffer.status = TrackedBufferStatus::Modified;
+                }
+                tracked_buffer.schedule_diff_update(
+                    ChangeAuthor::AgentOnDisk {
+                        before: Rope::from(before.unwrap_or_default().as_str()),
+                        newly_tracked: !was_tracked,
+                    },
+                    cx,
+                );
+            }
+        }
+        cx.notify();
     }
 
     pub fn will_delete_buffer(&mut self, buffer: Entity<Buffer>, cx: &mut Context<Self>) {
@@ -1201,6 +1345,43 @@ fn apply_non_conflicting_edits(
     has_made_changes
 }
 
+/// The reload of a file an agent wrote on disk reaches the buffer like the user's own
+/// edits, which merge into the base wherever they don't touch unreviewed edits. Finds the
+/// base from before the user updates that turned the buffer from `before` into `current`,
+/// so the agent's write can be reviewed instead.
+///
+/// Returns `None` unless the recorded updates lead without gaps from `before` to the
+/// current buffer and base, so anything else that changed them leaves the base alone.
+fn base_before_user_updates(
+    user_updates: &VecDeque<UserUpdate>,
+    before: &Rope,
+    current_base: &Rope,
+    current_text: &Rope,
+) -> Option<Rope> {
+    let last = user_updates.back()?;
+    if !same_text(&last.text_after, current_text) || !same_text(&last.base_after, current_base) {
+        return None;
+    }
+    let mut next: Option<&UserUpdate> = None;
+    for update in user_updates.iter().rev() {
+        if let Some(next) = next
+            && (!same_text(&next.text_before, &update.text_after)
+                || !same_text(&next.base_before, &update.base_after))
+        {
+            return None;
+        }
+        if same_text(&update.text_before, before) {
+            return Some(update.base_before.clone());
+        }
+        next = Some(update);
+    }
+    None
+}
+
+fn same_text(a: &Rope, b: &Rope) -> bool {
+    a.len() == b.len() && a.chars_at(0).eq(b.chars_at(0))
+}
+
 fn diff_snapshots(
     old_snapshot: &text::BufferSnapshot,
     new_snapshot: &text::BufferSnapshot,
@@ -1250,10 +1431,39 @@ fn point_to_row_edit(edit: Edit<Point>, old_text: &Rope, new_text: &Rope) -> Edi
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 enum ChangeAuthor {
     User,
     Agent,
+    /// An agent wrote the buffer's file itself, outside the editor, and the buffer has
+    /// already reloaded it. `before` is the buffer's text from before that write.
+    AgentOnDisk {
+        before: Rope,
+        newly_tracked: bool,
+    },
+}
+
+/// What an update does to a tracked buffer's record of user updates.
+enum UserUpdateHistory {
+    /// It was the user's, so it's recorded.
+    Record,
+    /// It changed nothing.
+    Keep,
+    /// Something else changed the buffer or base, so earlier updates no longer apply.
+    Clear,
+}
+
+/// How many recent user updates a tracked buffer remembers.
+const MAX_USER_UPDATES: usize = 32;
+
+/// An update credited to the user, which changed the buffer and the diff base from their
+/// `_before` to their `_after` values.
+#[derive(Clone, Debug)]
+struct UserUpdate {
+    text_before: Rope,
+    base_before: Rope,
+    text_after: Rope,
+    base_after: Rope,
 }
 
 #[derive(Debug)]
@@ -1272,6 +1482,12 @@ pub struct TrackedBuffer {
     diff: Entity<BufferDiff>,
     snapshot: text::BufferSnapshot,
     diff_update: mpsc::UnboundedSender<(ChangeAuthor, text::BufferSnapshot)>,
+    /// The latest updates credited to the user, oldest first, cleared by any other update.
+    user_updates: VecDeque<UserUpdate>,
+    /// Tracked only because an agent announced it would write the file, with no update
+    /// since. A claim then can't be checked against a recorded reload, so it's taken
+    /// as for a buffer that wasn't tracked.
+    awaiting_agent_write: bool,
     _open_lsp_handle: OpenLspBufferHandle,
     _maintain_diff: Task<()>,
     _subscription: Subscription,
@@ -3509,6 +3725,376 @@ mod tests {
         range: Range<Point>,
         diff_status: DiffHunkStatusKind,
         old_text: String,
+    }
+
+    async fn open_file(
+        project: &Entity<Project>,
+        path: &str,
+        cx: &mut TestAppContext,
+    ) -> Entity<Buffer> {
+        let file_path = project
+            .read_with(cx, |project, cx| project.find_project_path(path, cx))
+            .unwrap();
+        project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap()
+    }
+
+    /// Writes a file the way an external agent does: straight to disk, then lets the
+    /// open buffer reload it.
+    async fn write_on_disk(fs: &FakeFs, path: &str, text: &str, cx: &mut TestAppContext) {
+        fs.insert_file(path, text.as_bytes().to_vec()).await;
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_agent_wrote_file(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"file": "abc\ndef\nghi\njkl\nmno\n"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let buffer = open_file(&project, "dir/file", cx).await;
+
+        write_on_disk(&fs, path!("/dir/file"), "abc\nDEF\nghi\njkl\nmno\n", cx).await;
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "abc\nDEF\nghi\njkl\nmno\n"
+        );
+        // A reload alone isn't credited to the agent.
+        assert_eq!(unreviewed_hunks(&action_log, cx), vec![]);
+
+        action_log.update(cx, |log, cx| {
+            log.agent_wrote_file(buffer.clone(), Some("abc\ndef\nghi\njkl\nmno\n".into()), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer.clone(),
+                vec![HunkStatus {
+                    range: Point::new(1, 0)..Point::new(2, 0),
+                    diff_status: DiffHunkStatusKind::Modified,
+                    old_text: "def\n".into(),
+                }],
+            )]
+        );
+
+        // A second write elsewhere in the file reloads like a user edit; the agent's
+        // claim brings it back for review, next to the first one.
+        write_on_disk(&fs, path!("/dir/file"), "abc\nDEF\nghi\njkl\nMNO\n", cx).await;
+        action_log.update(cx, |log, cx| {
+            log.agent_wrote_file(buffer.clone(), Some("abc\nDEF\nghi\njkl\nmno\n".into()), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer.clone(),
+                vec![
+                    HunkStatus {
+                        range: Point::new(1, 0)..Point::new(2, 0),
+                        diff_status: DiffHunkStatusKind::Modified,
+                        old_text: "def\n".into(),
+                    },
+                    HunkStatus {
+                        range: Point::new(4, 0)..Point::new(5, 0),
+                        diff_status: DiffHunkStatusKind::Modified,
+                        old_text: "mno\n".into(),
+                    }
+                ],
+            )]
+        );
+
+        // Rewriting a line that's already under review keeps its original text.
+        write_on_disk(&fs, path!("/dir/file"), "abc\nDeF\nghi\njkl\nMNO\n", cx).await;
+        action_log.update(cx, |log, cx| {
+            log.agent_wrote_file(buffer.clone(), Some("abc\nDEF\nghi\njkl\nMNO\n".into()), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer.clone(),
+                vec![
+                    HunkStatus {
+                        range: Point::new(1, 0)..Point::new(2, 0),
+                        diff_status: DiffHunkStatusKind::Modified,
+                        old_text: "def\n".into(),
+                    },
+                    HunkStatus {
+                        range: Point::new(4, 0)..Point::new(5, 0),
+                        diff_status: DiffHunkStatusKind::Modified,
+                        old_text: "mno\n".into(),
+                    }
+                ],
+            )]
+        );
+
+        // Rejecting everything puts the file back on disk as it was.
+        action_log
+            .update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "abc\ndef\nghi\njkl\nmno\n"
+        );
+        assert_eq!(
+            String::from_utf8(fs.read_file_sync(path!("/dir/file")).unwrap()).unwrap(),
+            "abc\ndef\nghi\njkl\nmno\n"
+        );
+        assert_eq!(unreviewed_hunks(&action_log, cx), vec![]);
+    }
+
+    /// Writes `steps` on disk one after another, claiming each as the agent's, and
+    /// returns the old text of each hunk left for review.
+    async fn agent_writes(
+        initial: &str,
+        steps: &[&str],
+        cx: &mut TestAppContext,
+    ) -> (Entity<ActionLog>, Entity<Buffer>, Arc<FakeFs>, Vec<String>) {
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"file": initial}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let buffer = open_file(&project, "dir/file", cx).await;
+        let mut before = initial.to_string();
+        for step in steps {
+            write_on_disk(&fs, path!("/dir/file"), step, cx).await;
+            assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), *step);
+            action_log.update(cx, |log, cx| {
+                log.agent_wrote_file(buffer.clone(), Some(before.clone()), cx)
+            });
+            cx.run_until_parked();
+            before = step.to_string();
+        }
+        let hunks = unreviewed_hunks(&action_log, cx)
+            .into_iter()
+            .flat_map(|(_, hunks)| hunks.into_iter().map(|hunk| hunk.old_text))
+            .collect();
+        (action_log, buffer, fs, hunks)
+    }
+
+    async fn reject_all(
+        action_log: &Entity<ActionLog>,
+        fs: &FakeFs,
+        cx: &mut TestAppContext,
+    ) -> String {
+        action_log
+            .update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        String::from_utf8(fs.read_file_sync(path!("/dir/file")).unwrap()).unwrap()
+    }
+
+    #[gpui::test]
+    async fn test_agent_wrote_file_undoing_its_own_edit(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (action_log, _, fs, hunks) =
+            agent_writes("a\nb\nc\n", &["a\nB\nc\n", "a\nb\nc\n"], cx).await;
+        assert_eq!(hunks, Vec::<String>::new());
+        assert_eq!(reject_all(&action_log, &fs, cx).await, "a\nb\nc\n");
+    }
+
+    #[gpui::test]
+    async fn test_agent_wrote_file_partly_undoing_its_edit(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (action_log, _, fs, hunks) =
+            agent_writes("a\nb\nc\nd\n", &["a\nB\nC\nd\n", "a\nb\nC\nd\n"], cx).await;
+        assert_eq!(hunks, vec!["c\n".to_string()]);
+        assert_eq!(reject_all(&action_log, &fs, cx).await, "a\nb\nc\nd\n");
+    }
+
+    #[gpui::test]
+    async fn test_agent_wrote_file_repeating_an_inserted_line(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (action_log, _, fs, _) =
+            agent_writes("a\nb\n", &["a\nx\nb\n", "a\nx\nx\nb\n"], cx).await;
+        assert_eq!(reject_all(&action_log, &fs, cx).await, "a\nb\n");
+    }
+
+    #[gpui::test]
+    async fn test_agent_wrote_file_without_trailing_newline(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (action_log, _, fs, _) = agent_writes("a", &["a\nb", "a\n"], cx).await;
+        assert_eq!(reject_all(&action_log, &fs, cx).await, "a");
+    }
+
+    #[gpui::test]
+    async fn test_agent_wrote_created_file_after_user_edits(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({})).await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+
+        write_on_disk(&fs, path!("/dir/new_file"), "hello\n", cx).await;
+        let buffer = open_file(&project, "dir/new_file", cx).await;
+        action_log.update(cx, |log, cx| log.agent_wrote_file(buffer.clone(), None, cx));
+        cx.run_until_parked();
+
+        // The user adds to the file and saves it, then the agent edits it again.
+        buffer.update(cx, |buffer, cx| buffer.edit([(6..6, "mine\n")], None, cx));
+        project
+            .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        write_on_disk(&fs, path!("/dir/new_file"), "HELLO\nmine\n", cx).await;
+        action_log.update(cx, |log, cx| {
+            log.agent_wrote_file(buffer.clone(), Some("hello\nmine\n".into()), cx)
+        });
+        cx.run_until_parked();
+
+        // Rejecting keeps the file, since it holds the user's text too.
+        action_log
+            .update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        assert!(fs.is_file(path!("/dir/new_file").as_ref()).await);
+    }
+
+    #[gpui::test]
+    async fn test_unmatched_agent_write_keeps_reload_history(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"file": "a\nb\nc\n"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let buffer = open_file(&project, "dir/file", cx).await;
+        write_on_disk(&fs, path!("/dir/file"), "A\nb\nc\n", cx).await;
+        action_log.update(cx, |log, cx| {
+            log.agent_wrote_file(buffer.clone(), Some("a\nb\nc\n".into()), cx)
+        });
+        cx.run_until_parked();
+
+        write_on_disk(&fs, path!("/dir/file"), "A\nB\nc\n", cx).await;
+        // A claim that matches none of the reloads changes nothing...
+        action_log.update(cx, |log, cx| {
+            log.agent_wrote_file(buffer.clone(), Some("unrelated\n".into()), cx)
+        });
+        cx.run_until_parked();
+        // ...and doesn't stop the right claim from matching.
+        action_log.update(cx, |log, cx| {
+            log.agent_wrote_file(buffer.clone(), Some("A\nb\nc\n".into()), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer.clone(),
+                vec![HunkStatus {
+                    range: Point::new(0, 0)..Point::new(2, 0),
+                    diff_status: DiffHunkStatusKind::Modified,
+                    old_text: "a\nb\n".into(),
+                }],
+            )]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_agent_wrote_file_keeps_user_edits_out_of_review(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"file": "abc\ndef\nghi\njkl\nmno\n"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let buffer = open_file(&project, "dir/file", cx).await;
+
+        write_on_disk(&fs, path!("/dir/file"), "abc\nDEF\nghi\njkl\nmno\n", cx).await;
+        action_log.update(cx, |log, cx| {
+            log.agent_wrote_file(buffer.clone(), Some("abc\ndef\nghi\njkl\nmno\n".into()), cx)
+        });
+        cx.run_until_parked();
+
+        // The user's own typing isn't something to review.
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(Point::new(3, 0)..Point::new(3, 3), "JKL")], None, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer.clone(),
+                vec![HunkStatus {
+                    range: Point::new(1, 0)..Point::new(2, 0),
+                    diff_status: DiffHunkStatusKind::Modified,
+                    old_text: "def\n".into(),
+                }],
+            )]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_agent_wrote_new_file(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({})).await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+
+        write_on_disk(&fs, path!("/dir/new_file"), "hello\n", cx).await;
+        let buffer = open_file(&project, "dir/new_file", cx).await;
+        action_log.update(cx, |log, cx| log.agent_wrote_file(buffer.clone(), None, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer.clone(),
+                vec![HunkStatus {
+                    range: Point::new(0, 0)..Point::new(1, 0),
+                    diff_status: DiffHunkStatusKind::Added,
+                    old_text: "".into(),
+                }],
+            )]
+        );
+
+        // Rejecting a file the agent created deletes it.
+        action_log
+            .update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        assert!(!fs.is_file(path!("/dir/new_file").as_ref()).await);
+        assert_eq!(unreviewed_hunks(&action_log, cx), vec![]);
+    }
+
+    #[gpui::test]
+    async fn test_linked_action_log_agent_wrote_file(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"file": "abc\ndef\n"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let parent_log = cx.new(|_| ActionLog::new(project.clone()));
+        let child_log =
+            cx.new(|_| ActionLog::new(project.clone()).with_linked_action_log(parent_log.clone()));
+        let buffer = open_file(&project, "dir/file", cx).await;
+
+        write_on_disk(&fs, path!("/dir/file"), "abc\nDEF\n", cx).await;
+        child_log.update(cx, |log, cx| {
+            log.agent_wrote_file(buffer.clone(), Some("abc\ndef\n".into()), cx)
+        });
+        cx.run_until_parked();
+        let expected = vec![(
+            buffer.clone(),
+            vec![HunkStatus {
+                range: Point::new(1, 0)..Point::new(2, 0),
+                diff_status: DiffHunkStatusKind::Modified,
+                old_text: "def\n".into(),
+            }],
+        )];
+        assert_eq!(unreviewed_hunks(&child_log, cx), expected);
+        assert_eq!(unreviewed_hunks(&parent_log, cx), expected);
     }
 
     fn unreviewed_hunks(
