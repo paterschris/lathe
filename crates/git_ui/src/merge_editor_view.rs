@@ -1844,18 +1844,18 @@ impl MergeEditorView {
                 // range leaves out, at the end of a file without one.
                 let conflict_offsets = conflict.range.start.to_offset(&snapshot)
                     ..conflict.range.end.to_offset(&snapshot);
-                if let Some(position) = self.unchecked_opened_choices.iter().position(|opened| {
+                let position = self.unchecked_opened_choices.iter().position(|opened| {
                     let start = opened.range.start.to_offset(&snapshot);
                     let end = opened.range.end.to_offset(&snapshot);
                     end == conflict_offsets.end && start <= conflict_offsets.start
-                }) {
-                    let opened = self.unchecked_opened_choices.remove(position);
-                    let current: String = snapshot.text_for_range(opened.range.clone()).collect();
-                    if current == opened.original {
-                        (opened.range.clone(), opened)
-                    } else {
-                        return;
-                    }
+                });
+                // Markers edited by hand no longer match the parked choice, so
+                // it's dropped and the conflict is treated like any other.
+                let opened = position
+                    .map(|position| self.unchecked_opened_choices.remove(position))
+                    .filter(|opened| holds_text(&snapshot, &opened.range, &opened.original));
+                if let Some(opened) = opened {
+                    (opened.range.clone(), opened)
                 } else {
                     let text = |range: &Range<Anchor>| -> String {
                         snapshot.text_for_range(range.clone()).collect()
@@ -2570,11 +2570,10 @@ impl MergeEditorView {
                     .style(ButtonStyle::Subtle)
                     .label_size(LabelSize::Small)
                     .disabled(
-                        !self.has_unchecked_opened_choices(cx)
-                            && !self.choices.iter().any(|choice| {
-                                choice.take_ours != choice.opened_take_ours
-                                    || choice.take_theirs != choice.opened_take_theirs
-                            }),
+                        !self.choices.iter().any(|choice| {
+                            choice.take_ours != choice.opened_take_ours
+                                || choice.take_theirs != choice.opened_take_theirs
+                        }) && !self.has_unchecked_opened_choices(cx),
                     )
                     .tooltip(Tooltip::text(
                         "Put every region back the way it was when the tab opened",
@@ -2644,13 +2643,13 @@ impl MergeEditorView {
     /// unchecked to, so Reset can put it back. Resolving those markers some
     /// other way leaves nothing to reset.
     fn has_unchecked_opened_choices(&self, cx: &App) -> bool {
+        if self.unchecked_opened_choices.is_empty() {
+            return false;
+        }
         let snapshot = self.buffer.read(cx).snapshot();
-        self.unchecked_opened_choices.iter().any(|choice| {
-            snapshot
-                .text_for_range(choice.range.clone())
-                .collect::<String>()
-                == choice.original
-        })
+        self.unchecked_opened_choices
+            .iter()
+            .any(|choice| holds_text(&snapshot, &choice.range, &choice.original))
     }
 
     /// Puts every choice back the way it was when the tab opened: conflicts
@@ -2859,6 +2858,22 @@ pub fn open_merge_editor(
             workspace.add_item_to_active_pane(Box::new(view), None, true, window, cx);
         })
         .ok();
+}
+
+/// Whether `range` in `snapshot` holds exactly `text`, without copying it out.
+fn holds_text(snapshot: &BufferSnapshot, range: &Range<Anchor>, text: &str) -> bool {
+    let range = range.start.to_offset(snapshot)..range.end.to_offset(snapshot);
+    if range.len() != text.len() {
+        return false;
+    }
+    let mut rest = text;
+    for chunk in snapshot.text_for_range(range) {
+        let Some(after) = rest.strip_prefix(chunk) else {
+            return false;
+        };
+        rest = after;
+    }
+    rest.is_empty()
 }
 
 #[cfg(test)]
@@ -3237,6 +3252,7 @@ fn main() {
                 "ours.txt": "x\n2\ny\n",
                 "taken.txt": "a\nB\n",
                 "eof.txt": "x\n2",
+                "eof_insert.txt": "x",
             }),
         )
         .await;
@@ -3370,8 +3386,8 @@ fn main() {
             );
         });
 
-        // At the end of a file without a final newline, unchecking and checking
-        // the side it opened with again gives back exactly the file's text.
+        // At the end of a file without a final newline, checking the other side
+        // from the markers and then resetting gives back exactly the file's text.
         let view = open(
             cx,
             "eof.txt",
@@ -3407,6 +3423,51 @@ fn main() {
         cx.run_until_parked();
         view.read_with(cx, |view, cx| {
             assert_eq!(view.buffer_text(cx), "x\n2");
+            assert!(view.choices[0].take_ours && !view.choices[0].take_theirs);
+        });
+
+        // A whole file that conflicts and has no final newline: checking either
+        // side from the markers gives exactly that side's text.
+        let view = open(
+            cx,
+            "eof_insert.txt",
+            ConflictStages {
+                base: Some("x\n1".into()),
+                ours: Some("x".into()),
+                theirs: Some("x\n2".into()),
+                binary: false,
+            },
+        )
+        .await;
+        for (side, expected) in [(ConflictSide::Ours, "x"), (ConflictSide::Theirs, "x\n2")] {
+            let target = view.read_with(cx, |view, _| {
+                CheckboxTarget::Choice(view.choices[0].range.clone())
+            });
+            let opened_side = view.read_with(cx, |view, _| {
+                if view.choices[0].take_ours {
+                    ConflictSide::Ours
+                } else {
+                    ConflictSide::Theirs
+                }
+            });
+            view.update(cx, |view, cx| view.toggle_side(&target, opened_side, cx));
+            cx.run_until_parked();
+            let conflict = view.read_with(cx, |view, cx| {
+                assert!(view.buffer_text(cx).starts_with("<<<<<<< LOCAL"));
+                CheckboxTarget::Conflict(
+                    view.conflict_set.read(cx).snapshot.conflicts[0]
+                        .range
+                        .clone(),
+                )
+            });
+            view.update(cx, |view, cx| view.toggle_side(&conflict, side, cx));
+            cx.run_until_parked();
+            view.read_with(cx, |view, cx| assert_eq!(view.buffer_text(cx), expected));
+        }
+        view.update(cx, |view, cx| view.reset_choices(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.buffer_text(cx), "x");
             assert!(view.choices[0].take_ours && !view.choices[0].take_theirs);
         });
     }
