@@ -7237,27 +7237,18 @@ impl AcpThread {
         call.set_local_status(new_status);
         let outcome = RequestPermissionOutcome::Selected(outcome);
         // An allowed edit writes as soon as the agent hears back, so its files are
-        // checked again first: one created while the call waited isn't new.
+        // checked again first: one created while the call waited isn't new. The
+        // request stays pending meanwhile, so a cancel, a new request for the call or
+        // the thread going away answers it as usual, and this answer is then dropped.
         if new_status != ToolCallStatus::Rejected
             && let Some(check) = self.check_files_again_before_write(&tool_call_id, cx)
-            && let Some(request) = self.take_permission_request(id, cx)
         {
             cx.spawn(async move |this, cx| {
                 check.await;
-                // A turn canceled during the check cancels the request too.
-                let canceled = this
-                    .read_with(cx, |thread, _| {
-                        thread
-                            .tool_call(&tool_call_id)
-                            .is_some_and(|(_, call)| call.status() == ToolCallStatus::Canceled)
-                    })
-                    .unwrap_or(false);
-                let outcome = if canceled {
-                    RequestPermissionOutcome::Cancelled
-                } else {
-                    outcome
-                };
-                deliver_permission_outcome(request, outcome);
+                this.update(cx, |thread, cx| {
+                    thread.resolve_permission_request(id, outcome, cx)
+                })
+                .ok();
             })
             .detach();
             return;
@@ -27567,6 +27558,52 @@ mod tests {
     #[gpui::test]
     async fn test_file_created_while_a_vaguer_write_waits_for_permission(cx: &mut TestAppContext) {
         file_created_while_a_write_waits_for_permission(true, cx).await;
+    }
+
+    #[gpui::test]
+    async fn test_cancel_while_an_allowed_write_is_checked(cx: &mut TestAppContext) {
+        init_test(cx);
+        set_review_external_agent_edits(true, cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({})).await;
+        let (_project, thread) = thread_for_external_edits(&fs, cx).await;
+        let path = Path::new(path!("/project/notes.txt"));
+        let permission = thread.update(cx, |thread, cx| {
+            thread
+                .request_tool_call_authorization(
+                    acp_v1::ToolCall::new("write".to_string(), "Write file")
+                        .kind(acp_v1::ToolKind::Edit)
+                        .status(acp_v1::ToolCallStatus::Pending)
+                        .locations(vec![acp_v1::ToolCallLocation::new(path.to_path_buf())])
+                        .into(),
+                    PermissionOptions::Flat(vec![acp_v2::PermissionOption::new(
+                        "allow",
+                        "Allow",
+                        acp_v2::PermissionOptionKind::AllowOnce,
+                    )]),
+                    AuthorizationKind::PermissionGrant,
+                    cx,
+                )
+                .expect("permission request")
+        });
+
+        // Allowed, then canceled before the check of its file finishes.
+        let _cancellation = thread.update(cx, |thread, cx| {
+            thread.authorize_tool_call(
+                acp_v2::ToolCallId::new("write"),
+                SelectedPermissionOutcome::new(
+                    acp_v2::PermissionOptionId::new("allow"),
+                    acp_v2::PermissionOptionKind::AllowOnce,
+                ),
+                cx,
+            );
+            thread.cancel(cx)
+        });
+        cx.run_until_parked();
+        assert!(matches!(
+            permission.await,
+            RequestPermissionOutcome::Cancelled
+        ));
     }
 
     async fn file_created_while_a_write_waits_for_permission(
