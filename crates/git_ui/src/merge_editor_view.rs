@@ -12,6 +12,10 @@ use language::{
     Anchor, Bias, Buffer, BufferSnapshot, Language, LineEnding, Point, ToOffset as _, ToPoint as _,
 };
 use project::{ConflictRegion, ConflictSet, ConflictSetUpdate, Project, ProjectItem as _};
+
+use crate::merge_regions::{
+    byte_range_for_rows, conflict_marker_text, line_starts, merge_regions, text_for_rows,
+};
 use std::{ops::Range, sync::Arc, time::Duration};
 use ui::{Checkbox, ContextMenu, Divider, PopoverMenu, ToggleState, Tooltip, prelude::*};
 use util::ResultExt as _;
@@ -62,6 +66,10 @@ pub struct MergeEditorView {
     /// Conflicts resolved with the side panes' checkboxes. Kept so a choice
     /// can be changed or undone after the markers are gone from the buffer.
     choices: Vec<ConflictChoice>,
+    /// Choices for conflicts that opened resolved, then were unchecked back to
+    /// markers. The conflict set owns those markers now, so these only remember
+    /// how the region opened, for Reset and for the next checkbox click.
+    unchecked_opened_choices: Vec<ConflictChoice>,
     /// The file's base/ours/theirs versions from the git index. Until they
     /// load, or when loading fails (e.g. remote projects), the side panes are
     /// derived from the conflict markers instead.
@@ -73,6 +81,10 @@ pub struct MergeEditorView {
     /// VCS), which drives the merge itself: the view offers "Done" to save
     /// and hand the file back, and never stages anything.
     merge_tool: bool,
+    /// Whether this view seeded choices and markers of its own, for a merge
+    /// tool's file that came without any. Markers can also be written later,
+    /// when a seeded choice is unchecked or reset.
+    seeded: bool,
     show_base: bool,
     /// Compare the side panes with the result ignoring whitespace, so changes
     /// that only reindent or reflow aren't highlighted.
@@ -114,18 +126,73 @@ enum SplitLayout {
     ResultBetween,
 }
 
-/// A conflict resolved through the side panes' checkboxes.
+/// A conflict resolved through the side panes' checkboxes, or, for
+/// `lathe --merge` on a file without markers, a change from one side that
+/// can be taken or left.
 #[derive(Clone, Debug)]
 struct ConflictChoice {
     /// The text in the result that the choice produced.
     range: Range<Anchor>,
-    /// The whole conflict, markers included, to restore when both sides are
-    /// unchecked.
+    /// The text to restore when both sides are unchecked: the whole conflict,
+    /// markers included, or for a one-sided change the result's own text.
     original: String,
     ours: String,
     theirs: String,
     take_ours: bool,
     take_theirs: bool,
+    /// Stays a choice with neither side checked, showing `original`, rather
+    /// than going back to being a conflict. Set for one-sided changes.
+    persistent: bool,
+    /// Which sides have a checkbox. A one-sided change offers only the side
+    /// that made it.
+    offer_ours: bool,
+    offer_theirs: bool,
+    /// The text this choice put in the result when the tab opened, and which
+    /// sides were checked then, so Reset can put the region back as it was.
+    opened_text: String,
+    opened_take_ours: bool,
+    opened_take_theirs: bool,
+}
+
+impl ConflictChoice {
+    /// A choice made on a conflict still in the file.
+    fn for_conflict(range: Range<Anchor>, original: String, ours: String, theirs: String) -> Self {
+        Self {
+            range,
+            opened_text: original.clone(),
+            opened_take_ours: false,
+            opened_take_theirs: false,
+            original,
+            ours,
+            theirs,
+            take_ours: false,
+            take_theirs: false,
+            persistent: false,
+            offer_ours: true,
+            offer_theirs: true,
+        }
+    }
+
+    /// The text this choice puts in the result, or `None` when it goes back
+    /// to being a conflict.
+    fn text(&self) -> Option<String> {
+        choice_text(&self.ours, &self.theirs, self.take_ours, self.take_theirs)
+            .or_else(|| self.persistent.then(|| self.original.clone()))
+    }
+
+    fn takes(&self, side: ConflictSide) -> bool {
+        match side {
+            ConflictSide::Ours => self.take_ours,
+            ConflictSide::Theirs => self.take_theirs,
+        }
+    }
+
+    fn offers(&self, side: ConflictSide) -> bool {
+        match side {
+            ConflictSide::Ours => self.offer_ours,
+            ConflictSide::Theirs => self.offer_theirs,
+        }
+    }
 }
 
 /// What a side pane checkbox applies to: a conflict still in the file, or one
@@ -416,27 +483,6 @@ fn line_hunks(result: &str, side: &str, ignore_whitespace: bool) -> LineHunks {
     language::line_diff(&strip(result), &strip(side))
 }
 
-/// Byte offset of the start of each line of `text`, plus its length.
-fn line_starts(text: &str) -> Vec<usize> {
-    let mut starts = vec![0];
-    starts.extend(text.match_indices('\n').map(|(index, _)| index + 1));
-    if starts.last() != Some(&text.len()) {
-        starts.push(text.len());
-    }
-    starts
-}
-
-fn byte_range_for_rows(starts: &[usize], rows: &Range<u32>) -> Range<usize> {
-    let offset = |row: u32| {
-        starts
-            .get(row as usize)
-            .or(starts.last())
-            .copied()
-            .unwrap_or(0)
-    };
-    offset(rows.start)..offset(rows.end)
-}
-
 /// The rows of `side` that differ from `result` outside the conflicts, and the
 /// words within small changed blocks that do. `conflict_rows` are the rows of
 /// `side` holding each conflict's version; those keep the conflict's color.
@@ -593,13 +639,6 @@ fn map_rows_outward(hunks: &[(Range<u32>, Range<u32>)], rows: Range<u32>) -> Ran
     }
 }
 
-/// The lines of `text` in `rows`, with their line endings.
-fn text_for_rows(text: &str, rows: Range<u32>) -> String {
-    let skip = rows.start as usize;
-    let take = rows.end.saturating_sub(rows.start) as usize;
-    text.split_inclusive('\n').skip(skip).take(take).collect()
-}
-
 /// Base snippets for the cards of conflicts whose markers have no base
 /// section, from the index's base version and its diff from the result.
 fn compute_card_bases(
@@ -615,7 +654,7 @@ fn compute_card_bases(
             let rows = map_rows_outward(base_hunks, anchor_rows(snapshot, &conflict.range));
             (
                 conflict.range.clone(),
-                text_for_rows(base_text, rows).into(),
+                text_for_rows(base_text, &rows).into(),
             )
         })
         .collect()
@@ -748,6 +787,50 @@ fn side_conflict_rows(
     start..end.max(start)
 }
 
+/// The rows of a side pane holding a checkbox choice's version of its region.
+/// An empty choice sits between two lines, where the pane may have inserted
+/// lines of its own; those are the rows, not the line after them.
+fn choice_side_rows(
+    hunks: &[(Range<u32>, Range<u32>)],
+    snapshot: &BufferSnapshot,
+    range: &Range<Anchor>,
+) -> Range<u32> {
+    let start = range.start.to_point(snapshot);
+    let end = range.end.to_point(snapshot);
+    // A choice at the end of a last line that has no newline starts with one,
+    // so its own lines begin on the row after.
+    if start.column > 0 && start.column == snapshot.line_len(start.row) {
+        let row = start.row;
+        if start == end {
+            // The pane's version of that last line, newline included, comes
+            // first in its hunk, then the lines the choice would add.
+            if let Some((old, new)) = hunks
+                .iter()
+                .find(|(old, _)| old.start <= row && row < old.end)
+            {
+                let first = new.start + (row - old.start) + 1;
+                return first.min(new.end)..new.end;
+            }
+            let row = map_row(hunks, f64::from(row), false) as u32 + 1;
+            return row..row;
+        }
+        let end_row = anchor_rows(snapshot, range).end.max(row + 1);
+        return map_rows_outward(hunks, row + 1..end_row);
+    }
+    if start == end && start.column == 0 {
+        let row = start.row;
+        if let Some((_, new)) = hunks
+            .iter()
+            .find(|(old, _)| old.is_empty() && old.start == row)
+        {
+            return new.clone();
+        }
+        let row = map_row(hunks, f64::from(row), false) as u32;
+        return row..row;
+    }
+    map_rows_outward(hunks, anchor_rows(snapshot, range))
+}
+
 impl MergeEditorView {
     /// `preloaded_stages` skips reading the index when the caller already
     /// has the file's versions; otherwise they're loaded in the background.
@@ -814,10 +897,12 @@ impl MergeEditorView {
             view_mode: MergeViewMode::Split,
             layout: SplitLayout::ResultBelow,
             choices: Vec::new(),
+            unchecked_opened_choices: Vec::new(),
             split: None,
             stages,
             whole_file_conflict,
             merge_tool: false,
+            seeded: false,
             show_base: false,
             ignore_whitespace: false,
             syncing_split_scroll: false,
@@ -1023,6 +1108,151 @@ impl MergeEditorView {
     ) {
         conflict.resolve(self.buffer.clone(), &ranges, cx);
         cx.notify();
+    }
+
+    /// For `lathe --merge` on a file with no conflict markers, which tools
+    /// like chezmoi pass instead of git's output: finds where each side
+    /// changed from the base, like VS Code's merge editor. A change from one
+    /// side becomes a choice to take or leave, checked when the file already
+    /// has it. Where both sides changed, the file gets conflict markers,
+    /// unless it already has one side's version. The rest of the file is left
+    /// as it is, so text only the file has (such as a template's) survives.
+    /// An empty file is filled in like git would: the base, with every
+    /// one-sided change taken.
+    fn seed_from_stages(&mut self, cx: &mut Context<Self>) {
+        let Some(stages) = self.stages.clone() else {
+            return;
+        };
+        let ours = stages.ours.as_deref().unwrap_or_default();
+        let theirs = stages.theirs.as_deref().unwrap_or_default();
+        let base = stages.base.as_deref();
+        let mut result = self.buffer.read(cx).text();
+        let fill =
+            result.trim().is_empty() && !(ours.trim().is_empty() && theirs.trim().is_empty());
+        if fill {
+            result = base.unwrap_or(ours).to_string();
+            let text = result.clone();
+            self.buffer.update(cx, |buffer, cx| {
+                let len = buffer.len();
+                buffer.edit([(0..len, text)], None, cx);
+            });
+        }
+
+        let regions = merge_regions(base, ours, theirs, &result);
+        let starts = line_starts(&result);
+        let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+        // Each choice with its region's offsets in `result`, and the length
+        // of the text the edits leave there.
+        let mut choices: Vec<(usize, usize, ConflictChoice)> = Vec::new();
+        for region in regions {
+            let range = byte_range_for_rows(&starts, &region.result_rows);
+            let current = &result[range.clone()];
+            // At the end of a file whose last line has no newline, text put in
+            // needs one first.
+            let lead = |text: &str| {
+                if region.leading_newline && !text.is_empty() {
+                    format!("\n{text}")
+                } else {
+                    text.to_string()
+                }
+            };
+            let mut choice = ConflictChoice {
+                range: Anchor::min_min_range_for_buffer(self.buffer.read(cx).remote_id()),
+                original: current.to_string(),
+                ours: lead(&region.ours),
+                theirs: lead(&region.theirs),
+                take_ours: false,
+                take_theirs: false,
+                persistent: !region.is_conflict(),
+                offer_ours: region.ours_changed,
+                offer_theirs: region.theirs_changed,
+                opened_text: current.to_string(),
+                opened_take_ours: false,
+                opened_take_theirs: false,
+            };
+            if region.is_conflict() {
+                // A filled-in file holds ours only because it was the stand-in
+                // for a missing base, not because ours was chosen.
+                choice.take_ours = !fill && current == choice.ours;
+                choice.take_theirs = !fill && !choice.take_ours && current == choice.theirs;
+                choice.original = conflict_marker_text(&region, "LOCAL", "REMOTE");
+                if !choice.take_ours && !choice.take_theirs {
+                    // Only write markers where the file still shows the base
+                    // text. Any other text here is the user's own resolution,
+                    // made by hand, so keep it as a choice rather than
+                    // replacing it with markers.
+                    let untouched = fill
+                        || region
+                            .base
+                            .as_deref()
+                            .is_some_and(|base| current == lead(base));
+                    if untouched {
+                        edits.push((range, choice.original));
+                        continue;
+                    }
+                    choice.original = current.to_string();
+                    choice.persistent = true;
+                }
+            } else {
+                let side_text = if region.ours_changed {
+                    &choice.ours
+                } else {
+                    &choice.theirs
+                };
+                let take = fill || current == side_text;
+                if current == side_text {
+                    choice.original = lead(region.base.as_deref().unwrap_or_default());
+                }
+                if take {
+                    choice.take_ours = region.ours_changed;
+                    choice.take_theirs = !region.ours_changed;
+                    if current != side_text {
+                        let side_text = side_text.clone();
+                        edits.push((range.clone(), side_text));
+                    }
+                }
+            }
+            choice.opened_text = choice.text().unwrap_or_else(|| choice.original.clone());
+            choice.opened_take_ours = choice.take_ours;
+            choice.opened_take_theirs = choice.take_theirs;
+            let len = choice.text().map_or(range.len(), |text| text.len());
+            choices.push((range.start, len, choice));
+        }
+
+        if !edits.is_empty() {
+            self.buffer
+                .update(cx, |buffer, cx| buffer.edit(edits.clone(), None, cx));
+        }
+        let snapshot = self.buffer.read(cx).snapshot();
+        let mut delta: isize = 0;
+        let mut edits = edits.iter().peekable();
+        for (start, len, mut choice) in choices {
+            while let Some((edited, text)) = edits.next_if(|(edited, _)| edited.start < start) {
+                delta += text.len() as isize - edited.len() as isize;
+            }
+            let start = start.saturating_add_signed(delta);
+            choice.range = region_anchors(&snapshot, start, start + len);
+            self.choices.push(choice);
+        }
+        self.seeded = true;
+        self.refresh_change_highlights(cx);
+        cx.notify();
+    }
+
+    /// Whether conflict markers this view wrote may still be in the buffer.
+    /// They reach the file only when saved, so a merge tool's caller can't
+    /// tell from the file whether they were left. Parsed here rather than read
+    /// from the conflict set, which catches up with edits in the background.
+    pub fn has_written_conflicts_left(&self, cx: &App) -> bool {
+        self.seeded
+            && !ConflictSet::parse(&self.buffer.read(cx).text_snapshot())
+                .conflicts
+                .is_empty()
+    }
+
+    /// Whether the result has changes that aren't saved to the file yet.
+    pub fn is_dirty(&self, cx: &App) -> bool {
+        self.buffer.read(cx).is_dirty()
     }
 
     /// Saves the result and closes this tab, which is what tells a waiting
@@ -1411,16 +1641,12 @@ impl MergeEditorView {
                 label: label.clone(),
             })
             .collect();
-        for choice in &self.choices {
-            let checked = match side {
-                ConflictSide::Ours => choice.take_ours,
-                ConflictSide::Theirs => choice.take_theirs,
-            };
+        for choice in self.choices.iter().filter(|choice| choice.offers(side)) {
             checkboxes.push(SideCheckbox {
                 target: CheckboxTarget::Choice(choice.range.clone()),
                 side,
-                checked,
-                rows: map_rows_outward(&pane.hunks, anchor_rows(snapshot, &choice.range)),
+                checked: choice.takes(side),
+                rows: choice_side_rows(&pane.hunks, snapshot, &choice.range),
                 label: label.clone(),
             });
         }
@@ -1612,36 +1838,49 @@ impl MergeEditorView {
                 else {
                     return;
                 };
-                let text = |range: &Range<Anchor>| -> String {
-                    snapshot.text_for_range(range.clone()).collect()
-                };
-                let choice = ConflictChoice {
-                    range: conflict.range.clone(),
-                    original: text(&conflict.range),
-                    ours: text(&conflict.ours),
-                    theirs: text(&conflict.theirs),
-                    take_ours: false,
-                    take_theirs: false,
-                };
-                (conflict.range.clone(), choice)
+                // A conflict that opened resolved and was unchecked gets its
+                // choice back, which knows how it opened and each side's exact
+                // text. Its markers may start with a newline the conflict's
+                // range leaves out, at the end of a file without one.
+                let conflict_offsets = conflict.range.start.to_offset(&snapshot)
+                    ..conflict.range.end.to_offset(&snapshot);
+                let position = self.unchecked_opened_choices.iter().position(|opened| {
+                    let start = opened.range.start.to_offset(&snapshot);
+                    let end = opened.range.end.to_offset(&snapshot);
+                    end == conflict_offsets.end && start <= conflict_offsets.start
+                });
+                // Markers edited by hand no longer match the parked choice, so
+                // it's dropped and the conflict is treated like any other.
+                let opened = position
+                    .map(|position| self.unchecked_opened_choices.remove(position))
+                    .filter(|opened| holds_text(&snapshot, &opened.range, &opened.original));
+                if let Some(opened) = opened {
+                    (opened.range.clone(), opened)
+                } else {
+                    let text = |range: &Range<Anchor>| -> String {
+                        snapshot.text_for_range(range.clone()).collect()
+                    };
+                    let choice = ConflictChoice::for_conflict(
+                        conflict.range.clone(),
+                        text(&conflict.range),
+                        text(&conflict.ours),
+                        text(&conflict.theirs),
+                    );
+                    (conflict.range.clone(), choice)
+                }
             }
             CheckboxTarget::Choice(range) => {
                 let Some(position) = self
                     .choices
                     .iter()
-                    .position(|choice| choice.range == *range)
+                    .position(|choice| choice.range == *range && choice.offers(side))
                 else {
                     return;
                 };
                 let choice = self.choices.remove(position);
                 // An edit inside the region makes the choice stale: it no
                 // longer describes the text, so leave the text alone.
-                let expected = choice_text(
-                    &choice.ours,
-                    &choice.theirs,
-                    choice.take_ours,
-                    choice.take_theirs,
-                );
+                let expected = choice.text();
                 let current: String = snapshot.text_for_range(choice.range.clone()).collect();
                 if expected.as_deref() != Some(current.as_str()) {
                     self.refresh_change_highlights(cx);
@@ -1667,13 +1906,16 @@ impl MergeEditorView {
         self.buffer.update(cx, |buffer, cx| {
             buffer.edit([(start..end, replacement.as_str())], None, cx);
         });
-        if new_text.is_some() {
-            let snapshot = self.buffer.read(cx).snapshot();
-            choice.range = region_anchors(&snapshot, start, start + replacement.len());
+        let snapshot = self.buffer.read(cx).snapshot();
+        choice.range = region_anchors(&snapshot, start, start + replacement.len());
+        if new_text.is_some() || choice.persistent {
             self.choices.push(choice);
+        } else if choice.opened_take_ours || choice.opened_take_theirs {
+            self.unchecked_opened_choices.push(choice);
         }
         cx.notify();
     }
+
     fn scroll_split_to_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let snapshot = self.buffer.read(cx).snapshot();
         let Some(conflict) = self
@@ -2015,6 +2257,8 @@ impl Render for MergeEditorView {
                         "This file can't be merged line by line. Close this tab and resolve it with your version control tool."
                     } else if self.whole_file_conflict {
                         "This conflict is over the whole file. Resolve it from the Conflicts tab."
+                    } else if self.choices.iter().any(|choice| choice.persistent) {
+                        "No conflicts. Switch to split view to take or leave each side's changes."
                     } else {
                         "No conflicts remaining"
                     })
@@ -2256,7 +2500,7 @@ impl MergeEditorView {
             .gap_2()
             .child(
                 Checkbox::new(("take-whole-side", kind as usize), state)
-                    .disabled(self.conflict_count(cx) == 0)
+                    .disabled(self.side_choice_count(side, cx) == 0)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.take_side_everywhere(side, cx);
                     })),
@@ -2325,9 +2569,14 @@ impl MergeEditorView {
                 Button::new("reset-choices", "Reset")
                     .style(ButtonStyle::Subtle)
                     .label_size(LabelSize::Small)
-                    .disabled(self.choices.is_empty())
+                    .disabled(
+                        !self.choices.iter().any(|choice| {
+                            choice.take_ours != choice.opened_take_ours
+                                || choice.take_theirs != choice.opened_take_theirs
+                        }) && !self.has_unchecked_opened_choices(cx),
+                    )
                     .tooltip(Tooltip::text(
-                        "Put back the conflicts resolved with the checkboxes",
+                        "Put every region back the way it was when the tab opened",
                     ))
                     .on_click(cx.listener(|this, _, _, cx| this.reset_choices(cx))),
             )
@@ -2339,8 +2588,14 @@ impl MergeEditorView {
         self.buffer.read(cx).text()
     }
 
-    fn conflict_count(&self, cx: &App) -> usize {
-        self.conflict_set.read(cx).snapshot.conflicts.len() + self.choices.len()
+    /// How many conflicts and changes `side` has a checkbox for.
+    fn side_choice_count(&self, side: ConflictSide, cx: &App) -> usize {
+        self.conflict_set.read(cx).snapshot.conflicts.len()
+            + self
+                .choices
+                .iter()
+                .filter(|choice| choice.offers(side))
+                .count()
     }
 
     /// Whether `side` is taken for every conflict, some, or none.
@@ -2348,14 +2603,11 @@ impl MergeEditorView {
         let taken = self
             .choices
             .iter()
-            .filter(|choice| match side {
-                ConflictSide::Ours => choice.take_ours,
-                ConflictSide::Theirs => choice.take_theirs,
-            })
+            .filter(|choice| choice.takes(side))
             .count();
         if taken == 0 {
             ToggleState::Unselected
-        } else if taken == self.conflict_count(cx) {
+        } else if taken == self.side_choice_count(side, cx) {
             ToggleState::Selected
         } else {
             ToggleState::Indeterminate
@@ -2365,15 +2617,11 @@ impl MergeEditorView {
     /// Takes `side` for every conflict that doesn't have it yet, or, when
     /// every conflict already has it, releases it everywhere.
     fn take_side_everywhere(&mut self, side: ConflictSide, cx: &mut Context<Self>) {
-        let has_side = |choice: &ConflictChoice| match side {
-            ConflictSide::Ours => choice.take_ours,
-            ConflictSide::Theirs => choice.take_theirs,
-        };
         let release = self.side_take_state(side, cx) == ToggleState::Selected;
         let mut targets: Vec<CheckboxTarget> = self
             .choices
             .iter()
-            .filter(|choice| has_side(choice) == release)
+            .filter(|choice| choice.offers(side) && choice.takes(side) == release)
             .map(|choice| CheckboxTarget::Choice(choice.range.clone()))
             .collect();
         if !release {
@@ -2391,29 +2639,74 @@ impl MergeEditorView {
         }
     }
 
-    /// Puts every conflict resolved by checkbox back to its markers. A choice
-    /// whose text was edited by hand is left alone.
+    /// Whether a conflict that opened resolved still has the markers it was
+    /// unchecked to, so Reset can put it back. Resolving those markers some
+    /// other way leaves nothing to reset.
+    fn has_unchecked_opened_choices(&self, cx: &App) -> bool {
+        if self.unchecked_opened_choices.is_empty() {
+            return false;
+        }
+        let snapshot = self.buffer.read(cx).snapshot();
+        self.unchecked_opened_choices
+            .iter()
+            .any(|choice| holds_text(&snapshot, &choice.range, &choice.original))
+    }
+
+    /// Puts every choice back the way it was when the tab opened: conflicts
+    /// resolved by checkbox get their markers back, and one-sided changes go
+    /// back to checked or unchecked as they were then. A choice whose text was
+    /// edited by hand is dropped and its text left alone.
     fn reset_choices(&mut self, cx: &mut Context<Self>) {
         let snapshot = self.buffer.read(cx).snapshot();
         let mut edits = Vec::new();
-        for choice in std::mem::take(&mut self.choices) {
-            let expected = choice_text(
-                &choice.ours,
-                &choice.theirs,
-                choice.take_ours,
-                choice.take_theirs,
-            );
+        let mut kept = Vec::new();
+        let choices = std::mem::take(&mut self.choices)
+            .into_iter()
+            .map(|choice| (choice.text(), choice));
+        // Conflicts that opened resolved and were unchecked hold their markers.
+        let unchecked = std::mem::take(&mut self.unchecked_opened_choices)
+            .into_iter()
+            .map(|choice| (Some(choice.original.clone()), choice));
+        for (expected, mut choice) in choices.chain(unchecked) {
             let current: String = snapshot.text_for_range(choice.range.clone()).collect();
-            if expected.as_deref() == Some(current.as_str()) {
-                let range =
-                    choice.range.start.to_offset(&snapshot)..choice.range.end.to_offset(&snapshot);
-                edits.push((range, choice.original));
+            if expected.as_deref() != Some(current.as_str()) {
+                continue;
+            }
+            let range =
+                choice.range.start.to_offset(&snapshot)..choice.range.end.to_offset(&snapshot);
+            if current != choice.opened_text {
+                edits.push((range.clone(), choice.opened_text.clone()));
+            }
+            choice.take_ours = choice.opened_take_ours;
+            choice.take_theirs = choice.opened_take_theirs;
+            if choice.text().is_some() {
+                kept.push((range, choice));
             }
         }
         if !edits.is_empty() {
+            edits.sort_by_key(|(range, _)| (range.start, range.end));
             self.buffer
-                .update(cx, |buffer, cx| buffer.edit(edits, None, cx));
+                .update(cx, |buffer, cx| buffer.edit(edits.clone(), None, cx));
         }
+        // Each kept choice now holds the text it opened with; find where it
+        // landed after the edits before it.
+        let snapshot = self.buffer.read(cx).snapshot();
+        kept.sort_by_key(|(range, _)| (range.start, range.end));
+        let mut delta: isize = 0;
+        let mut edits = edits.iter().peekable();
+        for (range, mut choice) in kept {
+            // Edits that end where this choice starts are before it too, unless
+            // it's this choice's own edit.
+            while let Some((edited, text)) =
+                edits.next_if(|(edited, _)| edited.end <= range.start && *edited != range)
+            {
+                delta += text.len() as isize - edited.len() as isize;
+            }
+            let start = range.start.saturating_add_signed(delta);
+            choice.range = region_anchors(&snapshot, start, start + choice.opened_text.len());
+            self.choices.push(choice);
+        }
+        self.refresh_change_highlights(cx);
         cx.notify();
     }
 
@@ -2528,6 +2821,9 @@ pub fn open_merge_tool_editor(
             cx,
         );
         view.merge_tool = true;
+        if view.conflict_set.read(cx).snapshot.conflicts.is_empty() {
+            view.seed_from_stages(cx);
+        }
         view
     });
     workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
@@ -2562,6 +2858,22 @@ pub fn open_merge_editor(
             workspace.add_item_to_active_pane(Box::new(view), None, true, window, cx);
         })
         .ok();
+}
+
+/// Whether `range` in `snapshot` holds exactly `text`, without copying it out.
+fn holds_text(snapshot: &BufferSnapshot, range: &Range<Anchor>, text: &str) -> bool {
+    let range = range.start.to_offset(snapshot)..range.end.to_offset(snapshot);
+    if range.len() != text.len() {
+        return false;
+    }
+    let mut rest = text;
+    for chunk in snapshot.text_for_range(range) {
+        let Some(after) = rest.strip_prefix(chunk) else {
+            return false;
+        };
+        rest = after;
+    }
+    rest.is_empty()
 }
 
 #[cfg(test)]
@@ -2631,7 +2943,7 @@ fn main() {
         let hunks = language::line_diff(RESULT, BASE);
         // The conflict spans the marker lines, rows 1 through 6.
         let rows = map_rows_outward(&hunks, 1..7);
-        assert_eq!(text_for_rows(BASE, rows), "    let x = 0;\n");
+        assert_eq!(text_for_rows(BASE, &rows), "    let x = 0;\n");
     }
 
     /// `lathe --merge` can be handed a file outside any git repository, or
@@ -2711,6 +3023,453 @@ fn main() {
             "Done saves the resolved file"
         );
         assert!(released.get(), "Done closes the merge editor's tab");
+    }
+
+    /// A choice at the end of a file whose last line has no newline puts its
+    /// checkbox above the lines it adds, not above that last line.
+    #[gpui::test]
+    fn test_choice_side_rows_after_a_last_line_without_newline(cx: &mut gpui::App) {
+        let side = "a\nb\n1\n";
+        let buffer = cx.new(|cx| Buffer::local("a\nb", cx));
+        let snapshot = buffer.read(cx).snapshot();
+        let range = region_anchors(&snapshot, 3, 3);
+        let hunks = language::line_diff(&snapshot.text(), side);
+        assert_eq!(choice_side_rows(&hunks, &snapshot, &range), 2..3);
+
+        // Once taken, the result holds the side's lines after a newline. The
+        // pane matches the result, so the rows collapse as for any taken
+        // choice, still at the added line rather than the one before it.
+        buffer.update(cx, |buffer, cx| buffer.edit([(3..3, "\n1\n")], None, cx));
+        let snapshot = buffer.read(cx).snapshot();
+        let range = region_anchors(&snapshot, 3, 6);
+        let hunks = language::line_diff(&snapshot.text(), side);
+        assert_eq!(choice_side_rows(&hunks, &snapshot, &range), 2..2);
+    }
+
+    /// Tools like chezmoi hand `lathe --merge` a plain file with no conflict
+    /// markers. The view finds the changes from the three versions itself:
+    /// one-sided changes become choices that leave the file's own text alone
+    /// until taken, and places both sides changed get markers.
+    #[gpui::test]
+    async fn test_merge_tool_mode_without_markers(cx: &mut TestAppContext) {
+        init_test(cx);
+        // chezmoi's setup: ours and base are the rendered target, theirs is the
+        // edited file on disk, and the result is the template source.
+        let base = "a\nb\nc\nd\n";
+        let theirs = "a\nB\nc\nd\ne\n";
+        let source = "{{ header }}\na\nb\nc\nd\n";
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/scratch"),
+            json!({
+                "source.txt": source,
+                "both.txt": "x\n1\ny\n",
+                "empty.txt": "",
+                "empty_no_base.txt": "",
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [Path::new(path!("/scratch"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        cx.run_until_parked();
+
+        let open = async |cx: &mut VisualTestContext, file: &str, stages: ConflictStages| {
+            let buffer = project
+                .update(cx, |project, cx| {
+                    project.open_local_buffer(Path::new(path!("/scratch")).join(file), cx)
+                })
+                .await
+                .unwrap();
+            let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+            let conflict_set = git_store
+                .update(cx, |git_store, cx| {
+                    git_store.open_merge_tool_conflict_set(buffer.clone(), cx)
+                })
+                .await;
+            let view = workspace.update_in(cx, |workspace, window, cx| {
+                open_merge_tool_editor(workspace, buffer, conflict_set, stages, window, cx)
+            });
+            cx.run_until_parked();
+            view
+        };
+
+        let view = open(
+            cx,
+            "source.txt",
+            ConflictStages {
+                base: Some(base.into()),
+                ours: Some(base.into()),
+                theirs: Some(theirs.into()),
+                binary: false,
+            },
+        )
+        .await;
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.buffer_text(cx), source, "nothing is taken on open");
+            assert_eq!(view.conflict_set.read(cx).snapshot.conflicts.len(), 0);
+            assert!(!view.has_written_conflicts_left(cx));
+            let offered: Vec<_> = view
+                .choices
+                .iter()
+                .map(|choice| (choice.offer_ours, choice.offer_theirs, choice.take_theirs))
+                .collect();
+            assert_eq!(offered, vec![(false, true, false), (false, true, false)]);
+        });
+
+        let targets: Vec<_> = view.read_with(cx, |view, _| {
+            view.choices
+                .iter()
+                .map(|choice| CheckboxTarget::Choice(choice.range.clone()))
+                .collect()
+        });
+        view.update(cx, |view, cx| {
+            for target in &targets {
+                view.toggle_side(target, ConflictSide::Theirs, cx);
+            }
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.buffer_text(cx),
+                "{{ header }}\na\nB\nc\nd\ne\n",
+                "taking theirs keeps the template's own line"
+            );
+        });
+
+        // Ours isn't offered for a change only theirs made.
+        let target = view.read_with(cx, |view, _| {
+            CheckboxTarget::Choice(view.choices[0].range.clone())
+        });
+        view.update(cx, |view, cx| {
+            view.toggle_side(&target, ConflictSide::Ours, cx)
+        });
+        // Unchecking goes back to the file's own text, and the choice stays.
+        view.update(cx, |view, cx| {
+            view.toggle_side(&target, ConflictSide::Theirs, cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.buffer_text(cx), "{{ header }}\na\nb\nc\nd\ne\n");
+            assert_eq!(view.choices.len(), 2);
+        });
+        view.update(cx, |view, cx| view.reset_choices(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.buffer_text(cx), source, "Reset unchecks every change");
+            assert_eq!(view.choices.len(), 2);
+            assert!(view.choices.iter().all(|choice| !choice.take_theirs));
+        });
+
+        // Both sides changed the middle line differently: that's a conflict.
+        let view = open(
+            cx,
+            "both.txt",
+            ConflictStages {
+                base: Some("x\n1\ny\n".into()),
+                ours: Some("x\n2\ny\n".into()),
+                theirs: Some("x\n3\ny\n".into()),
+                binary: false,
+            },
+        )
+        .await;
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.buffer_text(cx),
+                "x\n<<<<<<< LOCAL\n2\n||||||| base\n1\n=======\n3\n>>>>>>> REMOTE\ny\n"
+            );
+            assert_eq!(view.conflict_set.read(cx).snapshot.conflicts.len(), 1);
+            assert!(view.has_written_conflicts_left(cx));
+        });
+        view.update(cx, |view, cx| view.resolve_all(ConflictSide::Theirs, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.buffer_text(cx), "x\n3\ny\n");
+        });
+
+        // An empty file is filled in with every one-sided change taken, and
+        // each choice still matches its own text afterwards.
+        let view = open(
+            cx,
+            "empty.txt",
+            ConflictStages {
+                base: Some("a\nb\nc\nd\n".into()),
+                ours: Some("a\nBBB\nc\nDDD\n".into()),
+                theirs: Some("a\nb\nc\nd\n".into()),
+                binary: false,
+            },
+        )
+        .await;
+        let second = view.read_with(cx, |view, cx| {
+            assert_eq!(view.buffer_text(cx), "a\nBBB\nc\nDDD\n");
+            CheckboxTarget::Choice(view.choices[1].range.clone())
+        });
+        view.update(cx, |view, cx| {
+            view.toggle_side(&second, ConflictSide::Ours, cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.buffer_text(cx), "a\nBBB\nc\nd\n");
+        });
+
+        // Without a base, filling in doesn't choose ours for the conflicts.
+        let view = open(
+            cx,
+            "empty_no_base.txt",
+            ConflictStages {
+                base: None,
+                ours: Some("a\nb\n".into()),
+                theirs: Some("a\nB\n".into()),
+                binary: false,
+            },
+        )
+        .await;
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.buffer_text(cx),
+                "a\n<<<<<<< LOCAL\nb\n=======\nB\n>>>>>>> REMOTE\n"
+            );
+            assert!(view.has_written_conflicts_left(cx));
+        });
+    }
+
+    /// Text a user resolved by hand before running the merge tool is kept
+    /// instead of being replaced by markers, markers written after the tab
+    /// opened still count as unfinished, and Reset puts a one-sided change
+    /// back the way it opened rather than deleting lines.
+    #[gpui::test]
+    async fn test_merge_tool_keeps_unfinished_and_hand_made_resolutions(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/scratch"),
+            json!({
+                "hand.txt": "x\n2 and 3\ny\n",
+                "ours.txt": "x\n2\ny\n",
+                "taken.txt": "a\nB\n",
+                "eof.txt": "x\n2",
+                "eof_insert.txt": "x",
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [Path::new(path!("/scratch"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        cx.run_until_parked();
+
+        let open = async |cx: &mut VisualTestContext, file: &str, stages: ConflictStages| {
+            let buffer = project
+                .update(cx, |project, cx| {
+                    project.open_local_buffer(Path::new(path!("/scratch")).join(file), cx)
+                })
+                .await
+                .unwrap();
+            let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+            let conflict_set = git_store
+                .update(cx, |git_store, cx| {
+                    git_store.open_merge_tool_conflict_set(buffer.clone(), cx)
+                })
+                .await;
+            let view = workspace.update_in(cx, |workspace, window, cx| {
+                open_merge_tool_editor(workspace, buffer, conflict_set, stages, window, cx)
+            });
+            cx.run_until_parked();
+            view
+        };
+        let both_changed = || ConflictStages {
+            base: Some("x\n1\ny\n".into()),
+            ours: Some("x\n2\ny\n".into()),
+            theirs: Some("x\n3\ny\n".into()),
+            binary: false,
+        };
+
+        // Neither side's text is here, so this is the user's own resolution.
+        let view = open(cx, "hand.txt", both_changed()).await;
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.buffer_text(cx), "x\n2 and 3\ny\n");
+            assert_eq!(
+                view.conflict_set.read(cx).snapshot.conflicts.len(),
+                0,
+                "no markers are written over the user's text"
+            );
+            assert!(!view.has_written_conflicts_left(cx));
+        });
+
+        // The file already has ours, so it opens checked; unchecking it writes
+        // markers after the tab opened, which still count as unfinished.
+        let view = open(cx, "ours.txt", both_changed()).await;
+        let target = view.read_with(cx, |view, _| {
+            CheckboxTarget::Choice(view.choices[0].range.clone())
+        });
+        view.update(cx, |view, cx| {
+            view.toggle_side(&target, ConflictSide::Ours, cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.buffer_text(cx).contains("<<<<<<< LOCAL"));
+            assert!(
+                view.has_written_conflicts_left(cx),
+                "markers written after open are still in the buffer"
+            );
+        });
+        // Reset puts back the side it opened with, not the markers.
+        view.update(cx, |view, cx| view.reset_choices(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.buffer_text(cx), "x\n2\ny\n");
+            assert!(view.choices[0].take_ours);
+            assert!(!view.has_written_conflicts_left(cx));
+        });
+        // Also after unchecking it and then taking the other side from the
+        // markers.
+        let target = view.read_with(cx, |view, _| {
+            CheckboxTarget::Choice(view.choices[0].range.clone())
+        });
+        view.update(cx, |view, cx| {
+            view.toggle_side(&target, ConflictSide::Ours, cx)
+        });
+        cx.run_until_parked();
+        let conflict = view.read_with(cx, |view, cx| {
+            CheckboxTarget::Conflict(
+                view.conflict_set.read(cx).snapshot.conflicts[0]
+                    .range
+                    .clone(),
+            )
+        });
+        view.update(cx, |view, cx| {
+            view.toggle_side(&conflict, ConflictSide::Theirs, cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| assert_eq!(view.buffer_text(cx), "x\n3\ny\n"));
+        view.update(cx, |view, cx| view.reset_choices(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.buffer_text(cx), "x\n2\ny\n");
+            assert!(view.choices[0].take_ours && !view.choices[0].take_theirs);
+        });
+
+        // A one-sided change the file already has opens checked, so Reset must
+        // leave the file's text alone.
+        let view = open(
+            cx,
+            "taken.txt",
+            ConflictStages {
+                base: Some("a\nb\n".into()),
+                ours: Some("a\nb\n".into()),
+                theirs: Some("a\nB\n".into()),
+                binary: false,
+            },
+        )
+        .await;
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.buffer_text(cx),
+                "a\nB\n",
+                "the file already has theirs"
+            );
+        });
+        view.update(cx, |view, cx| view.reset_choices(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.buffer_text(cx),
+                "a\nB\n",
+                "Reset puts the region back the way it opened"
+            );
+        });
+
+        // At the end of a file without a final newline, checking the other side
+        // from the markers and then resetting gives back exactly the file's text.
+        let view = open(
+            cx,
+            "eof.txt",
+            ConflictStages {
+                base: Some("x\n1".into()),
+                ours: Some("x\n2".into()),
+                theirs: Some("x\n3".into()),
+                binary: false,
+            },
+        )
+        .await;
+        let target = view.read_with(cx, |view, _| {
+            CheckboxTarget::Choice(view.choices[0].range.clone())
+        });
+        view.update(cx, |view, cx| {
+            view.toggle_side(&target, ConflictSide::Ours, cx)
+        });
+        cx.run_until_parked();
+        let conflict = view.read_with(cx, |view, cx| {
+            assert!(view.buffer_text(cx).contains("<<<<<<< LOCAL"));
+            CheckboxTarget::Conflict(
+                view.conflict_set.read(cx).snapshot.conflicts[0]
+                    .range
+                    .clone(),
+            )
+        });
+        view.update(cx, |view, cx| {
+            view.toggle_side(&conflict, ConflictSide::Theirs, cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| assert_eq!(view.buffer_text(cx), "x\n3"));
+        view.update(cx, |view, cx| view.reset_choices(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.buffer_text(cx), "x\n2");
+            assert!(view.choices[0].take_ours && !view.choices[0].take_theirs);
+        });
+
+        // A whole file that conflicts and has no final newline: checking either
+        // side from the markers gives exactly that side's text.
+        let view = open(
+            cx,
+            "eof_insert.txt",
+            ConflictStages {
+                base: Some("x\n1".into()),
+                ours: Some("x".into()),
+                theirs: Some("x\n2".into()),
+                binary: false,
+            },
+        )
+        .await;
+        for (side, expected) in [(ConflictSide::Ours, "x"), (ConflictSide::Theirs, "x\n2")] {
+            let target = view.read_with(cx, |view, _| {
+                CheckboxTarget::Choice(view.choices[0].range.clone())
+            });
+            let opened_side = view.read_with(cx, |view, _| {
+                if view.choices[0].take_ours {
+                    ConflictSide::Ours
+                } else {
+                    ConflictSide::Theirs
+                }
+            });
+            view.update(cx, |view, cx| view.toggle_side(&target, opened_side, cx));
+            cx.run_until_parked();
+            let conflict = view.read_with(cx, |view, cx| {
+                assert!(view.buffer_text(cx).starts_with("<<<<<<< LOCAL"));
+                CheckboxTarget::Conflict(
+                    view.conflict_set.read(cx).snapshot.conflicts[0]
+                        .range
+                        .clone(),
+                )
+            });
+            view.update(cx, |view, cx| view.toggle_side(&conflict, side, cx));
+            cx.run_until_parked();
+            view.read_with(cx, |view, cx| assert_eq!(view.buffer_text(cx), expected));
+        }
+        view.update(cx, |view, cx| view.reset_choices(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.buffer_text(cx), "x");
+            assert!(view.choices[0].take_ours && !view.choices[0].take_theirs);
+        });
     }
 
     /// In a freshly opened window the file's language can still be loading

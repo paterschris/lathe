@@ -1075,8 +1075,13 @@ async fn open_merge_tool(
                 window,
                 cx,
             );
-            cx.observe_release(&view, move |_, _, _| {
-                release_tx.send(()).ok();
+            // For a file that came without markers, the view may write
+            // conflicts of its own, which reach the file only when saved. A
+            // dirty buffer counts too: closing without saving discards it.
+            cx.observe_release(&view, move |_, view, cx| {
+                release_tx
+                    .send((view.has_written_conflicts_left(cx), view.is_dirty(cx)))
+                    .ok();
             })
         })
     })?;
@@ -1085,15 +1090,15 @@ async fn open_merge_tool(
     // it alive after its tab closes, and the wait would never end.
     let closed = async move {
         let _subscription = subscription;
-        release_rx.await.ok();
+        release_rx.await.unwrap_or((false, false))
     }
     .fuse();
     futures::pin_mut!(closed);
     let background = cx.background_executor().clone();
-    loop {
+    let (written_conflicts_left, unsaved) = loop {
         let mut timer = background.timer(Duration::from_secs(1)).fuse();
         futures::select_biased! {
-            _ = closed => break,
+            left = closed => break left,
             _ = timer => {
                 // The caller gave up (Ctrl-C, or git was killed), so there's
                 // no one left to report to.
@@ -1102,19 +1107,23 @@ async fn open_merge_tool(
                 }
             }
         }
-    }
+    };
 
     let text = fs
         .load(&merged)
         .await
         .with_context(|| format!("reading {}", merged.display()))?;
-    if has_conflict_markers(&text) {
+    let problem = if has_conflict_markers(&text) || written_conflicts_left {
+        Some("still has conflicts")
+    } else if unsaved {
+        Some("was closed without saving")
+    } else {
+        None
+    };
+    if let Some(problem) = problem {
         responses
             .send(CliResponse::Stderr {
-                message: format!(
-                    "{} still has conflicts, so it was left unresolved",
-                    merged.display()
-                ),
+                message: format!("{} {problem}, so it was left unresolved", merged.display()),
             })
             .log_err();
         return Ok(1);
