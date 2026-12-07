@@ -7235,7 +7235,21 @@ impl AcpThread {
             }
         };
         call.set_local_status(new_status);
-        self.resolve_permission_request(id, RequestPermissionOutcome::Selected(outcome), cx);
+        let outcome = RequestPermissionOutcome::Selected(outcome);
+        // An allowed edit writes as soon as the agent hears back, so its files are
+        // checked again first: one created while the call waited isn't new.
+        if new_status != ToolCallStatus::Rejected
+            && let Some(check) = self.check_files_again_before_write(&tool_call_id, cx)
+            && let Some(request) = self.take_permission_request(id, cx)
+        {
+            cx.spawn(async move |_, _| {
+                check.await;
+                deliver_permission_outcome(request, outcome);
+            })
+            .detach();
+            return;
+        }
+        self.resolve_permission_request(id, outcome, cx);
     }
 
     fn resolve_permission_request(
@@ -7247,19 +7261,7 @@ impl AcpThread {
         let Some(request) = self.take_permission_request(id, cx) else {
             return;
         };
-        let delivered = match request.data {
-            PermissionRequestData::LegacyTool { respond_tx, .. } => {
-                respond_tx.send(outcome).is_ok()
-            }
-            PermissionRequestData::Generic { respond_tx, .. } => respond_tx
-                .send(acp_v2::RequestPermissionOutcome::Cancelled(
-                    Default::default(),
-                ))
-                .is_ok(),
-        };
-        if !delivered {
-            log::debug!("Permission request closed before the outcome was delivered");
-        }
+        deliver_permission_outcome(request, outcome);
     }
 
     fn take_permission_request(
@@ -8906,6 +8908,21 @@ fn update_markdown_in_place(markdown: &Entity<Markdown>, text: &str, cx: &mut Ap
             None => markdown.reset(text.to_owned().into(), cx),
         }
     });
+}
+
+/// Sends the agent the answer to its permission request.
+fn deliver_permission_outcome(request: PermissionRequest, outcome: RequestPermissionOutcome) {
+    let delivered = match request.data {
+        PermissionRequestData::LegacyTool { respond_tx, .. } => respond_tx.send(outcome).is_ok(),
+        PermissionRequestData::Generic { respond_tx, .. } => respond_tx
+            .send(acp_v2::RequestPermissionOutcome::Cancelled(
+                Default::default(),
+            ))
+            .is_ok(),
+    };
+    if !delivered {
+        log::debug!("Permission request closed before the outcome was delivered");
+    }
 }
 
 #[cfg(test)]
@@ -27519,6 +27536,86 @@ mod tests {
 
         // What the failed call found doesn't speak for the later one, so the write isn't
         // taken for a creation and Reject leaves the file alone.
+        assert_eq!(review_hunks(&thread, cx), vec![]);
+        reject_all_external_edits(&thread, cx).await;
+        assert_eq!(
+            String::from_utf8(fs.read_file_sync(path).unwrap()).unwrap(),
+            "agent\n"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_file_created_while_a_write_waits_for_permission(cx: &mut TestAppContext) {
+        init_test(cx);
+        set_review_external_agent_edits(true, cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({})).await;
+        let (_project, thread) = thread_for_external_edits(&fs, cx).await;
+        let path = Path::new(path!("/project/notes.txt"));
+
+        // The agent asks to write a file that doesn't exist yet.
+        let permission = thread.update(cx, |thread, cx| {
+            thread
+                .request_tool_call_authorization(
+                    acp_v1::ToolCall::new("write".to_string(), "Write file")
+                        .kind(acp_v1::ToolKind::Edit)
+                        .status(acp_v1::ToolCallStatus::Pending)
+                        .locations(vec![acp_v1::ToolCallLocation::new(path.to_path_buf())])
+                        .into(),
+                    PermissionOptions::Flat(vec![acp_v2::PermissionOption::new(
+                        "allow",
+                        "Allow",
+                        acp_v2::PermissionOptionKind::AllowOnce,
+                    )]),
+                    AuthorizationKind::PermissionGrant,
+                    cx,
+                )
+                .expect("permission request")
+        });
+        thread.update(cx, |thread, cx| {
+            thread.review_external_agent_edits(&acp_v2::ToolCallId::new("write"), cx)
+        });
+        cx.run_until_parked();
+
+        // While it waits, the user creates the file. Then the write is allowed.
+        fs.insert_file(path, b"mine\n".to_vec()).await;
+        cx.run_until_parked();
+        thread.update(cx, |thread, cx| {
+            thread.authorize_tool_call(
+                acp_v2::ToolCallId::new("write"),
+                SelectedPermissionOutcome::new(
+                    acp_v2::PermissionOptionId::new("allow"),
+                    acp_v2::PermissionOptionKind::AllowOnce,
+                ),
+                cx,
+            )
+        });
+        assert!(matches!(
+            permission.await,
+            RequestPermissionOutcome::Selected(_)
+        ));
+
+        // The agent overwrites it and reports the write without old text.
+        fs.insert_file(path, b"agent\n".to_vec()).await;
+        cx.run_until_parked();
+        report_tool_call(
+            &thread,
+            "write",
+            acp_v1::SessionUpdate::ToolCallUpdate(acp_v1::ToolCallUpdate::new(
+                "write",
+                acp_v1::ToolCallUpdateFields::new()
+                    .status(acp_v1::ToolCallStatus::Completed)
+                    .content(vec![acp_v1::ToolCallContent::Diff(acp_v1::Diff::new(
+                        path.to_path_buf(),
+                        "agent\n",
+                    ))]),
+            )),
+            cx,
+        );
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+
+        // The file existed before the write, so it isn't taken for a creation.
         assert_eq!(review_hunks(&thread, cx), vec![]);
         reject_all_external_edits(&thread, cx).await;
         assert_eq!(

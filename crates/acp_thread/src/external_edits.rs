@@ -202,6 +202,58 @@ impl AcpThread {
     }
 }
 
+impl AcpThread {
+    /// Checks again whether the files of the external agent's edit call `id` exist,
+    /// for a call about to be allowed: a file created while it waited for permission
+    /// existed before its write. Returns the check, which the permission answer waits
+    /// for, or `None` when there's nothing to check.
+    pub(crate) fn check_files_again_before_write(
+        &mut self,
+        id: &acp_v2::ToolCallId,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<()>> {
+        if !AgentSettings::get_global(cx).review_external_agent_edits
+            || !self.project.read(cx).is_local()
+        {
+            return None;
+        }
+        let (_, call) = self.tool_call(id)?;
+        if call.origin == ToolCallOrigin::Native
+            || call.reported_kind != Some(acp_v2::ToolKind::Edit)
+        {
+            return None;
+        }
+        let recorded = self.external_edit_paths_existed.get(id);
+        // A file already found existing stays that way, so it needn't be checked.
+        let paths: Vec<PathBuf> = call
+            .locations
+            .iter()
+            .map(|location| location.path.clone())
+            .filter(|path| recorded.and_then(|paths| paths.get(path)) != Some(&Some(true)))
+            .collect();
+        if paths.is_empty() {
+            return None;
+        }
+        let fs = self.project.read(cx).fs().clone();
+        let id = id.clone();
+        Some(cx.spawn(async move |this, cx| {
+            for path in paths {
+                // A read error counts as existing, as in the first check.
+                let existed = !matches!(fs.metadata(&path).await, Ok(None));
+                this.update(cx, |thread, _| {
+                    let paths = thread
+                        .external_edit_paths_existed
+                        .entry(id.clone())
+                        .or_default();
+                    let found = paths.get(&path) == Some(&Some(true));
+                    paths.insert(path, Some(existed || found));
+                })
+                .ok();
+            }
+        }))
+    }
+}
+
 /// Whether `call` is an edit the agent announced but hasn't finished.
 fn is_unfinished_edit(call: &ToolCall) -> bool {
     call.reported_kind == Some(acp_v2::ToolKind::Edit)
