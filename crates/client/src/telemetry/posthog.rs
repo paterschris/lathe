@@ -10,8 +10,9 @@ const PROJECT_TOKEN: &str = "phc_kZU8WvMv2uAACoHYtidP4w3NnRQyCa3XQYJEmdTekzQH";
 const CAPTURE_URL: &str = "https://us.i.posthog.com/batch/";
 
 /// Upstream events forwarded to PostHog, with the only upstream properties each may carry.
-/// Every listed property must hold an enumerated value (a code-defined label, number, or
-/// bool). Free-form fields such as messages, model names, paths, and session IDs stay out.
+/// Every listed property must be set by Lathe's own code to a fixed label, number, or bool.
+/// Properties whose values come from users or agents (profile names, auth method IDs,
+/// messages, model names, paths, session IDs) are left out or mapped to known values.
 fn exported_event(upstream_name: &str) -> Option<(&'static str, &'static [&'static str])> {
     Some(match upstream_name {
         "App First Opened" | "App First Opened For Release Channel" | "App Opened" => {
@@ -52,7 +53,8 @@ fn exported_event(upstream_name: &str) -> Option<(&'static str, &'static [&'stat
             "desktop_edits_rejected",
             &["agent", "language", "lines_added", "lines_removed"],
         ),
-        "Authenticate Agent Started" => ("desktop_agent_auth_started", &["agent", "method"]),
+        // Auth method IDs are chosen by the agent, so they're left out.
+        "Authenticate Agent Started" => ("desktop_agent_auth_started", &["agent"]),
         "Authenticate Agent Succeeded" => ("desktop_agent_auth_succeeded", &["agent"]),
         "Authenticate Agent Failed" => ("desktop_agent_auth_failed", &["agent"]),
         "Agent Compaction Completed" => (
@@ -102,6 +104,31 @@ fn agent_family(agent: &str) -> &'static str {
     }
 }
 
+/// Native profile IDs can be built from names users type, and ACP agents define their own
+/// mode IDs, so only built-in profiles and the modes well-known agents publish are exported.
+fn mode_label(mode: &str) -> &'static str {
+    const KNOWN_MODES: [&str; 14] = [
+        "write",
+        "ask",
+        "minimal",
+        "default",
+        "plan",
+        "acceptEdits",
+        "dontAsk",
+        "bypassPermissions",
+        "auto",
+        "read-only",
+        "full-access",
+        "autoEdit",
+        "yolo",
+        "agent",
+    ];
+    KNOWN_MODES
+        .into_iter()
+        .find(|known| *known == mode)
+        .unwrap_or("custom")
+}
+
 fn is_enumerated_label(text: &str) -> bool {
     !text.is_empty()
         && text.len() <= 40
@@ -123,6 +150,11 @@ fn exported_properties(
             "agent" | "agent_telemetry_id" => {
                 if let Some(agent) = value.as_str() {
                     properties.insert("agent".into(), agent_family(agent).into());
+                }
+            }
+            "mode" => {
+                if let Some(mode) = value.as_str() {
+                    properties.insert("mode".into(), mode_label(mode).into());
                 }
             }
             // Only whether a parent exists is exported; the session ID itself stays private.
@@ -315,6 +347,14 @@ mod tests {
                 }),
             ),
             (
+                "Agent Message Sent",
+                json!({ "agent": "zed", "mode": "acme-private-project" }),
+            ),
+            (
+                "Authenticate Agent Started",
+                json!({ "agent": "codex-acp", "method": "private-method" }),
+            ),
+            (
                 "Git Committed",
                 json!({ "source": "this label is far too long to be an enumerated value" }),
             ),
@@ -338,7 +378,9 @@ mod tests {
         assert_eq!(tool_call["is_subagent"], false);
         assert!(tool_call.get("agent_telemetry_id").is_none());
 
-        assert!(events[3]["properties"].get("source").is_none());
+        assert_eq!(events[3]["properties"]["mode"], "custom");
+        assert!(events[4]["properties"].get("method").is_none());
+        assert!(events[5]["properties"].get("source").is_none());
         assert!(!Value::Array(events).to_string().contains("private"));
     }
 
@@ -349,7 +391,14 @@ mod tests {
             json!({ "environment": "terminal", "duration": 60000, "is_via_ssh": false }),
         )]));
         let properties = &events[0]["properties"];
-        assert_eq!(properties["environment"], "development");
+        assert_eq!(
+            properties["environment"],
+            if cfg!(debug_assertions) {
+                "development"
+            } else {
+                "production"
+            }
+        );
         assert_eq!(properties["duration"], 60000);
     }
 
