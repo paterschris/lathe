@@ -7242,8 +7242,21 @@ impl AcpThread {
             && let Some(check) = self.check_files_again_before_write(&tool_call_id, cx)
             && let Some(request) = self.take_permission_request(id, cx)
         {
-            cx.spawn(async move |_, _| {
+            cx.spawn(async move |this, cx| {
                 check.await;
+                // A turn canceled during the check cancels the request too.
+                let canceled = this
+                    .read_with(cx, |thread, _| {
+                        thread
+                            .tool_call(&tool_call_id)
+                            .is_some_and(|(_, call)| call.status() == ToolCallStatus::Canceled)
+                    })
+                    .unwrap_or(false);
+                let outcome = if canceled {
+                    RequestPermissionOutcome::Cancelled
+                } else {
+                    outcome
+                };
                 deliver_permission_outcome(request, outcome);
             })
             .detach();
@@ -27546,6 +27559,20 @@ mod tests {
 
     #[gpui::test]
     async fn test_file_created_while_a_write_waits_for_permission(cx: &mut TestAppContext) {
+        file_created_while_a_write_waits_for_permission(false, cx).await;
+    }
+
+    /// Also when the permission request reports the call with another kind and no
+    /// locations, after it was announced as an edit of the file.
+    #[gpui::test]
+    async fn test_file_created_while_a_vaguer_write_waits_for_permission(cx: &mut TestAppContext) {
+        file_created_while_a_write_waits_for_permission(true, cx).await;
+    }
+
+    async fn file_created_while_a_write_waits_for_permission(
+        vague_request: bool,
+        cx: &mut TestAppContext,
+    ) {
         init_test(cx);
         set_review_external_agent_edits(true, cx);
         let fs = FakeFs::new(cx.executor());
@@ -27554,14 +27581,28 @@ mod tests {
         let path = Path::new(path!("/project/notes.txt"));
 
         // The agent asks to write a file that doesn't exist yet.
+        let call = acp_v1::ToolCall::new("write".to_string(), "Write file")
+            .kind(acp_v1::ToolKind::Edit)
+            .status(acp_v1::ToolCallStatus::Pending)
+            .locations(vec![acp_v1::ToolCallLocation::new(path.to_path_buf())]);
+        if vague_request {
+            report_tool_call(
+                &thread,
+                "write",
+                acp_v1::SessionUpdate::ToolCall(call.clone()),
+                cx,
+            );
+        }
+        let request = if vague_request {
+            acp_v1::ToolCall::new("write".to_string(), "Write file")
+                .status(acp_v1::ToolCallStatus::Pending)
+        } else {
+            call
+        };
         let permission = thread.update(cx, |thread, cx| {
             thread
                 .request_tool_call_authorization(
-                    acp_v1::ToolCall::new("write".to_string(), "Write file")
-                        .kind(acp_v1::ToolKind::Edit)
-                        .status(acp_v1::ToolCallStatus::Pending)
-                        .locations(vec![acp_v1::ToolCallLocation::new(path.to_path_buf())])
-                        .into(),
+                    request.into(),
                     PermissionOptions::Flat(vec![acp_v2::PermissionOption::new(
                         "allow",
                         "Allow",

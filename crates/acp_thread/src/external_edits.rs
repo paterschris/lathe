@@ -218,19 +218,24 @@ impl AcpThread {
             return None;
         }
         let (_, call) = self.tool_call(id)?;
+        let recorded = self.external_edit_paths_existed.get(id);
+        // A call already checked as an edit is checked again even if its kind or
+        // locations changed since, so nothing it recorded goes stale.
         if call.origin == ToolCallOrigin::Native
-            || call.reported_kind != Some(acp_v2::ToolKind::Edit)
+            || (call.reported_kind != Some(acp_v2::ToolKind::Edit) && recorded.is_none())
         {
             return None;
         }
-        let recorded = self.external_edit_paths_existed.get(id);
-        // A file already found existing stays that way, so it needn't be checked.
-        let paths: Vec<PathBuf> = call
+        let mut paths: Vec<PathBuf> = call
             .locations
             .iter()
             .map(|location| location.path.clone())
-            .filter(|path| recorded.and_then(|paths| paths.get(path)) != Some(&Some(true)))
+            .chain(recorded.into_iter().flat_map(|paths| paths.keys().cloned()))
             .collect();
+        paths.sort();
+        paths.dedup();
+        // A file already found existing stays that way, so it needn't be checked.
+        paths.retain(|path| recorded.and_then(|paths| paths.get(path)) != Some(&Some(true)));
         if paths.is_empty() {
             return None;
         }
