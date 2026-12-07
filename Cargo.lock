@@ -10227,6 +10227,7 @@ dependencies = [
  "serde_json",
  "settings",
  "sha2 0.10.9",
+ "telemetry",
  "terminal",
  "terminal_view",
  "tokio",

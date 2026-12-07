@@ -134,6 +134,15 @@ impl AddAiAccountModal {
 
         match create_account(&descriptor, &name, api_key.is_some()) {
             Ok(account) => {
+                telemetry::event!(
+                    "AI Account Created",
+                    agent = descriptor.agent_id.to_string(),
+                    sign_in = if api_key.is_some() {
+                        "api_key"
+                    } else {
+                        "agent"
+                    },
+                );
                 if let Some(key) = api_key {
                     // Save the key, bind the account, confirm via toast. No
                     // sign-in thread or terminal. connect_api_key_account owns

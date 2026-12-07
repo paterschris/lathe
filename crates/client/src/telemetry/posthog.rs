@@ -9,17 +9,137 @@ use telemetry_events::{Event, EventRequestBody};
 const PROJECT_TOKEN: &str = "phc_kZU8WvMv2uAACoHYtidP4w3NnRQyCa3XQYJEmdTekzQH";
 const CAPTURE_URL: &str = "https://us.i.posthog.com/batch/";
 
-fn event_name(name: &str) -> Option<&'static str> {
-    match name {
+/// Upstream events forwarded to PostHog, with the only upstream properties each may carry.
+/// Every listed property must hold an enumerated value (a code-defined label, number, or
+/// bool). Free-form fields such as messages, model names, paths, and session IDs stay out.
+fn exported_event(upstream_name: &str) -> Option<(&'static str, &'static [&'static str])> {
+    Some(match upstream_name {
         "App First Opened" | "App First Opened For Release Channel" | "App Opened" => {
-            Some("desktop_app_opened")
+            ("desktop_app_opened", &[])
         }
-        "Agent Thread Started" => Some("desktop_thread_started"),
-        "Agent Message Sent" => Some("desktop_message_sent"),
-        "Agent Turn Completed" => Some("desktop_agent_turn_completed"),
-        "Agent Tool Call Authorized" => Some("desktop_tool_authorized"),
-        "Agent Panel Error Shown" => Some("desktop_agent_error_shown"),
-        _ => None,
+        "Agent Thread Started" => (
+            "desktop_thread_started",
+            &["agent", "source", "side", "thread_location"],
+        ),
+        "Agent Message Sent" => (
+            "desktop_message_sent",
+            &["agent", "mode", "side", "parent_session_id"],
+        ),
+        "Agent Turn Completed" => (
+            "desktop_agent_turn_completed",
+            &[
+                "agent",
+                "mode",
+                "status",
+                "turn_time_ms",
+                "parent_session_id",
+            ],
+        ),
+        "Agent Tool Call Authorized" => ("desktop_tool_authorized", &["agent", "option"]),
+        "Agent Tool Call Completed" => (
+            "desktop_tool_call_completed",
+            &["agent_telemetry_id", "status", "parent_session_id"],
+        ),
+        "Agent Panel Error Shown" => (
+            "desktop_agent_error_shown",
+            &["agent", "kind", "acp_error_code"],
+        ),
+        "Agent Edits Accepted" => (
+            "desktop_edits_accepted",
+            &["agent", "language", "lines_added", "lines_removed"],
+        ),
+        "Agent Edits Rejected" => (
+            "desktop_edits_rejected",
+            &["agent", "language", "lines_added", "lines_removed"],
+        ),
+        "Authenticate Agent Started" => ("desktop_agent_auth_started", &["agent", "method"]),
+        "Authenticate Agent Succeeded" => ("desktop_agent_auth_succeeded", &["agent"]),
+        "Authenticate Agent Failed" => ("desktop_agent_auth_failed", &["agent"]),
+        "Agent Compaction Completed" => (
+            "desktop_compaction_completed",
+            &[
+                "trigger",
+                "status",
+                "tokens_before",
+                "tokens_after",
+                "auto_compact_enabled",
+            ],
+        ),
+        "Agent Token Limit Warning" => ("desktop_token_limit_warning", &["agent", "kind"]),
+        "Subagent Started" => ("desktop_subagent_started", &["depth", "is_resumed"]),
+        // Its upstream `environment` property would overwrite the build environment.
+        "Editor Edited" => ("desktop_editor_active", &["duration", "is_via_ssh"]),
+        "Git Committed" => ("desktop_git_committed", &["source"]),
+        "Git Pushed" => ("desktop_git_pushed", &[]),
+        "Extension Installed" => ("desktop_extension_installed", &[]),
+        "Remote Connection Established" => (
+            "desktop_remote_connected",
+            &["remote_connection_type", "remote_os_name"],
+        ),
+        "AI Account Created" => ("desktop_ai_account_created", &["agent", "sign_in"]),
+        "AI Account Switched" => ("desktop_ai_account_switched", &["agent"]),
+        "Companion Pairing Started" => ("desktop_companion_pairing_started", &[]),
+        "Companion Pairing Completed" => ("desktop_companion_pairing_completed", &["accepted"]),
+        _ => return None,
+    })
+}
+
+/// Collapses an agent ID into a known family. Custom ACP agents report whatever name they
+/// like, so anything unrecognized is exported as "other".
+fn agent_family(agent: &str) -> &'static str {
+    const FAMILIES: [&str; 10] = [
+        "claude", "codex", "gemini", "copilot", "cursor", "opencode", "goose", "qwen", "kimi",
+        "auggie",
+    ];
+    let agent = agent.to_ascii_lowercase();
+    match agent.as_str() {
+        "zed" => "native",
+        "terminal" => "terminal",
+        _ => FAMILIES
+            .into_iter()
+            .find(|family| agent.contains(family))
+            .unwrap_or("other"),
+    }
+}
+
+fn is_enumerated_label(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 40
+        && text
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "_-.+# ".contains(character))
+}
+
+fn exported_properties(
+    allowed: &[&str],
+    upstream: &std::collections::HashMap<String, Value>,
+    properties: &mut serde_json::Map<String, Value>,
+) {
+    for key in allowed {
+        let Some(value) = upstream.get(*key) else {
+            continue;
+        };
+        match *key {
+            "agent" | "agent_telemetry_id" => {
+                if let Some(agent) = value.as_str() {
+                    properties.insert("agent".into(), agent_family(agent).into());
+                }
+            }
+            // Only whether a parent exists is exported; the session ID itself stays private.
+            "parent_session_id" => {
+                properties.insert("is_subagent".into(), (!value.is_null()).into());
+            }
+            _ => {
+                let exported = match value {
+                    Value::Bool(_) | Value::Number(_) => Some(value.clone()),
+                    Value::String(text) if is_enumerated_label(text) => Some(value.clone()),
+                    _ => None,
+                };
+                if let Some(exported) = exported {
+                    properties.insert((*key).to_string(), exported);
+                }
+            }
+        }
     }
 }
 
@@ -44,26 +164,28 @@ fn batch(body: &EventRequestBody) -> Option<Value> {
         .iter()
         .filter_map(|wrapper| {
             let Event::Flexible(event) = &wrapper.event;
-            let name = event_name(&event.event_type)?;
+            let (name, allowed_properties) = exported_event(&event.event_type)?;
             // The initial launch emits two upstream first-open events for the same launch.
             if name == "desktop_app_opened" && std::mem::replace(&mut first_open_seen, true) {
                 return None;
             }
             // Rebuild properties instead of forwarding upstream payloads, which may contain content.
-            Some(json!({
-                "event": name,
-                "properties": {
-                    "distinct_id": distinct_id,
-                    "$process_person_profile": false,
-                    "$geoip_disable": true,
-                    "product": "lathe",
-                    "app_name": "lathe-desktop",
-                    "environment": environment,
-                    "app_version": body.app_version,
-                    "os": body.os_name,
-                    "architecture": body.architecture,
-                },
-            }))
+            let mut properties = json!({
+                "distinct_id": distinct_id,
+                "$process_person_profile": false,
+                "$geoip_disable": true,
+                "product": "lathe",
+                "app_name": "lathe-desktop",
+                "environment": environment,
+                "app_version": body.app_version,
+                "release_channel": body.release_channel,
+                "os": body.os_name,
+                "architecture": body.architecture,
+            });
+            if let Value::Object(properties) = &mut properties {
+                exported_properties(allowed_properties, &event.event_properties, properties);
+            }
+            Some(json!({ "event": name, "properties": properties }))
         })
         .collect();
     if events.is_empty() {
@@ -94,7 +216,7 @@ mod tests {
     use super::*;
     use telemetry_events::{EventWrapper, FlexibleEvent};
 
-    fn body(names: &[&str]) -> EventRequestBody {
+    fn body(events: Vec<(&str, Value)>) -> EventRequestBody {
         EventRequestBody {
             system_id: Some("private-system".into()),
             installation_id: Some("private-installation".into()),
@@ -106,33 +228,47 @@ mod tests {
             os_version: None,
             desktop_environment: None,
             architecture: "aarch64".into(),
-            release_channel: None,
-            events: names
-                .iter()
-                .map(|name| EventWrapper {
+            release_channel: Some("stable".into()),
+            events: events
+                .into_iter()
+                .map(|(name, properties)| EventWrapper {
                     signed_in: true,
                     milliseconds_since_first_event: 0,
                     event: Event::Flexible(FlexibleEvent {
                         event_type: name.to_string(),
-                        event_properties: [("prompt".into(), json!("private-content"))].into(),
+                        event_properties: serde_json::from_value(properties)
+                            .expect("test properties should be an object"),
                     }),
                 })
                 .collect(),
         }
     }
 
+    fn named(names: &[&str]) -> EventRequestBody {
+        body(
+            names
+                .iter()
+                .map(|name| (*name, json!({ "prompt": "private-content" })))
+                .collect(),
+        )
+    }
+
+    fn exported(body: &EventRequestBody) -> Vec<Value> {
+        batch(body).expect("an allowed event should produce a batch")["batch"]
+            .as_array()
+            .expect("batch should be an array")
+            .clone()
+    }
+
     #[test]
     fn only_exports_allowed_event_names_and_sanitized_properties() {
-        let result = batch(&body(&["Agent Message Sent", "Unknown Event"]))
-            .expect("an allowed event should produce a batch");
-        let events = result["batch"]
-            .as_array()
-            .expect("batch should be an array");
+        let events = exported(&named(&["Agent Message Sent", "Unknown Event"]));
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["event"], "desktop_message_sent");
         let properties = &events[0]["properties"];
         assert_eq!(properties["product"], "lathe");
         assert_eq!(properties["app_name"], "lathe-desktop");
+        assert_eq!(properties["release_channel"], "stable");
         assert_eq!(properties["$process_person_profile"], false);
         assert!(
             properties["distinct_id"]
@@ -140,21 +276,93 @@ mod tests {
                 .expect("distinct ID")
                 .starts_with("lathe-desktop:")
         );
-        assert!(!result.to_string().contains("private-"));
         assert!(properties.get("prompt").is_none());
+        assert!(!Value::Array(events).to_string().contains("private-"));
+    }
+
+    #[test]
+    fn forwards_only_enumerated_values_of_allowed_properties() {
+        let events = exported(&body(vec![
+            (
+                "Agent Turn Completed",
+                json!({
+                    "agent": "@zed-industries/claude-agent-acp",
+                    "session": "private-session-id",
+                    "parent_session_id": "private-parent",
+                    "model": "private-model",
+                    "mode": "plan",
+                    "status": "success",
+                    "turn_time_ms": 1500,
+                }),
+            ),
+            (
+                "Agent Panel Error Shown",
+                json!({
+                    "agent": "my-private-agent",
+                    "session_id": "private-session-id",
+                    "kind": "api_error",
+                    "acp_error_code": -32000,
+                    "message": "private error text",
+                }),
+            ),
+            (
+                "Agent Tool Call Completed",
+                json!({
+                    "agent_telemetry_id": "zed",
+                    "session": "private-session-id",
+                    "parent_session_id": null,
+                    "status": "completed",
+                }),
+            ),
+            (
+                "Git Committed",
+                json!({ "source": "this label is far too long to be an enumerated value" }),
+            ),
+        ]));
+
+        let turn = &events[0]["properties"];
+        assert_eq!(turn["agent"], "claude");
+        assert_eq!(turn["mode"], "plan");
+        assert_eq!(turn["status"], "success");
+        assert_eq!(turn["turn_time_ms"], 1500);
+        assert_eq!(turn["is_subagent"], true);
+
+        let error = &events[1]["properties"];
+        assert_eq!(error["agent"], "other");
+        assert_eq!(error["kind"], "api_error");
+        assert_eq!(error["acp_error_code"], -32000);
+        assert!(error.get("message").is_none());
+
+        let tool_call = &events[2]["properties"];
+        assert_eq!(tool_call["agent"], "native");
+        assert_eq!(tool_call["is_subagent"], false);
+        assert!(tool_call.get("agent_telemetry_id").is_none());
+
+        assert!(events[3]["properties"].get("source").is_none());
+        assert!(!Value::Array(events).to_string().contains("private"));
+    }
+
+    #[test]
+    fn upstream_properties_never_overwrite_common_properties() {
+        let events = exported(&body(vec![(
+            "Editor Edited",
+            json!({ "environment": "terminal", "duration": 60000, "is_via_ssh": false }),
+        )]));
+        let properties = &events[0]["properties"];
+        assert_eq!(properties["environment"], "development");
+        assert_eq!(properties["duration"], 60000);
     }
 
     #[test]
     fn skips_missing_identity_and_unlisted_events_and_deduplicates_first_open() {
-        let mut missing_identity = body(&["App Opened"]);
+        let mut missing_identity = named(&["App Opened"]);
         missing_identity.installation_id = None;
         assert!(batch(&missing_identity).is_none());
-        assert!(batch(&body(&["Unknown Event"])).is_none());
-        let result = batch(&body(&[
+        assert!(batch(&named(&["Unknown Event"])).is_none());
+        let events = exported(&named(&[
             "App First Opened",
             "App First Opened For Release Channel",
-        ]))
-        .expect("first launch should produce a batch");
-        assert_eq!(result["batch"].as_array().expect("events").len(), 1);
+        ]));
+        assert_eq!(events.len(), 1);
     }
 }
