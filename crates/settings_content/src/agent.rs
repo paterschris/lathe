@@ -339,6 +339,11 @@ pub struct AgentSettingsContent {
     /// Whether to put changes that external agents write to files themselves (with their
     /// own tools, outside the editor) up for review, like the Zed agent's edits.
     ///
+    /// Reviewing only applies to agents that use the v1 ACP protocol for now; edits from
+    /// v2 `DiffPatch` sessions, which are behind a beta flag, aren't reviewed yet. A
+    /// deletion of text, an edit with empty new text, is only reviewed when it empties
+    /// the file.
+    ///
     /// Default: false
     pub review_external_agent_edits: Option<bool>,
     /// Additional parameters for language model requests. When making a request

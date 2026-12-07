@@ -3867,6 +3867,9 @@ pub struct AcpThread {
     reviewed_external_edits: HashSet<acp_v2::ToolCallId>,
     /// Reported file changes waiting for their file to reload, to be reviewed together.
     pending_external_edits: HashMap<PathBuf, Vec<external_edits::ReportedEdit>>,
+    /// Whether each file an external agent announced an edit to existed then, recorded
+    /// before the agent's write landed.
+    external_edit_paths_existed: HashMap<PathBuf, bool>,
     turn_id: u32,
     running_turn: Option<RunningTurn>,
     connection: Rc<dyn AgentConnection>,
@@ -4206,6 +4209,7 @@ impl AcpThread {
             shared_buffers: Default::default(),
             reviewed_external_edits: HashSet::default(),
             pending_external_edits: HashMap::default(),
+            external_edit_paths_existed: HashMap::default(),
             entries: Default::default(),
             notices: Vec::new(),
             next_notice_id: 0,
@@ -8911,7 +8915,7 @@ mod tests {
     use gpui::UpdateGlobal as _;
     use gpui::{App, AsyncApp, TaskExt as _, TestAppContext, WeakEntity};
     use indoc::indoc;
-    use project::{AgentId, FakeFs};
+    use project::{AgentId, FakeFs, Fs as _};
     use rand::{distr, prelude::*};
     use serde_json::json;
     use settings::SettingsStore;
@@ -27397,5 +27401,107 @@ mod tests {
             review_hunks(&thread, cx),
             vec![("file.txt".to_string(), vec!["b\n".to_string()])]
         );
+    }
+
+    /// Announces a write the way an agent that didn't negotiate diffs reports every one,
+    /// including a write over an existing file, so its diff carries no old text.
+    fn announce_write_without_old_text(
+        thread: &Entity<AcpThread>,
+        id: &str,
+        path: &Path,
+        cx: &mut TestAppContext,
+    ) {
+        report_tool_call(
+            thread,
+            id,
+            acp_v1::SessionUpdate::ToolCall(
+                acp_v1::ToolCall::new(id.to_string(), "Write file")
+                    .kind(acp_v1::ToolKind::Edit)
+                    .status(acp_v1::ToolCallStatus::InProgress)
+                    .locations(vec![acp_v1::ToolCallLocation::new(path.to_path_buf())]),
+            ),
+            cx,
+        );
+    }
+
+    #[gpui::test]
+    async fn test_write_without_old_text_over_an_existing_file(cx: &mut TestAppContext) {
+        init_test(cx);
+        set_review_external_agent_edits(true, cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ "existing.txt": "one\ntwo\n" }))
+            .await;
+        let (_project, thread) = thread_for_external_edits(&fs, cx).await;
+        let path = Path::new(path!("/project/existing.txt"));
+
+        // The file isn't open, so only the announcement can say it existed before the
+        // agent overwrote it.
+        announce_write_without_old_text(&thread, "write", path, cx);
+        fs.insert_file(path, b"three\nfour\n".to_vec()).await;
+        cx.run_until_parked();
+        report_tool_call(
+            &thread,
+            "write",
+            acp_v1::SessionUpdate::ToolCallUpdate(acp_v1::ToolCallUpdate::new(
+                "write",
+                acp_v1::ToolCallUpdateFields::new()
+                    .status(acp_v1::ToolCallStatus::Completed)
+                    .content(vec![acp_v1::ToolCallContent::Diff(acp_v1::Diff::new(
+                        path.to_path_buf(),
+                        "three\nfour\n",
+                    ))]),
+            )),
+            cx,
+        );
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+
+        // Without the file's old text the write can't be reviewed, so Reject must leave
+        // the file alone instead of deleting it as if the agent had created it.
+        assert_eq!(review_hunks(&thread, cx), vec![]);
+        reject_all_external_edits(&thread, cx).await;
+        assert!(fs.is_file(path).await);
+        assert_eq!(
+            String::from_utf8(fs.read_file_sync(path).unwrap()).unwrap(),
+            "three\nfour\n"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_write_without_old_text_creating_a_file(cx: &mut TestAppContext) {
+        init_test(cx);
+        set_review_external_agent_edits(true, cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({})).await;
+        let (_project, thread) = thread_for_external_edits(&fs, cx).await;
+        let path = Path::new(path!("/project/new.txt"));
+
+        announce_write_without_old_text(&thread, "write", path, cx);
+        fs.insert_file(path, b"new\n".to_vec()).await;
+        cx.run_until_parked();
+        report_tool_call(
+            &thread,
+            "write",
+            acp_v1::SessionUpdate::ToolCallUpdate(acp_v1::ToolCallUpdate::new(
+                "write",
+                acp_v1::ToolCallUpdateFields::new()
+                    .status(acp_v1::ToolCallStatus::Completed)
+                    .content(vec![acp_v1::ToolCallContent::Diff(acp_v1::Diff::new(
+                        path.to_path_buf(),
+                        "new\n",
+                    ))]),
+            )),
+            cx,
+        );
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(
+            review_hunks(&thread, cx),
+            vec![("new.txt".to_string(), vec!["".to_string()])]
+        );
+
+        // The file didn't exist before, so Reject deletes it.
+        reject_all_external_edits(&thread, cx).await;
+        assert!(!fs.is_file(path).await);
     }
 }

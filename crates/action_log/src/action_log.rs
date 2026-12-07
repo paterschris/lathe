@@ -199,6 +199,7 @@ impl ActionLog {
                     diff_update: diff_update_tx,
                     user_updates: VecDeque::new(),
                     awaiting_agent_write: false,
+                    external_agent_edits: false,
                     _open_lsp_handle: open_lsp_handle,
                     _maintain_diff: cx.spawn({
                         let buffer = buffer.clone();
@@ -350,6 +351,7 @@ impl ActionLog {
                 let unreviewed_edits = tracked_buffer.unreviewed_edits.clone();
                 let user_updates = tracked_buffer.user_updates.clone();
                 let awaiting_agent_write = tracked_buffer.awaiting_agent_write;
+                let external_agent_edits = tracked_buffer.external_agent_edits;
                 let edits = diff_snapshots(&old_snapshot, &new_snapshot);
                 async move {
                     let history = match author {
@@ -360,7 +362,11 @@ impl ActionLog {
                                 &mut base_text,
                                 new_snapshot.as_rope(),
                             );
-                            UserUpdateHistory::Record
+                            if external_agent_edits {
+                                UserUpdateHistory::Record
+                            } else {
+                                UserUpdateHistory::Keep
+                            }
                         }
                         ChangeAuthor::Agent => UserUpdateHistory::Clear,
                         ChangeAuthor::AgentOnDisk {
@@ -694,8 +700,11 @@ impl ActionLog {
             });
         }
         if !self.tracked_buffers.contains_key(&buffer) {
-            self.track_buffer_internal(buffer, false, cx)
+            self.track_buffer_internal(buffer.clone(), false, cx)
                 .awaiting_agent_write = true;
+        }
+        if let Some(tracked_buffer) = self.tracked_buffers.get_mut(&buffer) {
+            tracked_buffer.external_agent_edits = true;
         }
     }
 
@@ -720,6 +729,7 @@ impl ActionLog {
         match before {
             None if !was_tracked => {
                 let tracked_buffer = self.track_buffer_internal(buffer, true, cx);
+                tracked_buffer.external_agent_edits = true;
                 tracked_buffer.status = TrackedBufferStatus::Created {
                     existing_file_content: None,
                 };
@@ -729,11 +739,13 @@ impl ActionLog {
             before => {
                 // Re-tracking a tracked buffer would reset what it knows about the user's
                 // edits since, which Reject relies on.
-                let tracked_buffer = if was_tracked {
-                    self.tracked_buffers.get_mut(&buffer).unwrap()
-                } else {
-                    self.track_buffer_internal(buffer, false, cx)
+                if !was_tracked {
+                    self.track_buffer_internal(buffer.clone(), false, cx);
+                }
+                let Some(tracked_buffer) = self.tracked_buffers.get_mut(&buffer) else {
+                    return;
                 };
+                tracked_buffer.external_agent_edits = true;
                 if let TrackedBufferStatus::Deleted = tracked_buffer.status {
                     tracked_buffer.status = TrackedBufferStatus::Modified;
                 }
@@ -1488,6 +1500,9 @@ pub struct TrackedBuffer {
     /// since. A claim then can't be checked against a recorded reload, so it's taken
     /// as for a buffer that wasn't tracked.
     awaiting_agent_write: bool,
+    /// Whether an external agent reported writing the file. Only these buffers' reloads
+    /// are checked against the user update history.
+    external_agent_edits: bool,
     _open_lsp_handle: OpenLspBufferHandle,
     _maintain_diff: Task<()>,
     _subscription: Subscription,

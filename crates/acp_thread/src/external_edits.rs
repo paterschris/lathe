@@ -84,7 +84,11 @@ impl AcpThread {
         }
         if is_unfinished_edit(call) {
             // Agents often announce an edit before they write the file. Tracking an open
-            // file from then on records its reload exactly.
+            // file from then on records its reload exactly. Noting whether the file
+            // exists before the write tells a creation from an overwrite whose old text
+            // the agent didn't report.
+            let fs = self.project.read(cx).fs().clone();
+            let mut paths_to_check = Vec::new();
             for location in &call.locations {
                 let buffer = self
                     .project
@@ -98,6 +102,28 @@ impl AcpThread {
                         action_log.agent_will_write_file(buffer, cx)
                     });
                 }
+                if !self
+                    .external_edit_paths_existed
+                    .contains_key(&location.path)
+                {
+                    paths_to_check.push(location.path.clone());
+                }
+            }
+            if !paths_to_check.is_empty() {
+                cx.spawn(async move |this, cx| {
+                    for path in paths_to_check {
+                        // A read error counts as existing, so the file is never taken
+                        // for a creation that Reject would delete.
+                        let existed = !matches!(fs.metadata(&path).await, Ok(None));
+                        this.update(cx, |thread, _| {
+                            thread
+                                .external_edit_paths_existed
+                                .insert(path.clone(), existed);
+                        })
+                        .ok();
+                    }
+                })
+                .detach();
             }
             return;
         }
@@ -192,10 +218,26 @@ fn review_file(
 ) -> Task<Result<()>> {
     cx.spawn(async move |this, cx| {
         let result = review_pending_edits(&this, &project, &path, cx).await;
-        if result.is_err() {
-            // Later edits start a new review.
-            this.update(cx, |thread, _| thread.pending_external_edits.remove(&path))
-                .ok();
+        // Later announcements check the file again, and later edits start a new review.
+        let dropped = this
+            .update(cx, |thread, _| {
+                thread.external_edit_paths_existed.remove(&path);
+                if result.is_err() {
+                    thread.pending_external_edits.remove(&path)
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten()
+            .map_or(0, |edits| edits.len());
+        if let Err(error) = &result
+            && dropped > 0
+        {
+            log::warn!(
+                "Dropping {dropped} reported edit(s) to {}: {error:#}",
+                path.display()
+            );
         }
         result
     })
@@ -226,10 +268,16 @@ async fn review_pending_edits(
         let pending_count = this.read_with(cx, |thread, _| {
             thread.pending_external_edits.get(path).map_or(0, Vec::len)
         })?;
+        // Time spent waiting for an edit call to finish is time the file may still be
+        // about to change, so it doesn't count against the file's own settling.
+        let waiting_for_edit =
+            this.read_with(cx, |thread, _| thread.has_unfinished_edit_to(path))?;
         cx.background_executor().timer(QUIET_PERIOD).await;
-        settling += QUIET_PERIOD;
-        if settling > MAX_SETTLE_TIME {
-            bail!("the file kept changing");
+        if !waiting_for_edit {
+            settling += QUIET_PERIOD;
+            if settling > MAX_SETTLE_TIME {
+                bail!("the file kept changing");
+            }
         }
         wait_for_reload(&buffer, fs.as_ref(), path, cx).await?;
         let placement = this.update(cx, |thread, cx| {
@@ -243,7 +291,8 @@ async fn review_pending_edits(
             {
                 return Ok(Placement::Changed);
             }
-            let before = text_before_edits(&buffer.read(cx).text(), edits)?;
+            let existed_before = thread.external_edit_paths_existed.get(path).copied();
+            let before = text_before_edits(&buffer.read(cx).text(), edits, existed_before)?;
             thread.pending_external_edits.remove(path);
             thread.action_log.update(cx, |action_log, cx| {
                 action_log.agent_wrote_file(buffer.clone(), before, cx)
@@ -294,18 +343,26 @@ async fn wait_for_reload(
 /// Rebuilds a file's text from before `edits` by undoing them, latest first, on
 /// `current`. Returns `None` when the edits created the file.
 ///
+/// `file_existed` says whether the file existed before the agent's write, when it's
+/// known: agents that don't negotiate diffs send no old text for every write, even one
+/// that replaced an existing file, so only a file that didn't exist is a creation.
+///
 /// Each edit's new text must appear exactly once, or the edit can't be placed.
-pub(crate) fn text_before_edits(current: &str, edits: &[ReportedEdit]) -> Result<Option<String>> {
+pub(crate) fn text_before_edits(
+    current: &str,
+    edits: &[ReportedEdit],
+    file_existed: Option<bool>,
+) -> Result<Option<String>> {
     let mut text = current.to_string();
-    for edit in edits.iter().rev() {
+    for (index, edit) in edits.iter().enumerate().rev() {
         let mut new_text = edit.new_text.clone();
         LineEnding::normalize(&mut new_text);
         let Some(old_text) = &edit.old_text else {
             // Creating the file must be the first edit and leave exactly its text.
-            if std::ptr::eq(edit, &edits[0]) && new_text == text {
+            if index == 0 && new_text == text && file_existed == Some(false) {
                 return Ok(None);
             }
-            bail!("the agent reported creating a file that holds other text");
+            bail!("the agent didn't report the file's old text");
         };
         let mut old_text = old_text.clone();
         LineEnding::normalize(&mut old_text);
@@ -348,49 +405,59 @@ mod tests {
     fn test_text_before_edits() {
         // One snippet replacement.
         assert_eq!(
-            text_before_edits("a\nB\nc\n", &[edit(Some("b"), "B")]).unwrap(),
+            text_before_edits("a\nB\nc\n", &[edit(Some("b"), "B")], Some(true)).unwrap(),
             Some("a\nb\nc\n".into())
         );
         // Whole-file old and new text.
         assert_eq!(
-            text_before_edits("x\ny\n", &[edit(Some("x\n"), "x\ny\n")]).unwrap(),
+            text_before_edits("x\ny\n", &[edit(Some("x\n"), "x\ny\n")], Some(true)).unwrap(),
             Some("x\n".into())
         );
         // Several edits are undone latest first, so a later edit can build on an earlier one.
         assert_eq!(
             text_before_edits(
                 "one TWO three\n",
-                &[edit(Some("two"), "Two"), edit(Some("Two"), "TWO")]
+                &[edit(Some("two"), "Two"), edit(Some("Two"), "TWO")],
+                Some(true)
             )
             .unwrap(),
             Some("one two three\n".into())
         );
         // Reported Windows line endings match the buffer's normalized text.
         assert_eq!(
-            text_before_edits("a\nB\nc\n", &[edit(Some("a\r\nb"), "a\r\nB")]).unwrap(),
+            text_before_edits("a\nB\nc\n", &[edit(Some("a\r\nb"), "a\r\nB")], Some(true)).unwrap(),
             Some("a\nb\nc\n".into())
         );
         // A created file, also when the agent edited it again before it was reviewed.
         assert_eq!(
-            text_before_edits("new\n", &[edit(None, "new\n")]).unwrap(),
+            text_before_edits("new\n", &[edit(None, "new\n")], Some(false)).unwrap(),
             None
         );
         assert_eq!(
-            text_before_edits("NEW\n", &[edit(None, "new\n"), edit(Some("new"), "NEW")]).unwrap(),
+            text_before_edits(
+                "NEW\n",
+                &[edit(None, "new\n"), edit(Some("new"), "NEW")],
+                Some(false)
+            )
+            .unwrap(),
             None
         );
         // An emptied file.
         assert_eq!(
-            text_before_edits("", &[edit(Some("gone\n"), "")]).unwrap(),
+            text_before_edits("", &[edit(Some("gone\n"), "")], Some(true)).unwrap(),
             Some("gone\n".into())
         );
 
         // Edits that can't be placed.
-        assert!(text_before_edits("B B\n", &[edit(Some("b"), "B")]).is_err());
+        assert!(text_before_edits("B B\n", &[edit(Some("b"), "B")], Some(true)).is_err());
         // Overlapping occurrences are ambiguous too.
-        assert!(text_before_edits("}\n}\n}\n", &[edit(Some("}\nx"), "}\n}")]).is_err());
-        assert!(text_before_edits("a\n", &[edit(Some("b"), "B")]).is_err());
-        assert!(text_before_edits("a\nc\n", &[edit(Some("b\n"), "")]).is_err());
-        assert!(text_before_edits("other\n", &[edit(None, "new\n")]).is_err());
+        assert!(text_before_edits("}\n}\n}\n", &[edit(Some("}\nx"), "}\n}")], Some(true)).is_err());
+        assert!(text_before_edits("a\n", &[edit(Some("b"), "B")], Some(true)).is_err());
+        assert!(text_before_edits("a\nc\n", &[edit(Some("b\n"), "")], Some(true)).is_err());
+        // No old text only means a creation when the file didn't exist before, and an
+        // agent that sends no old text may have overwritten an existing file.
+        assert!(text_before_edits("other\n", &[edit(None, "new\n")], Some(false)).is_err());
+        assert!(text_before_edits("other\n", &[edit(None, "other\n")], Some(true)).is_err());
+        assert!(text_before_edits("other\n", &[edit(None, "other\n")], None).is_err());
     }
 }
