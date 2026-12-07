@@ -42,13 +42,14 @@ envy = "0.4.2"
 futures.workspace = true
 gpui.workspace = true
 hex.workspace = true
+http_client_tls.workspace = true
 livekit_api.workspace = true
 log.workspace = true
 nanoid.workspace = true
 parking_lot.workspace = true
 prometheus = "0.14"
 prost.workspace = true
-reqwest = { version = "0.11", features = ["json"] }
+reqwest = { workspace = true, features = ["json"] }
 rpc.workspace = true
 # sea-orm and sea-orm-macros versions must match exactly.
 sea-orm = { workspace = true, features = ["sqlx-postgres", "runtime-tokio-rustls", "with-uuid", "macros", "with-json", "with-chrono", "with-time"] }

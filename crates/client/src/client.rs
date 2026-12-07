@@ -1526,10 +1526,12 @@ impl Client {
                 request_headers.insert("x-zed-metrics-id", HeaderValue::from_str(&metrics_id)?);
             }
 
+            let tls_config =
+                http_client_tls::tls_config().context("failed to build TLS configuration")?;
             let (stream, _) = async_tungstenite::tokio::client_async_tls_with_connector_and_config(
                 request,
                 stream,
-                Some(Arc::new(http_client_tls::tls_config()).into()),
+                Some(Arc::new(tls_config).into()),
                 None,
             )
             .await?;

@@ -302,10 +302,11 @@ async fn connect(url: &Url, identity: &Identity) -> Result<Socket> {
         .await
         .context("couldn't reach the relay")?;
     let request = url.as_str().into_client_request()?;
+    let tls_config = http_client_tls::tls_config().context("failed to build TLS configuration")?;
     let (mut socket, _) = async_tungstenite::tokio::client_async_tls_with_connector_and_config(
         request,
         stream,
-        Some(Arc::new(http_client_tls::tls_config()).into()),
+        Some(Arc::new(tls_config).into()),
         None,
     )
     .await
