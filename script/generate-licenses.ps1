@@ -8,11 +8,11 @@ $templateFile="script/licenses/template.md.hbs"
 New-Item -Path "$outputFile" -ItemType File -Value "" -Force
 
 @(
-    "# ###### THEME LICENSES ######\n"
+    "# ###### THEME LICENSES ######`n"
     Get-Content assets/themes/LICENSES
-    "\n# ###### ICON LICENSES ######\n"
+    "`n# ###### ICON LICENSES ######`n"
     Get-Content assets/icons/LICENSES
-    "\n# ###### CODE LICENSES ######\n"
+    "`n# ###### CODE LICENSES ######`n"
 ) | Add-Content -Path $outputFile
 
 $needsInstall = $false
@@ -34,9 +34,14 @@ if ($needsInstall) {
 
 Write-Host "Generating cargo licenses"
 
-$failFlag = $env:ALLOW_MISSING_LICENSES ? "--fail" : ""
-$args = @('about', 'generate', $failFlag, '-c', 'script/licenses/zed-licenses.toml', $templateFile, '-o', $outputFile) | Where-Object { $_ }
+$failFlag = $env:ALLOW_MISSING_LICENSES ? "" : "--fail"
+# `cargo about -o` replaces the file it writes, so it writes to a temporary file that is
+# appended after the theme and icon licenses.
+$codeLicensesFile = New-TemporaryFile
+$args = @('about', 'generate', $failFlag, '-c', 'script/licenses/zed-licenses.toml', $templateFile, '-o', $codeLicensesFile.FullName) | Where-Object { $_ }
 cargo @args
+Get-Content $codeLicensesFile -Encoding utf8 | Add-Content -Path $outputFile
+Remove-Item $codeLicensesFile
 
 Write-Host "Applying replacements"
 $replacements = @{
