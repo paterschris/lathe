@@ -273,6 +273,7 @@ impl AgentPanel {
         if let Err(error) = mark_account_used(&account_id) {
             log::warn!("ai_accounts: failed to mark {account_id} used: {error:#}");
         }
+        telemetry::event!("AI Account Switched", agent = agent_id.as_str());
         bind_workspace_account(
             self.workspace_id(),
             self.project_entity_id(),

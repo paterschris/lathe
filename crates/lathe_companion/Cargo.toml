@@ -40,6 +40,7 @@ release_channel.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 settings.workspace = true
+telemetry.workspace = true
 fs.workspace = true
 git.workspace = true
 pr_ui.workspace = true

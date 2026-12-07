@@ -476,6 +476,7 @@ impl Companion {
             web_link,
             expires_at: SystemTime::now() + PAIRING_WINDOW,
         });
+        telemetry::event!("Companion Pairing Started");
         cx.emit(CompanionEvent::Changed);
         cx.notify();
         Ok(())
@@ -586,6 +587,7 @@ impl Companion {
         self.pairing = accept.then(|| PairingState::Paired {
             device_name: request.device_name,
         });
+        telemetry::event!("Companion Pairing Completed", accepted = accept);
         cx.emit(CompanionEvent::Changed);
         cx.notify();
         Ok(())
