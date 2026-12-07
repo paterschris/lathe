@@ -24,17 +24,17 @@ Roughly ordered by how far each one is from stock Zed. One caveat on the git ent
 
 1. [Mobile development](docs/features.md#mobile-development-expo--react-native) - a panel for Expo and bare React Native projects
 2. [Extensions](docs/features.md#extensions) - an extension API past Zed's (commands, buffer edits, file events, terminal tasks, and in the 0.2 alpha, panels, previews and editor highlights) with per-extension permissions, more registries, install from a URL, disable and recommend extensions. Build one from the [template](https://github.com/paterschris/lathe-extension-template) with [`lathe_extension_api`](https://crates.io/crates/lathe_extension_api), and publish it to the [registry](https://github.com/paterschris/lathe-extensions)
-3. [Merge conflicts and interactive rebase](docs/features.md#merge-conflicts-and-interactive-rebase) - a conflict resolution tab, full-file split view, a rebase dialog you can reorder, drag-and-drop rebase
+3. [Merge conflicts and interactive rebase](docs/features.md#merge-conflicts-and-interactive-rebase) - a conflict resolution tab, full-file split view, merging files without conflict markers, a rebase dialog you can reorder, drag-and-drop rebase
 4. [Pull request reviews](docs/features.md#pull-request-reviews) - GitHub, GitLab, Bitbucket, in the editor, with several accounts per host
 5. [Code navigation](docs/features.md#code-navigation) - definitions and references open in a peek instead of a new tab
-6. [AI agent integration](docs/features.md#ai-agent-integration) - sign into several accounts, control approval levels, per-workspace thread history
+6. [AI agent integration](docs/features.md#ai-agent-integration) - sign into several accounts, control approval levels, per-workspace thread history, Keep/Reject review for external agents' edits
 7. [Lathe Companion](docs/features.md#lathe-companion) - follow and answer your agents, terminals and pull requests from your phone ([iPhone](https://apps.apple.com/us/app/lathe-companion/id6825627989), [Android](https://play.google.com/store/apps/details?id=com.lathe.companion))
 8. [Theme and syntax highlighting](docs/features.md#theme-and-syntax-highlighting) - the default theme, plus a live customizer for all 200+ colors
 9. [Git additions](docs/features.md#git-additions) - explorer tab, branch tree, rename the current branch, compare any two commits, graph context menus, multi-select, undo, Git Flow
 10. [Jupyter notebooks](docs/features.md#jupyter-notebooks) - saving keeps your outputs, cells share one document, and the kernel picker finds your project's venv
 11. [Docks and panels](docs/features.md#docks-and-panels) - two panels per dock, drag panels to any dock, every panel allowed in the bottom dock
 12. [Terminal, windows, and workspaces](docs/features.md#terminal-windows-and-workspaces) - extra windows for editors and terminals, an awaiting-input indicator, workspace groups, per-window zoom
-13. [Editor additions](docs/features.md#editor-additions) - color swatches and a color picker, Search Everywhere, Open Recent File, [VS Code style file comparison](docs/features.md#compare-files), project panel refresh
+13. [Editor additions](docs/features.md#editor-additions) - color swatches and a color picker, Search Everywhere, Open Recent File, [VS Code style file comparison](docs/features.md#compare-files), [change marks outside git](docs/features.md#change-marks-outside-git), project panel refresh
 14. [AWS profiles](docs/features.md#aws-profiles) - a per-window profile selector
 15. [Separate data from Zed](docs/features.md#separate-data-from-zed) - Lathe's own settings and data folders, imported from Zed on first launch
 
@@ -68,6 +68,10 @@ script/install-fork-windows.ps1 -ArchivePath C:\path\to\Lathe-version-x86_64-win
 ```
 
 That strips Mark-of-the-Web off the extracted files, installs Lathe under `%LOCALAPPDATA%\Programs\Lathe`, puts its CLI on your user `PATH`, and adds a Start Menu shortcut. If the install goes fine but no window ever shows up, run `script/diag-windows.ps1` from the checkout and paste the output into a bug report.
+
+The setup `.exe` also adds Lathe to Explorer's **Open with** menu for code and text files. It doesn't make itself the default app for anything. A file type with no other app at all will open in Lathe, since Explorer falls back to the only app listed. There's an optional, unchecked task for a classic right-click **Open with Lathe** entry on files, folders and folder backgrounds too; on Windows 11 it sits under **Show more options**. Each channel registers its own entries, so Lathe and Lathe Beta don't trip over each other.
+
+![Lathe Beta in Explorer's Open with menu](assets/screenshots/windows-open-with.png)
 
 ### Build from source
 
@@ -114,6 +118,10 @@ Two channels:
 
 - **Stable**, tagged `vX.Y.Z`. Use this one.
 - **Beta**, tagged `vX.Y.Z-beta` and published as GitHub prereleases, with a different app icon. Beta usually means the newest upstream Zed sync is in there and hasn't reached stable yet.
+
+Every release channel has its own icon color, so two installed side by side are easy to tell apart in the Dock or taskbar.
+
+![Lathe app icons for Stable, Beta, Preview, Nightly and Dev](assets/screenshots/channel-icons.png)
 
 Homebrew gives you stable. For a beta, pull the `-beta` asset off [Releases](https://github.com/paterschris/lathe/releases).
 

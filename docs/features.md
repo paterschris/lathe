@@ -8,17 +8,17 @@ Roughly ordered by how far each one is from stock Zed. One caveat on the git ent
 
 1. [Mobile development](#mobile-development-expo--react-native) - a panel for Expo and bare React Native projects
 2. [Extensions](#extensions) - an extension API past Zed's (commands, buffer edits, file events, terminal tasks, and in the 0.2 alpha, panels, previews and editor highlights) behind per-extension permissions, more registries, install from a URL, disable and recommend extensions
-3. [Merge conflicts and interactive rebase](#merge-conflicts-and-interactive-rebase) - a conflict resolution tab, a three-way merge editor with checkboxes, a rebase dialog you can reorder, drag-and-drop rebase
+3. [Merge conflicts and interactive rebase](#merge-conflicts-and-interactive-rebase) - a conflict resolution tab, a three-way merge editor with checkboxes that also merges files without conflict markers, a rebase dialog you can reorder, drag-and-drop rebase
 4. [Pull request reviews](#pull-request-reviews) - GitHub, GitLab, Bitbucket, in the editor, with several accounts per host
 5. [Code navigation](#code-navigation) - definitions and references open in a peek instead of a new tab
-6. [AI agent integration](#ai-agent-integration) - sign into several accounts, control approval levels, per-workspace thread history
+6. [AI agent integration](#ai-agent-integration) - sign into several accounts, control approval levels, per-workspace thread history, Keep/Reject review for edits external agents write to disk
 7. [Lathe Companion](#lathe-companion) - follow and answer your agents, terminals and pull requests from your phone
 8. [Theme and syntax highlighting](#theme-and-syntax-highlighting) - the default theme, plus a live customizer for all 200+ colors
 9. [Git additions](#git-additions) - explorer tab, branch tree, rename the current branch, compare any two commits, graph context menus, multi-select, undo, Git Flow
 10. [Jupyter notebooks](#jupyter-notebooks) - saving keeps your outputs, cells share one document, and the kernel picker finds your project's venv
 11. [Docks and panels](#docks-and-panels) - two panels per dock, drag panels to any dock, every panel allowed in the bottom dock
 12. [Terminal, windows, and workspaces](#terminal-windows-and-workspaces) - extra windows for editors and terminals, an awaiting-input indicator, workspace groups, per-window zoom
-13. [Editor additions](#editor-additions) - color swatches and a color picker, Search Everywhere, Open Recent File, VS Code style file comparison, project panel refresh
+13. [Editor additions](#editor-additions) - color swatches and a color picker, Search Everywhere, Open Recent File, VS Code style file comparison, change marks outside git, project panel refresh
 14. [AWS profiles](#aws-profiles) - a per-window profile selector
 15. [Separate data from Zed](#separate-data-from-zed) - Lathe's own settings and data folders, imported from Zed on first launch
 
@@ -108,6 +108,12 @@ The versions come from git's index, not from parsing the markers, so the base is
 
 ![Merge Editor](../assets/screenshots/conflict-merge-editor.png)
 
+### Merging files without conflict markers
+
+`lathe --merge` makes the merge editor work as an external merge tool. Some tools, chezmoi for one, hand it a plain file with no `<<<<<<<` markers in it. Lathe then compares the incoming, current and base versions itself, like VS Code's merge editor, and leaves the rest of the file alone. A change only one side made gets a checkbox in that side's pane, already checked if the file has it. Unchecking puts the file's own lines back, so a chezmoi template keeps its template code. Lines both sides changed differently get conflict markers, resolved like any git conflict. Close the tab with markers still in it, or with unsaved changes, and `lathe --merge` exits 1 so the calling tool knows the merge isn't done. Setup for `chezmoi merge` is in [Using Lathe as your merge tool](src/git.md#using-lathe-as-your-merge-tool).
+
+![Merging a chezmoi-managed zshrc with checkboxes on each side's changes](../assets/screenshots/merge-without-markers.png)
+
 ### Interactive rebase with drag-and-drop
 
 The interactive rebase dialog lists the commits oldest first, the way git's own todo file does, with pick / reword / squash / fixup / drop / edit on each row. Reorder them by dragging a row by its sha and subject, or with the up and down arrows on the row. Reword edits the message inline, and a message you've typed moves with its commit when you reorder. Reordering on its own is enough to run the rebase. If the first commit you're keeping is a squash or fixup, which git would refuse partway in, **Start rebase** is disabled and the dialog says why.
@@ -171,6 +177,14 @@ Sign into multiple subscription accounts for the external agents in the Agent Pa
 Each agent's own settings sit inline in the composer, and the row adapts to the agent instead of showing some lowest-common-denominator set. Codex gets sandbox access, model, reasoning effort, and a fast-mode toggle. Claude Agent gets permission mode, model, thinking level, and its own fast-mode toggle.
 
 When approval and sandbox level take effect depends on the agent, because the two paths are genuinely different. Codex and Gemini receive theirs as launch arguments (`-c approval_policy=` and `-c sandbox_mode=` for Codex, `--approval-mode` for Gemini), so **Full access** and its siblings bind when the thread's agent process spawns and a change applies to the next thread. Claude Agent has native mode support and goes over ACP `session/set_mode`, so **Bypass permissions** takes effect on the thread you're already in. Model, thinking level, and fast mode apply as you go, no new thread needed.
+
+### Review edits from external agents
+
+External agents like Claude Code, Codex and T3 Code write files with their own tools and only tell the editor afterwards, so normally their changes look like any other file reload and skip the Keep/Reject review the built-in agent gets. Turn on `"review_external_agent_edits": true` under `agent` in your settings (it's off by default) and they don't. When an agent finishes an edit, Lathe waits for the write to land, works out what the file looked like before it, and puts the change up for review: step through it in the review tab, reject a hunk or the whole thing, or keep it. Rejecting a file the agent created deletes it.
+
+Lathe only reviews what it can trace exactly. A write it can't match back to the text from before the agent touched it is left out rather than shown wrong, and so is replayed history when you reopen an old thread.
+
+![An external agent's edit up for Keep/Reject review](../assets/screenshots/agent-edit-review.png)
 
 ---
 
@@ -434,6 +448,12 @@ From the project panel's right-click menu:
 `zed --diff old new` from a terminal (after `cli: install`) opens the same diff.
 
 Limits: comparing only works in local projects, not over SSH or collab, and "with saved" needs a file that's been saved at least once. VS Code's **Compare New Untitled Text Files** isn't here, because the left side of the diff view can't be edited.
+
+### Change marks outside git
+
+Set `"git_gutter": "all_files"` under `git` and the gutter's change marks show up everywhere, not just in files git tracks. A saved file outside a repository is compared against its last save, and a scratch buffer against what it held when you opened or restored it. Saving resets the comparison, and reverting a hunk works the same as in a git file. Files inside a repository keep comparing against git. The default, `"tracked_files"`, is upstream's behavior.
+
+![Change marks in a Python file that isn't in a git repository](../assets/screenshots/change-marks-outside-git.png)
 
 ### Project panel refresh
 
