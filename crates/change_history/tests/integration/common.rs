@@ -1,5 +1,6 @@
 //! Runs change history scripts through the Rust port and prints the same output as
-//! Scintilla's C++ harness that drove real Scintilla (`harness.cpp` in the TypeScript
+//! Scintilla's C++ harness that drove real Scintilla (`test/cpp/harness.cpp` in
+//! show-unsaved-changes, <https://github.com/rosebled/show-unsaved-changes>, the TypeScript
 //! project the port came from). Used by the scenario and differential tests.
 //!
 //! Script input (one operation per line, `#` starts a comment):

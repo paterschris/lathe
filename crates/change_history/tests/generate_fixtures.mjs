@@ -1,8 +1,9 @@
 // One-off generator for the differential fixtures in this crate.
 //
-// It drives the real Scintilla harness (from the TypeScript port this crate came from,
-// `test/cpp/harness`, built by `test/cpp/build-harness.sh`) over each script and stores
-// its output next to the script. Run it from `crates/change_history`:
+// It drives the real Scintilla harness (from show-unsaved-changes,
+// https://github.com/rosebled/show-unsaved-changes, the TypeScript port this crate came
+// from: `test/cpp/harness`, built by `test/cpp/build-harness.sh`) over each script and
+// stores its output next to the script. Run it from `crates/change_history`:
 //
 //   node tests/generate_fixtures.mjs /path/to/show-unsaved-changes/test/cpp/harness
 //

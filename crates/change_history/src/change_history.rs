@@ -15,6 +15,10 @@
 //!
 //! Scintilla is Copyright 1998-2021 by Neil Hodgson <neilh@scintilla.org>, used under the
 //! license reproduced in `LICENSE-SCINTILLA`.
+//!
+//! Ported by way of show-unsaved-changes (<https://github.com/rosebled/show-unsaved-changes>),
+//! Copyright 2026 Cole DeBardelaben, GPL-3.0. Its author contributes the port here under this
+//! crate's GPL-3.0-or-later license.
 
 use std::ops::Range;
 

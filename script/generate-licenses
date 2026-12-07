@@ -24,6 +24,10 @@ echo -n "" >"$OUTPUT_FILE"
     echo -e "\n# ###### ICON LICENSES ######\n"
     cat assets/icons/LICENSES
 
+    echo -e "\n# ###### SCINTILLA LICENSE ######\n"
+    echo -e "The change history in crates/change_history is ported from Scintilla.\n"
+    cat crates/change_history/LICENSE-SCINTILLA
+
     echo -e "\n# ###### CODE LICENSES ######\n"
 } >>"$OUTPUT_FILE"
 
