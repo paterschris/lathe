@@ -9,11 +9,12 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use action_log::ActionLog;
 use agent_client_protocol::v2::schema as acp_v2;
 use agent_settings::AgentSettings;
 use anyhow::{Context as _, Result, bail};
 use collections::IndexMap;
-use gpui::{AsyncApp, Context, Entity, Task, WeakEntity};
+use gpui::{App, AsyncApp, Context, Entity, Task, WeakEntity};
 use language::Buffer;
 use settings::Settings as _;
 use text::LineEnding;
@@ -91,8 +92,6 @@ impl AcpThread {
             // exists before the write tells a creation from an overwrite whose old text
             // the agent didn't report.
             let mut paths_to_check = Vec::new();
-            // Only the call's first announcement is checked, before its write can land.
-            let check_existence = !self.external_edit_paths_existed.contains_key(id);
             for location in &call.locations {
                 let buffer = self
                     .project
@@ -106,15 +105,20 @@ impl AcpThread {
                         action_log.agent_will_write_file(buffer, cx)
                     });
                 }
-                if check_existence {
+                // Recorded per call, so what one call found never speaks for a later
+                // call to the same path, even when the first one never finished. Each
+                // path is checked the first time the call names it, before its write
+                // can land; `None` until the check finishes.
+                let paths = self
+                    .external_edit_paths_existed
+                    .entry(id.clone())
+                    .or_default();
+                if !paths.contains_key(&location.path) {
+                    paths.insert(location.path.clone(), None);
                     paths_to_check.push(location.path.clone());
                 }
             }
-            if check_existence {
-                // Recorded per call, so what one call found never speaks for a later
-                // call to the same path, even when the first one never finished.
-                self.external_edit_paths_existed
-                    .insert(id.clone(), Default::default());
+            if !paths_to_check.is_empty() {
                 let fs = self.project.read(cx).fs().clone();
                 let id = id.clone();
                 cx.spawn(async move |this, cx| {
@@ -126,10 +130,10 @@ impl AcpThread {
                             thread
                                 .external_edit_paths_existed
                                 .get_mut(&id)
-                                .map(|paths| paths.insert(path, existed))
+                                .map(|paths| paths.insert(path, Some(existed)))
                                 .is_some()
                         });
-                        // The call's edits were already taken for review.
+                        // The call's edits were already taken for review, or it ended.
                         if !matches!(recorded, Ok(true)) {
                             break;
                         }
@@ -139,8 +143,13 @@ impl AcpThread {
             }
             return;
         }
-        if call.underlying_status() != ToolCallStatus::Completed {
-            return;
+        match call.underlying_status() {
+            ToolCallStatus::Completed => {}
+            ToolCallStatus::Failed | ToolCallStatus::Rejected | ToolCallStatus::Canceled => {
+                self.external_edit_paths_existed.remove(id);
+                return;
+            }
+            _ => return,
         }
         let existed = self.external_edit_paths_existed.get(id);
         let mut edits_by_path = IndexMap::<PathBuf, Vec<ReportedEdit>>::default();
@@ -152,7 +161,8 @@ impl AcpThread {
                     .push(ReportedEdit {
                         old_text: source.old_text.clone(),
                         new_text: source.new_text.clone(),
-                        file_existed: existed.and_then(|paths| paths.get(&source.path)).copied(),
+                        file_existed: existed
+                            .and_then(|paths| paths.get(&source.path).copied().flatten()),
                     });
             }
         }
@@ -197,6 +207,22 @@ fn is_unfinished_edit(call: &ToolCall) -> bool {
 }
 
 impl AcpThread {
+    /// Keeps the history of the user's edits that tells an external agent's writes on
+    /// disk from those edits while reviewing them is on, and drops it otherwise. It must
+    /// be on before the agent writes, since the reload can arrive before the agent
+    /// reports the edit.
+    pub(crate) fn sync_user_update_recording(
+        action_log: &Entity<ActionLog>,
+        project: &Entity<project::Project>,
+        cx: &mut App,
+    ) {
+        let record = AgentSettings::get_global(cx).review_external_agent_edits
+            && project.read(cx).is_local();
+        action_log.update(cx, |action_log, cx| {
+            action_log.set_record_user_updates(record, cx)
+        });
+    }
+
     /// Whether an external agent's edit to `path` is still running, so its write may
     /// not have reloaded yet.
     ///

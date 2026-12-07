@@ -3867,9 +3867,10 @@ pub struct AcpThread {
     reviewed_external_edits: HashSet<acp_v2::ToolCallId>,
     /// Reported file changes waiting for their file to reload, to be reviewed together.
     pending_external_edits: HashMap<PathBuf, Vec<external_edits::ReportedEdit>>,
-    /// For each external agent edit call announced and not yet reviewed, whether each
-    /// of its files existed when it was first announced, before its write landed.
-    external_edit_paths_existed: HashMap<acp_v2::ToolCallId, HashMap<PathBuf, bool>>,
+    /// For each external agent edit call announced and not yet reviewed or ended, whether
+    /// each of its files existed when the call first named it, before its write landed.
+    /// `None` while that check is running.
+    external_edit_paths_existed: HashMap<acp_v2::ToolCallId, HashMap<PathBuf, Option<bool>>>,
     turn_id: u32,
     running_turn: Option<RunningTurn>,
     connection: Rc<dyn AgentConnection>,
@@ -4155,8 +4156,10 @@ impl AcpThread {
                 })?;
             }
         });
+        Self::sync_user_update_recording(&action_log, &project, cx);
         let idle_sleep_settings_subscription = cx.observe_global::<SettingsStore>(|this, cx| {
             this.update_idle_sleep_prevention(cx);
+            Self::sync_user_update_recording(&this.action_log, &this.project, cx);
         });
         let idle_sleep_event_subscription =
             cx.subscribe_self(|this, event: &AcpThreadEvent, cx| match event {
@@ -27521,6 +27524,101 @@ mod tests {
         assert_eq!(
             String::from_utf8(fs.read_file_sync(path).unwrap()).unwrap(),
             "agent\n"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_creation_announced_before_its_location(cx: &mut TestAppContext) {
+        init_test(cx);
+        set_review_external_agent_edits(true, cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({})).await;
+        let (_project, thread) = thread_for_external_edits(&fs, cx).await;
+        let path = Path::new(path!("/project/new.txt"));
+
+        // The call starts while its arguments stream in, then names the file.
+        report_tool_call(
+            &thread,
+            "write",
+            acp_v1::SessionUpdate::ToolCall(
+                acp_v1::ToolCall::new("write".to_string(), "Write file")
+                    .kind(acp_v1::ToolKind::Edit)
+                    .status(acp_v1::ToolCallStatus::Pending),
+            ),
+            cx,
+        );
+        announce_write_without_old_text(&thread, "write", path, cx);
+        fs.insert_file(path, b"new\n".to_vec()).await;
+        cx.run_until_parked();
+        report_tool_call(
+            &thread,
+            "write",
+            acp_v1::SessionUpdate::ToolCallUpdate(acp_v1::ToolCallUpdate::new(
+                "write",
+                acp_v1::ToolCallUpdateFields::new()
+                    .status(acp_v1::ToolCallStatus::Completed)
+                    .content(vec![acp_v1::ToolCallContent::Diff(acp_v1::Diff::new(
+                        path.to_path_buf(),
+                        "new\n",
+                    ))]),
+            )),
+            cx,
+        );
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(
+            review_hunks(&thread, cx),
+            vec![("new.txt".to_string(), vec!["".to_string()])]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_unannounced_write_to_a_tracked_buffer_is_reviewed(cx: &mut TestAppContext) {
+        init_test(cx);
+        set_review_external_agent_edits(true, cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ "file.txt": "a\nb\nc\n" }))
+            .await;
+        let (project, thread) = thread_for_external_edits(&fs, cx).await;
+        let project_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("project/file.txt", cx)
+            })
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(project_path, cx))
+            .await
+            .unwrap();
+        // Tracked before this agent writes anything, as when it read the file.
+        thread
+            .read_with(cx, |thread, _| thread.action_log().clone())
+            .update(cx, |action_log, cx| {
+                action_log.buffer_read(buffer.clone(), cx)
+            });
+        cx.run_until_parked();
+
+        // The agent writes the file, and reports the call only once it finished.
+        let path = Path::new(path!("/project/file.txt"));
+        fs.insert_file(path, b"a\nB\nc\n".to_vec()).await;
+        cx.run_until_parked();
+        report_tool_call(
+            &thread,
+            "edit",
+            acp_v1::SessionUpdate::ToolCall(
+                acp_v1::ToolCall::new("edit".to_string(), "Edit file")
+                    .kind(acp_v1::ToolKind::Edit)
+                    .status(acp_v1::ToolCallStatus::Completed)
+                    .content(vec![acp_v1::ToolCallContent::Diff(
+                        acp_v1::Diff::new(path.to_path_buf(), "B").old_text("b"),
+                    )]),
+            ),
+            cx,
+        );
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(
+            review_hunks(&thread, cx),
+            vec![("file.txt".to_string(), vec!["b\n".to_string()])]
         );
     }
 

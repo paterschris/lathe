@@ -62,6 +62,10 @@ pub struct ActionLog {
     last_reject_undo: Option<LastRejectUndo>,
     /// Tracks the last time files were read by the agent, to detect external modifications
     file_read_times: HashMap<PathBuf, MTime>,
+    /// Whether to keep a history of the user's recent edits to each tracked buffer, which
+    /// tells an agent's write on disk from the user's own edits when its reload arrives.
+    /// Only needed while edits that external agents write themselves are reviewed.
+    record_user_updates: bool,
 }
 
 impl ActionLog {
@@ -73,6 +77,24 @@ impl ActionLog {
             linked_action_log: None,
             last_reject_undo: None,
             file_read_times: HashMap::default(),
+            record_user_updates: false,
+        }
+    }
+
+    /// Sets whether to keep the history of the user's edits that reviewing an external
+    /// agent's writes on disk relies on. Turning it off drops what was recorded.
+    pub fn set_record_user_updates(&mut self, record: bool, cx: &mut Context<Self>) {
+        if let Some(linked_action_log) = &self.linked_action_log {
+            linked_action_log.update(cx, |log, cx| log.set_record_user_updates(record, cx));
+        }
+        if self.record_user_updates == record {
+            return;
+        }
+        self.record_user_updates = record;
+        if !record {
+            for tracked_buffer in self.tracked_buffers.values_mut() {
+                tracked_buffer.user_updates.clear();
+            }
         }
     }
 
@@ -199,7 +221,6 @@ impl ActionLog {
                     diff_update: diff_update_tx,
                     user_updates: VecDeque::new(),
                     awaiting_agent_write: false,
-                    external_agent_edits: false,
                     _open_lsp_handle: open_lsp_handle,
                     _maintain_diff: cx.spawn({
                         let buffer = buffer.clone();
@@ -351,7 +372,7 @@ impl ActionLog {
                 let unreviewed_edits = tracked_buffer.unreviewed_edits.clone();
                 let user_updates = tracked_buffer.user_updates.clone();
                 let awaiting_agent_write = tracked_buffer.awaiting_agent_write;
-                let external_agent_edits = tracked_buffer.external_agent_edits;
+                let record_user_updates = this.record_user_updates;
                 let edits = diff_snapshots(&old_snapshot, &new_snapshot);
                 async move {
                     let history = match author {
@@ -362,7 +383,7 @@ impl ActionLog {
                                 &mut base_text,
                                 new_snapshot.as_rope(),
                             );
-                            if external_agent_edits {
+                            if record_user_updates {
                                 UserUpdateHistory::Record
                             } else {
                                 UserUpdateHistory::Keep
@@ -703,9 +724,6 @@ impl ActionLog {
             self.track_buffer_internal(buffer.clone(), false, cx)
                 .awaiting_agent_write = true;
         }
-        if let Some(tracked_buffer) = self.tracked_buffers.get_mut(&buffer) {
-            tracked_buffer.external_agent_edits = true;
-        }
     }
 
     /// Marks a change that an agent wrote to the buffer's file itself, outside the editor
@@ -729,7 +747,6 @@ impl ActionLog {
         match before {
             None if !was_tracked => {
                 let tracked_buffer = self.track_buffer_internal(buffer, true, cx);
-                tracked_buffer.external_agent_edits = true;
                 tracked_buffer.status = TrackedBufferStatus::Created {
                     existing_file_content: None,
                 };
@@ -745,7 +762,6 @@ impl ActionLog {
                 let Some(tracked_buffer) = self.tracked_buffers.get_mut(&buffer) else {
                     return;
                 };
-                tracked_buffer.external_agent_edits = true;
                 if let TrackedBufferStatus::Deleted = tracked_buffer.status {
                     tracked_buffer.status = TrackedBufferStatus::Modified;
                 }
@@ -1500,9 +1516,6 @@ pub struct TrackedBuffer {
     /// since. A claim then can't be checked against a recorded reload, so it's taken
     /// as for a buffer that wasn't tracked.
     awaiting_agent_write: bool,
-    /// Whether an external agent reported writing the file. Only these buffers' reloads
-    /// are checked against the user update history.
-    external_agent_edits: bool,
     _open_lsp_handle: OpenLspBufferHandle,
     _maintain_diff: Task<()>,
     _subscription: Subscription,
@@ -3771,7 +3784,11 @@ mod tests {
         fs.insert_tree(path!("/dir"), json!({"file": "abc\ndef\nghi\njkl\nmno\n"}))
             .await;
         let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
-        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let action_log = cx.new(|cx| {
+            let mut action_log = ActionLog::new(project.clone());
+            action_log.set_record_user_updates(true, cx);
+            action_log
+        });
         let buffer = open_file(&project, "dir/file", cx).await;
 
         write_on_disk(&fs, path!("/dir/file"), "abc\nDEF\nghi\njkl\nmno\n", cx).await;
@@ -3876,7 +3893,11 @@ mod tests {
         fs.insert_tree(path!("/dir"), json!({"file": initial}))
             .await;
         let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
-        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let action_log = cx.new(|cx| {
+            let mut action_log = ActionLog::new(project.clone());
+            action_log.set_record_user_updates(true, cx);
+            action_log
+        });
         let buffer = open_file(&project, "dir/file", cx).await;
         let mut before = initial.to_string();
         for step in steps {
@@ -3981,7 +4002,11 @@ mod tests {
         fs.insert_tree(path!("/dir"), json!({"file": "a\nb\nc\n"}))
             .await;
         let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
-        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let action_log = cx.new(|cx| {
+            let mut action_log = ActionLog::new(project.clone());
+            action_log.set_record_user_updates(true, cx);
+            action_log
+        });
         let buffer = open_file(&project, "dir/file", cx).await;
         write_on_disk(&fs, path!("/dir/file"), "A\nb\nc\n", cx).await;
         action_log.update(cx, |log, cx| {
