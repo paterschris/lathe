@@ -1,0 +1,72 @@
+# fuzz seed 181
+I 0 fi\r\nd\njhj
+M
+D 0 4
+C
+D 4 1
+M
+I 3 \n
+D 1 3
+M
+D 0 1
+D 0 1
+I 0 aac
+S
+I 1 e
+I 3 ic
+R 3
+D 4 1
+D 3 2
+D 0 1
+D 1 1
+I 0 \r\n
+F 1 2 hgg
+I 3 \r\n
+I 4 id
+R 1
+D 1 2
+D 5 1
+D 3 1
+I 2 \r\n
+M
+D 2 4
+F 2 0 h
+R 1
+U 2
+S
+M
+C
+I 6 \n
+C
+D 1 2
+D 3 1
+I 1 \r\n
+I 1 ce
+I 4 \n
+I 0 dc
+R 2
+M
+R 3
+M
+U 2
+I 0 c
+U 1
+F 4 0 \n
+I 1 e
+R 1
+U 1
+I 5 defe
+I 3 a
+D 3 4
+I 1 f
+D 8 1
+D 4 4
+S
+D 3 1
+D 4 1
+M
+D 0 4
+I 0 \n
+D 0 1
+M
+T 

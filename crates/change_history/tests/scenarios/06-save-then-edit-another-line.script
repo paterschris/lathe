@@ -1,0 +1,12 @@
+# saving turns modified lines into saved ones, later edits stay modified
+I 0 l1\nl2\nl3
+M
+S
+M
+I 3 X
+M
+S
+M
+I 7 Y
+M
+T

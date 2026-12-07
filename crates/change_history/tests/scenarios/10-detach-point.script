@@ -1,0 +1,12 @@
+# typing after undoing past the save point detaches from the save point
+I 0 abc
+S
+M
+I 3 X
+M
+U
+U
+M
+I 0 Q
+M
+T

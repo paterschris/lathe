@@ -278,7 +278,7 @@ impl Editor {
         if self.diff_hunk_renderer.is_some()
             || !matches!(
                 ProjectSettings::get_global(cx).git.git_gutter,
-                GitGutterSetting::AllFiles
+                GitGutterSetting::AllFiles | GitGutterSetting::AllFilesWithHistory
             )
         {
             return;
@@ -294,11 +294,12 @@ impl Editor {
             .read(cx)
             .repository_and_path_for_buffer_id(buffer_id, cx)
             .is_some();
-        let has_local_diff = self.local_change_diffs.contains_key(&buffer_id);
+        let has_local_marks = self.local_change_diffs.contains_key(&buffer_id)
+            || self.change_history_marks.contains_key(&buffer_id);
         let needs_update = if is_in_repository {
-            has_local_diff || self.buffer.read(cx).diff_for(buffer_id).is_none()
+            has_local_marks || self.buffer.read(cx).diff_for(buffer_id).is_none()
         } else {
-            !has_local_diff && project.read(cx).is_local()
+            !has_local_marks && project.read(cx).is_local()
         };
         if needs_update {
             self.update_uncommitted_diff_for_buffer(&project, [buffer], cx)

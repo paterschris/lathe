@@ -1,0 +1,83 @@
+# fuzz seed 220
+I 0 j\nchcc\r\ni
+M
+I 4 b
+M
+D 4 2
+M
+I 2 cgaa
+M
+U 2
+M
+U 2
+I 0 j
+D 0 1
+U 1
+I 1 \r\n
+I 2 \r\n
+M
+U 2
+D 0 1
+M
+S
+S
+M
+U 1
+U 1
+F 0 0 ihg
+I 3 c
+M
+D 0 4
+M
+I 0 \n
+R 3
+I 0 ea
+I 0 e
+R 3
+M
+I 0 bjff
+D 0 4
+I 2 e
+M
+U 2
+I 2 \n
+I 5 \r\n
+S
+D 1 4
+I 1 b
+D 0 3
+R 3
+F 2 0 aec
+F 4 2 hgg
+M
+I 3 gb
+I 6 \n
+D 5 1
+U 3
+D 4 4
+D 0 3
+R 1
+M
+F 2 0 \n
+D 0 3
+M
+U 3
+S
+R 1
+D 0 1
+F 0 0 \r\n
+D 2 1
+M
+I 2 \n
+M
+R 2
+I 2 \n
+M
+F 3 0 \r\n
+M
+D 4 2
+D 0 2
+U 2
+I 5 c
+M
+T \r\n\n\r\nc\n

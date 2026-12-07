@@ -12112,6 +12112,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_git_gutter_setting_labels() {
+        use heck::ToTitleCase as _;
+
+        // The dropdown renders these labels from the enum's variant names.
+        let labels = <settings::GitGutterSetting as strum::VariantNames>::VARIANTS
+            .iter()
+            .map(|label| label.to_title_case())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            labels,
+            vec![
+                "Tracked Files",
+                "All Files",
+                "All Files With History",
+                "Hide"
+            ]
+        );
+    }
+
+    #[test]
     fn test_write_vim_helix_mode() {
         // Enabling vim mode while `vim_mode` and `helix_mode` are not yet set
         // should only update the `vim_mode` setting.

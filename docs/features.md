@@ -455,6 +455,8 @@ Set `"git_gutter": "all_files"` under `git` and the gutter's change marks show u
 
 ![Change marks in a Python file that isn't in a git repository](../assets/screenshots/change-marks-outside-git.png)
 
+`"all_files_with_history"` marks the same files the way Notepad++'s change history does instead. Edits are orange until you save, then turn green and stay until you close the file. Undoing past a save marks the line cyan if it's back to the original text, or yellow-green if it's back to an earlier edit. Reloading the file from disk clears the history. The marks come from a port of Scintilla's change history, tested against Scintilla itself.
+
 ### Project panel refresh
 
 **Refresh** in the project panel's right-click menu re-reads the tree from disk, for the times a file watcher misses something.

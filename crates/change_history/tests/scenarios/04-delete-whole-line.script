@@ -1,0 +1,7 @@
+# deleting a whole line marks the line the deletion point lands on
+I 0 a\nb\nc
+S
+M
+D 2 2
+M
+T

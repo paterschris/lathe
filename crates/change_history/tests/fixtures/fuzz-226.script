@@ -1,0 +1,79 @@
+# fuzz seed 226
+I 0 gbf\nieif\r\nadjg
+M
+F 11 3 \n
+U 3
+F 0 0 iha
+M
+I 2 eecb
+D 0 4
+D 2 1
+U 3
+D 0 1
+M
+I 0 aafd
+M
+D 0 3
+I 1 bba
+M
+I 6 c
+D 6 1
+F 5 0 c
+M
+U 1
+I 6 bc
+I 2 \n
+D 7 1
+D 2 4
+D 2 2
+D 0 2
+M
+I 0 e
+I 0 \n
+I 2 jeg
+F 4 0 hhi
+I 3 h
+M
+U 1
+I 2 \r\n
+M
+I 8 \n
+F 5 2 \n
+D 4 4
+R 1
+M
+U 2
+F 9 0 iahc
+U 2
+M
+I 7 \n
+I 4 gcb
+I 1 \r\n
+D 5 1
+U 1
+M
+S
+M
+I 13 jee
+D 13 1
+D 8 3
+U 3
+M
+D 1 4
+F 11 1 eif
+M
+F 9 1 aiij
+D 10 1
+I 8 ibj
+D 3 2
+S
+D 14 1
+D 15 1
+M
+I 15 idi
+D 12 1
+D 8 3
+I 14 ee
+U 3
+M
+T \n\ngjehibj\naijiiidi

@@ -1,0 +1,77 @@
+# fuzz seed 192
+I 0 e\r\nigda\r\nbead
+M
+D 3 2
+I 6 \r\n
+D 6 3
+D 8 1
+S
+M
+U 1
+U 3
+S
+I 6 bfg
+M
+U 3
+M
+I 0 ibcf
+U 1
+I 0 ae
+F 1 1 i
+D 1 1
+U 2
+I 0 e
+D 2 1
+D 0 1
+F 1 0 \r\n
+D 2 1
+D 0 2
+M
+I 0 \n
+F 0 1 \n
+I 1 gej
+D 3 1
+M
+F 2 1 \n
+D 2 1
+M
+D 1 1
+M
+D 0 1
+F 0 0 \r\n
+D 1 1
+I 1 \n
+U 2
+D 0 1
+M
+I 1 \n
+D 1 1
+M
+I 0 b
+I 0 aj
+S
+M
+C
+M
+D 1 1
+U 3
+D 2 2
+D 1 1
+I 1 \n
+M
+I 2 \n
+F 0 3 e
+I 0 fe
+I 2 ehd
+I 5 bdcf
+I 5 \r\n
+I 0 aagi
+D 5 1
+S
+M
+D 11 3
+D 10 2
+M
+R 3
+M
+T aagifehd\r\n

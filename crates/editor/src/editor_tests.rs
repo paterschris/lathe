@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     JoinLines,
+    change_history_marks::ChangeHistoryMarkRegistry,
     code_context_menus::CodeContextMenu,
     edit_prediction_tests::FakeEditPredictionDelegate,
     element::header::StickyHeader,
@@ -17,6 +18,7 @@ use crate::{
     },
 };
 use buffer_diff::{BufferDiff, DiffHunkSecondaryStatus, DiffHunkStatus, DiffHunkStatusKind};
+use change_history::{ChangeHistoryDocument, ChangeState, ContentChange};
 use collections::{HashMap, HashSet};
 use fs::Fs as _;
 use futures::{
@@ -52857,6 +52859,77 @@ fn local_change_diff_is_alive(buffer_id: BufferId, cx: &mut TestAppContext) -> b
     })
 }
 
+fn change_history_marks_is_alive(buffer_id: BufferId, cx: &mut TestAppContext) -> bool {
+    cx.read(|cx| {
+        cx.try_global::<ChangeHistoryMarkRegistry>()
+            .and_then(|registry| registry.marks.get(&buffer_id))
+            .and_then(|weak| weak.upgrade())
+            .is_some()
+    })
+}
+
+/// The state of every line in the buffer's change history, as Notepad++'s
+/// margin would show it.
+fn change_history_line_states(
+    buffer_id: BufferId,
+    cx: &mut TestAppContext,
+) -> Option<Vec<ChangeState>> {
+    cx.read(|cx| {
+        let marks = cx
+            .try_global::<ChangeHistoryMarkRegistry>()?
+            .marks
+            .get(&buffer_id)?
+            .upgrade()?;
+        Some(marks.read(cx).line_states(cx))
+    })
+}
+
+/// The state of every line of `buffer` in a change history document that
+/// follows the same edits as the buffer did.
+fn expected_line_states(
+    expected: &ChangeHistoryDocument,
+    buffer: &Entity<language::Buffer>,
+    cx: &mut TestAppContext,
+) -> Vec<ChangeState> {
+    let text = buffer.read_with(cx, |buffer, _| buffer.text());
+    assert_eq!(expected.len(), text.len());
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for (index, _) in text.match_indices('\n') {
+        lines.push(start..index);
+        start = index + 1;
+    }
+    lines.push(start..text.len());
+    expected.line_states(&lines)
+}
+
+/// The marks the editor paints in its gutter, as buffer rows with an exclusive
+/// end and the state that colors them.
+fn change_history_hunks(
+    editor: &WindowHandle<Editor>,
+    cx: &mut TestAppContext,
+) -> Vec<(Range<u32>, ChangeState)> {
+    editor
+        .update(cx, |editor, window, cx| {
+            let snapshot = editor.snapshot(window, cx);
+            editor
+                .change_history_display_ranges(&snapshot, cx)
+                .into_iter()
+                .map(|(rows, state)| (rows.start.0..rows.end.0, state))
+                .collect::<Vec<_>>()
+        })
+        .unwrap()
+}
+
+fn selection_row(editor: &WindowHandle<Editor>, cx: &mut TestAppContext) -> u32 {
+    editor
+        .update(cx, |editor, _window, cx| {
+            let snapshot = editor.display_snapshot(cx);
+            editor.selections.newest::<Point>(&snapshot).head().row
+        })
+        .unwrap()
+}
+
 fn display_diff_entity_id(
     editor: &WindowHandle<Editor>,
     buffer: &Entity<language::Buffer>,
@@ -53640,4 +53713,1743 @@ async fn test_local_change_diff_repository_removed_switches_to_local(cx: &mut Te
         .await;
     cx.run_until_parked();
     assert!(local_change_diff_is_alive(buffer_id, cx));
+}
+
+#[gpui::test]
+async fn test_change_history_marks_scratch_buffer_typing_marks_lines(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({})).await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory));
+
+    let buffer = cx.new(|cx| language::Buffer::local("one\ntwo\nthree\n", cx));
+    let buffer_id = cx.read(|cx| buffer.read(cx).remote_id());
+    let editor = add_scratch_editor(cx, project, buffer.clone());
+    cx.run_until_parked();
+    assert!(change_history_marks_is_alive(buffer_id, cx));
+    assert_eq!(change_history_hunks(&editor, cx), Vec::new());
+
+    // Typing on the first line marks that line, not the one after it.
+    editor
+        .update(cx, |editor, window, cx| editor.insert("X", window, cx))
+        .unwrap();
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(0..1, ChangeState::Modified)]
+    );
+    assert_eq!(
+        change_history_line_states(buffer_id, cx),
+        Some(vec![
+            ChangeState::Modified,
+            ChangeState::Original,
+            ChangeState::Original,
+            ChangeState::Original
+        ])
+    );
+
+    // A second edit on another line marks that line too, and keeps the first.
+    // The first edit shifted the text, so "three" now starts at offset 9.
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(9..14, "THREE")], None, cx);
+    });
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(0..1, ChangeState::Modified), (2..3, ChangeState::Modified)]
+    );
+}
+
+#[gpui::test]
+async fn test_change_history_marks_saving_turns_marks_saved(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "file": "one\ntwo\nthree\n",
+        }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory));
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/root/file"), cx)
+        })
+        .await
+        .unwrap();
+    let buffer_id = cx.read(|cx| buffer.read(cx).remote_id());
+    let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
+    let editor = cx.add_window(|window, cx| {
+        build_editor_with_project(project.clone(), multibuffer, window, cx)
+    });
+    cx.run_until_parked();
+    assert!(change_history_marks_is_alive(buffer_id, cx));
+    assert_eq!(change_history_hunks(&editor, cx), Vec::new());
+
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(4..7, "TWO")], None, cx);
+    });
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(1..2, ChangeState::Modified)]
+    );
+
+    editor
+        .update(cx, |editor, window, cx| {
+            editor.save(
+                SaveOptions {
+                    format: false,
+                    force_format: false,
+                    autosave: false,
+                },
+                project.clone(),
+                window,
+                cx,
+            )
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    advance_local_change_debounce(cx);
+
+    // Saving doesn't remove the marks, it turns them green.
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(1..2, ChangeState::Saved)]
+    );
+
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(8..13, "THREE")], None, cx);
+    });
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(1..2, ChangeState::Saved), (2..3, ChangeState::Modified)]
+    );
+}
+
+#[gpui::test]
+async fn test_change_history_marks_undo_past_save_reverts(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "file": "one\ntwo\nthree\n",
+        }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory));
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/root/file"), cx)
+        })
+        .await
+        .unwrap();
+    let buffer_id = cx.read(|cx| buffer.read(cx).remote_id());
+    let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
+    let editor = cx.add_window(|window, cx| {
+        build_editor_with_project(project.clone(), multibuffer, window, cx)
+    });
+    cx.run_until_parked();
+
+    // The same sequence, replayed on a change history document, gives the
+    // states the marks must show. Zed's redo is an undo operation too, so the
+    // editor's undo is one group of the history's.
+    let mut expected = ChangeHistoryDocument::new("one\ntwo\nthree\n".len());
+
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "X")], None, cx);
+    });
+    expected.apply_content_changes(&[ContentChange {
+        offset: 0,
+        delete_length: 0,
+        insert_length: 1,
+    }]);
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        change_history_line_states(buffer_id, cx),
+        Some(expected_line_states(&expected, &buffer, cx))
+    );
+
+    editor
+        .update(cx, |editor, window, cx| {
+            editor.save(
+                SaveOptions {
+                    format: false,
+                    force_format: false,
+                    autosave: false,
+                },
+                project.clone(),
+                window,
+                cx,
+            )
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    expected.set_save_point();
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        change_history_line_states(buffer_id, cx),
+        Some(expected_line_states(&expected, &buffer, cx))
+    );
+
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(5..8, "TWO")], None, cx);
+    });
+    expected.apply_content_changes(&[ContentChange {
+        offset: 5,
+        delete_length: 3,
+        insert_length: 3,
+    }]);
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        change_history_line_states(buffer_id, cx),
+        Some(expected_line_states(&expected, &buffer, cx))
+    );
+
+    // Undoing back to the save point drops the edits made after it.
+    editor
+        .update(cx, |editor, window, cx| editor.undo(&Undo, window, cx))
+        .unwrap();
+    expected.undo_group();
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        change_history_line_states(buffer_id, cx),
+        Some(expected_line_states(&expected, &buffer, cx))
+    );
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(0..1, ChangeState::Saved)]
+    );
+
+    // Undoing past the save point shows the "reverted" mark.
+    editor
+        .update(cx, |editor, window, cx| editor.undo(&Undo, window, cx))
+        .unwrap();
+    expected.undo_group();
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        change_history_line_states(buffer_id, cx),
+        Some(expected_line_states(&expected, &buffer, cx))
+    );
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(0..1, ChangeState::RevertedOriginal)]
+    );
+    assert_eq!(
+        editor
+            .update(cx, |editor, _window, cx| editor.text(cx))
+            .unwrap(),
+        "one\ntwo\nthree\n"
+    );
+
+    // Redoing is an undo operation in Zed, so it replays the same groups.
+    editor
+        .update(cx, |editor, window, cx| editor.redo(&Redo, window, cx))
+        .unwrap();
+    expected.redo_group();
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        change_history_line_states(buffer_id, cx),
+        Some(expected_line_states(&expected, &buffer, cx))
+    );
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(0..1, ChangeState::Saved)]
+    );
+
+    editor
+        .update(cx, |editor, window, cx| editor.redo(&Redo, window, cx))
+        .unwrap();
+    expected.redo_group();
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        change_history_line_states(buffer_id, cx),
+        Some(expected_line_states(&expected, &buffer, cx))
+    );
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(0..1, ChangeState::Saved), (1..2, ChangeState::Modified)]
+    );
+}
+
+#[gpui::test]
+async fn test_change_history_marks_type_then_delete_leaves_mark(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({})).await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory));
+
+    let buffer = cx.new(|cx| language::Buffer::local("one\ntwo\n", cx));
+    let editor = add_scratch_editor(cx, project, buffer.clone());
+    cx.run_until_parked();
+
+    editor
+        .update(cx, |editor, window, cx| editor.insert("X", window, cx))
+        .unwrap();
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(0..1, ChangeState::Modified)]
+    );
+
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(0..1, "")], None, cx);
+    });
+    advance_local_change_debounce(cx);
+
+    // Every edit counts, even one that takes back the text it typed.
+    assert_eq!(
+        editor
+            .update(cx, |editor, _window, cx| editor.text(cx))
+            .unwrap(),
+        "one\ntwo\n"
+    );
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(0..1, ChangeState::Modified)]
+    );
+}
+
+#[gpui::test]
+async fn test_change_history_marks_reload_clears(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "file": "one\ntwo\nthree\n",
+        }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory));
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/root/file"), cx)
+        })
+        .await
+        .unwrap();
+    let buffer_id = cx.read(|cx| buffer.read(cx).remote_id());
+    let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
+    let editor = cx.add_window(|window, cx| {
+        build_editor_with_project(project.clone(), multibuffer, window, cx)
+    });
+    cx.run_until_parked();
+
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(4..7, "TWO")], None, cx);
+    });
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(1..2, ChangeState::Modified)]
+    );
+
+    fs.write(path!("/root/file").as_ref(), b"one\nTWO\nthree\n")
+        .await
+        .unwrap();
+    buffer
+        .update(cx, |buffer, cx| buffer.reload(cx))
+        .await
+        .expect("buffer reload was canceled");
+    cx.run_until_parked();
+    advance_local_change_debounce(cx);
+
+    assert!(change_history_marks_is_alive(buffer_id, cx));
+    assert_eq!(change_history_hunks(&editor, cx), Vec::new());
+    assert_eq!(
+        change_history_line_states(buffer_id, cx),
+        Some(vec![
+            ChangeState::Original,
+            ChangeState::Original,
+            ChangeState::Original,
+            ChangeState::Original
+        ])
+    );
+}
+
+#[gpui::test]
+async fn test_change_history_marks_restored_dirty_buffer_starts_clean(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "file": "one\ntwo\n",
+        }),
+    )
+    .await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory));
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/root/file"), cx)
+        })
+        .await
+        .unwrap();
+    let buffer_id = cx.read(|cx| buffer.read(cx).remote_id());
+    // Restored unsaved contents are the starting point, not marks.
+    buffer.update(cx, |buffer, cx| buffer.set_text("one\nTWO\n", cx));
+
+    let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
+    let editor = cx.add_window(|window, cx| {
+        build_editor_with_project(project.clone(), multibuffer, window, cx)
+    });
+    cx.run_until_parked();
+    advance_local_change_debounce(cx);
+
+    assert!(buffer.read_with(cx, |buffer, _| buffer.is_dirty()));
+    assert!(change_history_marks_is_alive(buffer_id, cx));
+    assert_eq!(change_history_hunks(&editor, cx), Vec::new());
+
+    // Edits from then on are tracked as usual.
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(4..7, "two")], None, cx);
+    });
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(1..2, ChangeState::Modified)]
+    );
+}
+
+#[gpui::test]
+async fn test_change_history_marks_shared_between_editors(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({})).await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory));
+
+    let buffer = cx.new(|cx| language::Buffer::local("one\ntwo\n", cx));
+    let buffer_id = cx.read(|cx| buffer.read(cx).remote_id());
+    let first_editor = add_scratch_editor(cx, project.clone(), buffer.clone());
+    cx.run_until_parked();
+
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(4..7, "TWO")], None, cx);
+    });
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        change_history_hunks(&first_editor, cx),
+        vec![(1..2, ChangeState::Modified)]
+    );
+
+    // A second pane shares the history rather than resetting its baseline.
+    let second_editor = add_scratch_editor(cx, project, buffer);
+    cx.run_until_parked();
+    assert_eq!(
+        change_history_hunks(&second_editor, cx),
+        vec![(1..2, ChangeState::Modified)]
+    );
+
+    // The history lives until the last editor showing the buffer is gone.
+    cx.update_window(first_editor.into(), |_, window, _| window.remove_window())
+        .unwrap();
+    cx.update_window(second_editor.into(), |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert!(!change_history_marks_is_alive(buffer_id, cx));
+}
+
+#[gpui::test]
+async fn test_change_history_marks_released_when_buffer_removed(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({})).await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory));
+
+    let buffer = cx.new(|cx| language::Buffer::local("one\ntwo\n", cx));
+    let buffer_id = cx.read(|cx| buffer.read(cx).remote_id());
+    let multibuffer = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::new(ReadWrite);
+        multibuffer.set_excerpts_for_path(
+            PathKey::for_buffer(&buffer, cx),
+            buffer.clone(),
+            [Point::new(0, 0)..Point::new(1, 0)],
+            0,
+            cx,
+        );
+        multibuffer
+    });
+    let editor = cx.add_window(|window, cx| {
+        build_editor_with_project(project, multibuffer.clone(), window, cx)
+    });
+    cx.run_until_parked();
+    assert!(change_history_marks_is_alive(buffer_id, cx));
+
+    // Excerpts show the marks of the buffer they show, below the excerpt's
+    // two row buffer header.
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "X")], None, cx);
+    });
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(2..3, ChangeState::Modified)]
+    );
+
+    multibuffer.update(cx, |multibuffer, cx| {
+        multibuffer.remove_excerpts_for_buffer(buffer_id, cx)
+    });
+    cx.run_until_parked();
+    assert!(!change_history_marks_is_alive(buffer_id, cx));
+}
+
+#[gpui::test]
+async fn test_change_history_marks_uses_git_for_tracked_file(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            ".git": {},
+            "file": "ONE\n",
+        }),
+    )
+    .await;
+    fs.set_head_for_repo(
+        path!("/root/.git").as_ref(),
+        &[("file", "one\n".to_string())],
+        "deadbeef",
+    );
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory));
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/root/file"), cx)
+        })
+        .await
+        .unwrap();
+    let buffer_id = cx.read(|cx| buffer.read(cx).remote_id());
+    let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
+    let editor = cx.add_window(|window, cx| {
+        build_editor_with_project(project.clone(), multibuffer, window, cx)
+    });
+    cx.run_until_parked();
+
+    // Files in a repository keep their git diff marks.
+    assert!(!change_history_marks_is_alive(buffer_id, cx));
+    assert_eq!(change_history_hunks(&editor, cx), Vec::new());
+    assert_eq!(display_diff_for_buffer(&editor, cx), Some(1));
+}
+
+#[gpui::test]
+async fn test_change_history_marks_setting_toggle_swaps_mechanisms(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({})).await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFiles));
+
+    let buffer = cx.new(|cx| language::Buffer::local("one\ntwo\nthree\n", cx));
+    let buffer_id = cx.read(|cx| buffer.read(cx).remote_id());
+    let editor = add_scratch_editor(cx, project, buffer.clone());
+    cx.run_until_parked();
+    assert!(local_change_diff_is_alive(buffer_id, cx));
+    assert!(!change_history_marks_is_alive(buffer_id, cx));
+
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory));
+    cx.run_until_parked();
+    assert!(!local_change_diff_is_alive(buffer_id, cx));
+    assert!(change_history_marks_is_alive(buffer_id, cx));
+    assert_eq!(display_diff_for_buffer(&editor, cx), None);
+
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(4..7, "TWO")], None, cx);
+    });
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(1..2, ChangeState::Modified)]
+    );
+
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::TrackedFiles));
+    cx.run_until_parked();
+    assert!(!change_history_marks_is_alive(buffer_id, cx));
+    assert_eq!(change_history_hunks(&editor, cx), Vec::new());
+    assert_eq!(display_diff_for_buffer(&editor, cx), None);
+
+    // Switching back starts a new history from the buffer's current text.
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory));
+    cx.run_until_parked();
+    assert!(change_history_marks_is_alive(buffer_id, cx));
+    assert_eq!(change_history_hunks(&editor, cx), Vec::new());
+
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(8..13, "THREE")], None, cx);
+    });
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(2..3, ChangeState::Modified)]
+    );
+
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::Hide));
+    cx.run_until_parked();
+    assert!(!change_history_marks_is_alive(buffer_id, cx));
+    assert_eq!(change_history_hunks(&editor, cx), Vec::new());
+}
+
+#[gpui::test]
+async fn test_change_history_marks_saved_outside_git_keeps_history(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "repo": {
+                ".git": {},
+            },
+        }),
+    )
+    .await;
+    fs.set_head_for_repo(path!("/root/repo/.git").as_ref(), &[], "deadbeef");
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory));
+
+    let buffer = project
+        .update(cx, |project, cx| project.create_buffer(None, false, cx))
+        .await
+        .unwrap();
+    let buffer_id = cx.read(|cx| buffer.read(cx).remote_id());
+    let editor = add_scratch_editor(cx, project.clone(), buffer.clone());
+    cx.run_until_parked();
+
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "one\n")], None, cx);
+    });
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(0..1, ChangeState::Modified)]
+    );
+
+    let worktree_id = project.update(cx, |project, cx| {
+        project.worktrees(cx).next().unwrap().read(cx).id()
+    });
+    project
+        .update(cx, |project, cx| {
+            project.save_buffer_as(
+                buffer.clone(),
+                ProjectPath {
+                    worktree_id,
+                    path: rel_path("outside.txt").into(),
+                },
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    advance_local_change_debounce(cx);
+
+    // The history carries over, and saving turns the marks green.
+    assert!(change_history_marks_is_alive(buffer_id, cx));
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(0..1, ChangeState::Saved)]
+    );
+}
+
+#[gpui::test]
+async fn test_change_history_marks_saved_into_repo_switches_to_git(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "repo": {
+                ".git": {},
+            },
+        }),
+    )
+    .await;
+    fs.set_head_for_repo(path!("/root/repo/.git").as_ref(), &[], "deadbeef");
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory));
+
+    let buffer = project
+        .update(cx, |project, cx| project.create_buffer(None, false, cx))
+        .await
+        .unwrap();
+    let buffer_id = cx.read(|cx| buffer.read(cx).remote_id());
+    let editor = add_scratch_editor(cx, project.clone(), buffer.clone());
+    cx.run_until_parked();
+    assert!(change_history_marks_is_alive(buffer_id, cx));
+
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "one\ntwo\n")], None, cx);
+    });
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(0..2, ChangeState::Modified)]
+    );
+
+    let worktree_id = project.update(cx, |project, cx| {
+        project.worktrees(cx).next().unwrap().read(cx).id()
+    });
+    project
+        .update(cx, |project, cx| {
+            project.save_buffer_as(
+                buffer.clone(),
+                ProjectPath {
+                    worktree_id,
+                    path: rel_path("repo/new.txt").into(),
+                },
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    advance_local_change_debounce(cx);
+
+    assert!(!change_history_marks_is_alive(buffer_id, cx));
+    assert_eq!(change_history_hunks(&editor, cx), Vec::new());
+    assert!(display_diff_for_buffer(&editor, cx).is_some());
+}
+
+#[gpui::test]
+async fn test_change_history_marks_saved_out_of_repo_gets_history(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "repo": {
+                ".git": {},
+                "file": "one\ntwo\n",
+            },
+        }),
+    )
+    .await;
+    fs.set_head_for_repo(
+        path!("/root/repo/.git").as_ref(),
+        &[("file", "one\ntwo\n".to_string())],
+        "deadbeef",
+    );
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory));
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/root/repo/file"), cx)
+        })
+        .await
+        .unwrap();
+    let buffer_id = cx.read(|cx| buffer.read(cx).remote_id());
+    let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
+    let editor = cx.add_window(|window, cx| {
+        build_editor_with_project(project.clone(), multibuffer, window, cx)
+    });
+    cx.run_until_parked();
+    assert!(!change_history_marks_is_alive(buffer_id, cx));
+    assert_eq!(display_diff_for_buffer(&editor, cx), Some(0));
+
+    let worktree_id = project.update(cx, |project, cx| {
+        project.worktrees(cx).next().unwrap().read(cx).id()
+    });
+    project
+        .update(cx, |project, cx| {
+            project.save_buffer_as(
+                buffer.clone(),
+                ProjectPath {
+                    worktree_id,
+                    path: rel_path("outside.txt").into(),
+                },
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    advance_local_change_debounce(cx);
+    assert!(change_history_marks_is_alive(buffer_id, cx));
+    assert_eq!(display_diff_for_buffer(&editor, cx), None);
+    // The history starts from the buffer's text when it moved.
+    assert_eq!(change_history_hunks(&editor, cx), Vec::new());
+
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(4..7, "TWO")], None, cx);
+    });
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(1..2, ChangeState::Modified)]
+    );
+}
+
+#[gpui::test]
+async fn test_change_history_marks_go_to_hunk(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({})).await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory));
+
+    let buffer = cx.new(|cx| language::Buffer::local("one\ntwo\nthree\nfour\n", cx));
+    let editor = add_scratch_editor(cx, project, buffer.clone());
+    cx.run_until_parked();
+
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "X"), (8..8, "Y")], None, cx);
+    });
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(0..1, ChangeState::Modified), (2..3, ChangeState::Modified)]
+    );
+
+    // The cursor starts in the first block, so the next mark is the second one.
+    editor
+        .update(cx, |editor, window, cx| {
+            editor.go_to_next_hunk(&GoToHunk, window, cx)
+        })
+        .unwrap();
+    assert_eq!(selection_row(&editor, cx), 2);
+
+    // Wrapping around at the end of the buffer.
+    editor
+        .update(cx, |editor, window, cx| {
+            editor.go_to_next_hunk(&GoToHunk, window, cx)
+        })
+        .unwrap();
+    assert_eq!(selection_row(&editor, cx), 0);
+
+    // Wrapping around at the top of the buffer.
+    editor
+        .update(cx, |editor, window, cx| {
+            editor.go_to_prev_hunk(&GoToPreviousHunk, window, cx)
+        })
+        .unwrap();
+    assert_eq!(selection_row(&editor, cx), 2);
+
+    editor
+        .update(cx, |editor, window, cx| {
+            editor.go_to_prev_hunk(&GoToPreviousHunk, window, cx)
+        })
+        .unwrap();
+    assert_eq!(selection_row(&editor, cx), 0);
+
+    // Hunk-only actions have no hunks to act on, so they leave the text alone.
+    editor
+        .update(cx, |editor, window, cx| {
+            editor.select_all(&SelectAll, window, cx);
+            editor.git_restore(&Default::default(), window, cx);
+            editor.toggle_selected_diff_hunks(&ToggleSelectedDiffHunks, window, cx);
+        })
+        .unwrap();
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        editor
+            .update(cx, |editor, _window, cx| editor.text(cx))
+            .unwrap(),
+        "Xone\ntwo\nYthree\nfour\n"
+    );
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(0..1, ChangeState::Modified), (2..3, ChangeState::Modified)]
+    );
+}
+
+#[gpui::test]
+async fn test_change_history_marks_empty_last_line(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({})).await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory));
+
+    let buffer = cx.new(|cx| language::Buffer::local("one\ntwo\n", cx));
+    let buffer_id = cx.read(|cx| buffer.read(cx).remote_id());
+    let editor = add_scratch_editor(cx, project, buffer.clone());
+    cx.run_until_parked();
+
+    // Typing on the empty last line and deleting it again leaves a mark there.
+    buffer.update(cx, |buffer, cx| buffer.edit([(8..8, "a")], None, cx));
+    cx.run_until_parked();
+    buffer.update(cx, |buffer, cx| buffer.edit([(8..9, "")], None, cx));
+    advance_local_change_debounce(cx);
+    let states = change_history_line_states(buffer_id, cx).unwrap();
+    assert_eq!(states.len(), 3);
+    assert_ne!(states[2], ChangeState::Original);
+    assert_eq!(change_history_hunks(&editor, cx), vec![(2..3, states[2])]);
+
+    // A run that reaches the empty last line covers it too.
+    buffer.update(cx, |buffer, cx| buffer.edit([(4..7, "TWO")], None, cx));
+    advance_local_change_debounce(cx);
+    let states = change_history_line_states(buffer_id, cx).unwrap();
+    assert_eq!(states[1], states[2]);
+    assert_eq!(change_history_hunks(&editor, cx), vec![(1..3, states[1])]);
+}
+
+#[gpui::test]
+async fn test_change_history_marks_undo_of_grouped_transaction(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({})).await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory));
+
+    let buffer = cx.new(|cx| {
+        let mut buffer = language::Buffer::local("hello\n", cx);
+        buffer.set_group_interval(Duration::from_secs(60));
+        buffer
+    });
+    let buffer_id = cx.read(|cx| buffer.read(cx).remote_id());
+    let _editor = add_scratch_editor(cx, project, buffer.clone());
+    cx.run_until_parked();
+
+    // Three edits close together are one transaction in Zed's undo history,
+    // and the middle one passes through the text the undo returns to.
+    let mut expected = ChangeHistoryDocument::new("hello\n".len());
+    for (range, text) in [(0..0, "a"), (0..1, ""), (0..0, "b")] {
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(range.clone(), text)], None, cx)
+        });
+        cx.run_until_parked();
+        expected.apply_content_changes(&[ContentChange {
+            offset: range.start,
+            delete_length: range.len(),
+            insert_length: text.len(),
+        }]);
+    }
+
+    buffer.update(cx, |buffer, cx| buffer.undo(cx));
+    advance_local_change_debounce(cx);
+    assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), "hello\n");
+    assert!(buffer.read_with(cx, |buffer, _| buffer.peek_undo_stack().is_none()));
+    // The whole transaction is taken back, not just its last edit.
+    while expected.undo_group() {}
+    assert_eq!(
+        change_history_line_states(buffer_id, cx),
+        Some(expected_line_states(&expected, &buffer, cx))
+    );
+
+    buffer.update(cx, |buffer, cx| buffer.redo(cx));
+    advance_local_change_debounce(cx);
+    while expected.redo_group() {}
+    assert_eq!(
+        change_history_line_states(buffer_id, cx),
+        Some(expected_line_states(&expected, &buffer, cx))
+    );
+}
+
+#[gpui::test]
+async fn test_change_history_marks_undo_and_edit_in_one_update(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({})).await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory));
+
+    let buffer = cx.new(|cx| language::Buffer::local("one\ntwo\nthree\n", cx));
+    let buffer_id = cx.read(|cx| buffer.read(cx).remote_id());
+    let editor = add_scratch_editor(cx, project, buffer.clone());
+    cx.run_until_parked();
+
+    buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "X")], None, cx));
+    advance_local_change_debounce(cx);
+
+    // The events of both arrive together, after both happened. The marks
+    // still follow the text.
+    buffer.update(cx, |buffer, cx| {
+        buffer.undo(cx);
+        buffer.edit([(8..13, "THREE")], None, cx);
+    });
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        buffer.read_with(cx, |buffer, _| buffer.text()),
+        "one\ntwo\nTHREE\n"
+    );
+    let states = change_history_line_states(buffer_id, cx).unwrap();
+    assert_eq!(states.len(), 4);
+    assert_eq!(states[2], ChangeState::Modified);
+    assert_eq!(states[3], ChangeState::Original);
+
+    // A later ordinary edit is still mirrored exactly.
+    buffer.update(cx, |buffer, cx| buffer.edit([(13..13, "!")], None, cx));
+    advance_local_change_debounce(cx);
+    let states = change_history_line_states(buffer_id, cx).unwrap();
+    assert_eq!(states.len(), 4);
+    assert_eq!(states[2], ChangeState::Modified);
+    assert!(
+        change_history_hunks(&editor, cx)
+            .iter()
+            .any(|(rows, state)| rows.contains(&2) && *state == ChangeState::Modified)
+    );
+}
+
+#[gpui::test]
+async fn test_change_history_marks_reload_with_conflict_keeps_history(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "file": "one\ntwo\nthree\n",
+        }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory));
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/root/file"), cx)
+        })
+        .await
+        .unwrap();
+    let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
+    let editor = cx.add_window(|window, cx| {
+        build_editor_with_project(project.clone(), multibuffer, window, cx)
+    });
+    cx.run_until_parked();
+
+    buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "X")], None, cx));
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(0..1, ChangeState::Modified)]
+    );
+
+    // A reload that finds edits made while it read the file keeps the buffer
+    // as it is and reports a reload at the version it started from, which
+    // leaves the buffer dirty. The history isn't cleared then.
+    buffer.update(cx, |buffer, cx| {
+        let started_at = buffer.saved_version().clone();
+        let line_ending = buffer.line_ending();
+        buffer.edit([(9..9, "Y")], None, cx);
+        buffer.did_reload(started_at, line_ending, None, cx);
+    });
+    advance_local_change_debounce(cx);
+    assert!(buffer.read_with(cx, |buffer, _| buffer.is_dirty()));
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(0..1, ChangeState::Modified), (2..3, ChangeState::Modified)]
+    );
+
+    // A reload that replaced the text clears it.
+    fs.save(
+        path!("/root/file").as_ref(),
+        &"ONE\ntwo\nthree\n".into(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    buffer
+        .update(cx, |buffer, cx| buffer.reload(cx))
+        .await
+        .unwrap();
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        buffer.read_with(cx, |buffer, _| buffer.text()),
+        "ONE\ntwo\nthree\n"
+    );
+    assert_eq!(change_history_hunks(&editor, cx), Vec::new());
+}
+
+#[gpui::test]
+async fn test_change_history_marks_edit_during_save_stays_unsaved(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "file": "one\ntwo\nthree\n",
+        }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory));
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/root/file"), cx)
+        })
+        .await
+        .unwrap();
+    let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
+    let editor = cx.add_window(|window, cx| {
+        build_editor_with_project(project.clone(), multibuffer, window, cx)
+    });
+    cx.run_until_parked();
+
+    buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "X")], None, cx));
+    cx.run_until_parked();
+
+    // The save writes the first edit; the second one is made before it
+    // finishes and isn't on disk.
+    let save = project.update(cx, |project, cx| project.save_buffer(buffer.clone(), cx));
+    buffer.update(cx, |buffer, cx| buffer.edit([(9..9, "Y")], None, cx));
+    save.await.unwrap();
+    advance_local_change_debounce(cx);
+    assert!(buffer.read_with(cx, |buffer, _| buffer.is_dirty()));
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(0..1, ChangeState::Saved), (2..3, ChangeState::Modified)]
+    );
+
+    // Undoing the unsaved edit returns to the save point.
+    buffer.update(cx, |buffer, cx| buffer.undo(cx));
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        buffer.read_with(cx, |buffer, _| buffer.text()),
+        "Xone\ntwo\nthree\n"
+    );
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(0..1, ChangeState::Saved)]
+    );
+}
+
+/// Opens `/root/file` with "one\ntwo\nthree\n" in an editor that tracks it with
+/// change history, with every edit its own transaction.
+async fn open_change_history_file(
+    cx: &mut TestAppContext,
+) -> (
+    Entity<Project>,
+    Entity<language::Buffer>,
+    WindowHandle<Editor>,
+) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "file": "one\ntwo\nthree\n",
+        }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory));
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/root/file"), cx)
+        })
+        .await
+        .unwrap();
+    buffer.update(cx, |buffer, _| buffer.set_group_interval(Duration::ZERO));
+    let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
+    let editor = cx.add_window(|window, cx| {
+        build_editor_with_project(project.clone(), multibuffer, window, cx)
+    });
+    cx.run_until_parked();
+    (project, buffer, editor)
+}
+
+/// Replaces `range` in both the buffer and the expected history.
+fn edit_both(
+    buffer: &Entity<language::Buffer>,
+    expected: &mut ChangeHistoryDocument,
+    range: Range<usize>,
+    text: &str,
+    cx: &mut TestAppContext,
+) {
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(range.clone(), text)], None, cx)
+    });
+    cx.run_until_parked();
+    expected.apply_content_changes(&[ContentChange {
+        offset: range.start,
+        delete_length: range.len(),
+        insert_length: text.len(),
+    }]);
+}
+
+#[gpui::test]
+async fn test_change_history_marks_undo_during_save_saves_written_text(cx: &mut TestAppContext) {
+    let (project, buffer, editor) = open_change_history_file(cx).await;
+    let buffer_id = cx.read(|cx| buffer.read(cx).remote_id());
+    let mut expected = ChangeHistoryDocument::new("one\ntwo\nthree\n".len());
+    edit_both(&buffer, &mut expected, 0..3, "ONE", cx);
+    edit_both(&buffer, &mut expected, 4..7, "TWO", cx);
+
+    // The save writes both edits; the second one is undone before it
+    // finishes. The save point goes where the written text is, so the undone
+    // line shows as reverted, as if the undo came after the save.
+    let save = project.update(cx, |project, cx| project.save_buffer(buffer.clone(), cx));
+    buffer.update(cx, |buffer, cx| buffer.undo(cx));
+    save.await.unwrap();
+    advance_local_change_debounce(cx);
+    expected.set_save_point();
+    expected.undo_group();
+    assert_eq!(
+        buffer.read_with(cx, |buffer, _| buffer.text()),
+        "ONE\ntwo\nthree\n"
+    );
+    assert_eq!(
+        change_history_line_states(buffer_id, cx),
+        Some(expected_line_states(&expected, &buffer, cx))
+    );
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![
+            (0..1, ChangeState::Saved),
+            (1..2, ChangeState::RevertedOriginal)
+        ]
+    );
+
+    // Redoing returns to the written text, which is saved.
+    buffer.update(cx, |buffer, cx| buffer.redo(cx));
+    advance_local_change_debounce(cx);
+    expected.redo_group();
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(0..2, ChangeState::Saved)]
+    );
+    assert_eq!(
+        change_history_line_states(buffer_id, cx),
+        Some(expected_line_states(&expected, &buffer, cx))
+    );
+}
+
+#[gpui::test]
+async fn test_change_history_marks_redo_during_save_stays_unsaved(cx: &mut TestAppContext) {
+    let (project, buffer, editor) = open_change_history_file(cx).await;
+    let buffer_id = cx.read(|cx| buffer.read(cx).remote_id());
+    let mut expected = ChangeHistoryDocument::new("one\ntwo\nthree\n".len());
+    edit_both(&buffer, &mut expected, 0..3, "ONE", cx);
+    edit_both(&buffer, &mut expected, 4..7, "TWO", cx);
+    buffer.update(cx, |buffer, cx| buffer.undo(cx));
+    cx.run_until_parked();
+    expected.undo_group();
+
+    // The save writes the text without the second edit, which is redone
+    // before the save finishes, so it stays unsaved.
+    let save = project.update(cx, |project, cx| project.save_buffer(buffer.clone(), cx));
+    buffer.update(cx, |buffer, cx| buffer.redo(cx));
+    save.await.unwrap();
+    advance_local_change_debounce(cx);
+    expected.set_save_point();
+    expected.redo_group();
+    assert_eq!(
+        change_history_line_states(buffer_id, cx),
+        Some(expected_line_states(&expected, &buffer, cx))
+    );
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(0..1, ChangeState::Saved), (1..2, ChangeState::Modified)]
+    );
+}
+
+#[gpui::test]
+async fn test_change_history_marks_save_of_replaced_redo_branch(cx: &mut TestAppContext) {
+    let (project, buffer, _editor) = open_change_history_file(cx).await;
+    let buffer_id = cx.read(|cx| buffer.read(cx).remote_id());
+    let mut expected = ChangeHistoryDocument::new("one\ntwo\nthree\n".len());
+    edit_both(&buffer, &mut expected, 0..3, "ONE", cx);
+    edit_both(&buffer, &mut expected, 4..7, "TWO", cx);
+
+    // The save writes "TWO", which is undone and replaced by an edit of the
+    // same length before the save finishes. The written text is no longer in
+    // the history, so no save point is set: not at the text before "TWO",
+    // whose changes have the same positions and lengths, and not at the
+    // current text, which wasn't written. The edits stay unsaved.
+    let save = project.update(cx, |project, cx| project.save_buffer(buffer.clone(), cx));
+    buffer.update(cx, |buffer, cx| buffer.undo(cx));
+    buffer.update(cx, |buffer, cx| buffer.edit([(4..7, "222")], None, cx));
+    expected.undo_group();
+    expected.apply_content_changes(&[ContentChange {
+        offset: 4,
+        delete_length: 3,
+        insert_length: 3,
+    }]);
+    save.await.unwrap();
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        change_history_line_states(buffer_id, cx),
+        Some(expected_line_states(&expected, &buffer, cx))
+    );
+    assert_eq!(
+        change_history_line_states(buffer_id, cx).unwrap()[..2],
+        [ChangeState::Modified, ChangeState::Modified]
+    );
+
+    buffer.update(cx, |buffer, cx| buffer.undo(cx));
+    advance_local_change_debounce(cx);
+    expected.undo_group();
+    assert_eq!(
+        change_history_line_states(buffer_id, cx),
+        Some(expected_line_states(&expected, &buffer, cx))
+    );
+}
+
+#[gpui::test]
+async fn test_change_history_marks_many_edits_during_save_stay_unsaved(cx: &mut TestAppContext) {
+    let (project, buffer, editor) = open_change_history_file(cx).await;
+    buffer.update(cx, |buffer, cx| buffer.edit([(0..3, "ONE")], None, cx));
+    cx.run_until_parked();
+
+    // More edits are made while the save is writing than the marks remember
+    // versions for, so the written version's position is gone when the save
+    // finishes. None of the edits after it may turn green.
+    let save = project.update(cx, |project, cx| project.save_buffer(buffer.clone(), cx));
+    for _ in 0..100 {
+        buffer.update(cx, |buffer, cx| buffer.edit([(8..8, "x")], None, cx));
+    }
+    save.await.unwrap();
+    advance_local_change_debounce(cx);
+    assert!(buffer.read_with(cx, |buffer, _| buffer.is_dirty()));
+    assert!(
+        change_history_hunks(&editor, cx)
+            .iter()
+            .any(|(rows, state)| rows.contains(&2) && *state == ChangeState::Modified)
+    );
+    assert!(
+        !change_history_hunks(&editor, cx)
+            .iter()
+            .any(|(rows, state)| rows.contains(&2) && *state == ChangeState::Saved)
+    );
+}
+
+#[gpui::test]
+async fn test_change_history_marks_undo_to_transaction_that_cancels_out(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({})).await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory));
+
+    let buffer = cx.new(|cx| {
+        let mut buffer = language::Buffer::local("hello\nworld\n", cx);
+        buffer.set_group_interval(Duration::ZERO);
+        buffer
+    });
+    let buffer_id = cx.read(|cx| buffer.read(cx).remote_id());
+    let editor = add_scratch_editor(cx, project, buffer.clone());
+    cx.run_until_parked();
+
+    let mut expected = ChangeHistoryDocument::new("hello\nworld\n".len());
+    edit_both(&buffer, &mut expected, 6..6, "W", cx);
+    edit_both(&buffer, &mut expected, 0..0, "X", cx);
+    let inserted_x = buffer.read_with(cx, |buffer, _| {
+        buffer.peek_undo_stack().unwrap().transaction_id()
+    });
+    edit_both(&buffer, &mut expected, 0..1, "", cx);
+    advance_local_change_debounce(cx);
+
+    // Undoing the last two transactions at once leaves the text as it was,
+    // so the buffer reports no edit; the marks still follow the undos.
+    buffer.update(cx, |buffer, cx| buffer.undo_to_transaction(inserted_x, cx));
+    advance_local_change_debounce(cx);
+    expected.undo_group();
+    expected.undo_group();
+    let states = expected_line_states(&expected, &buffer, cx);
+    assert_eq!(
+        change_history_line_states(buffer_id, cx),
+        Some(states.clone())
+    );
+    let mut expected_hunks: Vec<(Range<u32>, ChangeState)> = Vec::new();
+    for (row, state) in states.into_iter().enumerate() {
+        let row = row as u32;
+        if state == ChangeState::Original {
+            continue;
+        }
+        match expected_hunks.last_mut() {
+            Some((rows, last)) if rows.end == row && *last == state => rows.end = row + 1,
+            _ => expected_hunks.push((row..row + 1, state)),
+        }
+    }
+    assert_eq!(change_history_hunks(&editor, cx), expected_hunks);
+}
+
+#[gpui::test]
+async fn test_change_history_marks_undo_of_unmatched_no_op_transaction(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({})).await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory));
+
+    let buffer = cx.new(|cx| {
+        let mut buffer = language::Buffer::local("hello\nworld\n", cx);
+        buffer.set_group_interval(Duration::ZERO);
+        buffer
+    });
+    let editor = add_scratch_editor(cx, project, buffer.clone());
+    cx.run_until_parked();
+
+    // A transaction that inserts and deletes the same text changes nothing,
+    // so the history has no group for it, and undoing it changes nothing
+    // either: no edit event follows the undo. The marks of the edit before
+    // it are still calculated.
+    buffer.update(cx, |buffer, cx| buffer.edit([(0..5, "HELLO")], None, cx));
+    buffer.update(cx, |buffer, cx| {
+        buffer.start_transaction();
+        buffer.edit([(6..6, "x")], None, cx);
+        buffer.edit([(6..7, "")], None, cx);
+        buffer.end_transaction(cx);
+    });
+    buffer.update(cx, |buffer, cx| buffer.undo(cx));
+    advance_local_change_debounce(cx);
+    assert_eq!(
+        buffer.read_with(cx, |buffer, _| buffer.text()),
+        "HELLO\nworld\n"
+    );
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(0..1, ChangeState::Modified)]
+    );
+}
+
+#[gpui::test]
+async fn test_change_history_marks_attach_rechecks_setting(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({})).await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory));
+
+    // The setting changes before the deferred attach runs.
+    let buffer = cx.new(|cx| language::Buffer::local("one\ntwo\n", cx));
+    let buffer_id = cx.read(|cx| buffer.read(cx).remote_id());
+    let editor = add_scratch_editor(cx, project, buffer);
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFiles));
+    cx.run_until_parked();
+    assert!(!change_history_marks_is_alive(buffer_id, cx));
+    assert!(local_change_diff_is_alive(buffer_id, cx));
+    assert_eq!(display_diff_for_buffer(&editor, cx), Some(0));
+}
+
+#[gpui::test]
+async fn test_change_history_marks_in_excerpts(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({})).await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory));
+
+    let text = (0..10)
+        .map(|row| format!("line {row}\n"))
+        .collect::<String>();
+    let buffer = cx.new(|cx| language::Buffer::local(text, cx));
+    let multibuffer = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::new(ReadWrite);
+        multibuffer.set_excerpts_for_path(
+            PathKey::for_buffer(&buffer, cx),
+            buffer.clone(),
+            [
+                Point::new(1, 0)..Point::new(2, 6),
+                Point::new(7, 0)..Point::new(8, 6),
+            ],
+            0,
+            cx,
+        );
+        multibuffer
+    });
+    let editor = cx.add_window(|window, cx| {
+        build_editor_with_project(project, multibuffer.clone(), window, cx)
+    });
+    cx.run_until_parked();
+
+    // Rows 2 to 7 of the buffer are marked. Each excerpt shows only its own
+    // part of the run, and nothing is painted over the gap between them.
+    buffer.update(cx, |buffer, cx| {
+        let edits = (2..8)
+            .map(|row| {
+                let start = buffer.point_to_offset(Point::new(row, 0));
+                (start..start + 4, "x")
+            })
+            .collect::<Vec<_>>();
+        buffer.edit(edits, None, cx);
+    });
+    advance_local_change_debounce(cx);
+    let excerpt_rows = editor
+        .update(cx, |editor, window, cx| {
+            let snapshot = editor.snapshot(window, cx);
+            let buffer_snapshot = snapshot.buffer_snapshot();
+            let rows = editor
+                .change_history_display_ranges(&snapshot, cx)
+                .into_iter()
+                .map(|(rows, _)| rows)
+                .collect::<Vec<_>>();
+            let text_rows = rows
+                .iter()
+                .flat_map(|rows| rows.start.0..rows.end.0)
+                .map(|row| {
+                    let point = DisplayPoint::new(DisplayRow(row), 0).to_point(&snapshot);
+                    let len = buffer_snapshot.line_len(MultiBufferRow(point.row));
+                    buffer_snapshot
+                        .text_for_range(Point::new(point.row, 0)..Point::new(point.row, len))
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>();
+            (rows.len(), text_rows)
+        })
+        .unwrap();
+    assert_eq!(
+        excerpt_rows,
+        (2, vec!["x 2".to_string(), "x 7".to_string()])
+    );
+
+    // A folded buffer shows only its header, with no marks over it.
+    let buffer_id = cx.read(|cx| buffer.read(cx).remote_id());
+    editor
+        .update(cx, |editor, _window, cx| editor.fold_buffer(buffer_id, cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(change_history_hunks(&editor, cx), vec![]);
+}
+
+#[gpui::test]
+async fn test_change_history_marks_go_to_hunk_with_git_buffers(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/repo"),
+        json!({
+            ".git": {},
+            "tracked": "ONE\ntwo\n",
+        }),
+    )
+    .await;
+    fs.set_head_for_repo(
+        path!("/repo/.git").as_ref(),
+        &[("tracked", "one\ntwo\n".to_string())],
+        "deadbeef",
+    );
+    fs.insert_tree(path!("/plain"), json!({ "file": "one\ntwo\n" }))
+        .await;
+    let project = Project::test(fs, [path!("/repo").as_ref(), path!("/plain").as_ref()], cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory));
+
+    let tracked = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/repo/tracked"), cx)
+        })
+        .await
+        .unwrap();
+    let plain = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/plain/file"), cx)
+        })
+        .await
+        .unwrap();
+    let multibuffer = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::new(ReadWrite);
+        for buffer in [&tracked, &plain] {
+            multibuffer.set_excerpts_for_path(
+                PathKey::for_buffer(buffer, cx),
+                buffer.clone(),
+                [Point::new(0, 0)..Point::new(1, 3)],
+                0,
+                cx,
+            );
+        }
+        multibuffer
+    });
+    let editor = cx.add_window(|window, cx| {
+        build_editor_with_project(project.clone(), multibuffer, window, cx)
+    });
+    cx.run_until_parked();
+
+    plain.update(cx, |buffer, cx| buffer.edit([(4..7, "TWO")], None, cx));
+    advance_local_change_debounce(cx);
+
+    // Both the git hunk and the change history mark are visited, in order.
+    let (git_row, marked_row) = editor
+        .update(cx, |editor, window, cx| {
+            let snapshot = editor.snapshot(window, cx);
+            let git_row = snapshot
+                .buffer_snapshot()
+                .diff_hunks()
+                .next()
+                .map(|hunk| hunk.row_range.start.0);
+            let marked_row = editor
+                .change_history_display_ranges(&snapshot, cx)
+                .first()
+                .map(|(rows, _)| DisplayPoint::new(rows.start, 0).to_point(&snapshot).row);
+            (git_row, marked_row)
+        })
+        .unwrap();
+    let git_row = git_row.expect("the tracked file has a git hunk");
+    let marked_row = marked_row.expect("the plain file has a mark");
+    assert!(git_row < marked_row);
+
+    let mut visited = Vec::new();
+    for _ in 0..2 {
+        editor
+            .update(cx, |editor, window, cx| {
+                editor.go_to_next_hunk(&GoToHunk, window, cx)
+            })
+            .unwrap();
+        visited.push(selection_row(&editor, cx));
+    }
+    visited.sort();
+    assert_eq!(visited, vec![git_row, marked_row]);
+}
+
+#[gpui::test]
+async fn test_change_history_marks_respect_gutter_debounce(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({})).await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| {
+        set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory);
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.git.get_or_insert_default().gutter_debounce = Some(200);
+            });
+        });
+    });
+
+    let buffer = cx.new(|cx| language::Buffer::local("one\ntwo\nthree\n", cx));
+    let editor = add_scratch_editor(cx, project, buffer.clone());
+    cx.run_until_parked();
+
+    // The marks wait for the debounce.
+    buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "X")], None, cx));
+    cx.run_until_parked();
+    assert_eq!(change_history_hunks(&editor, cx), Vec::new());
+    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.run_until_parked();
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(0..1, ChangeState::Modified)]
+    );
+
+    // Continuous typing still updates them at least once a second.
+    for offset in 5..17 {
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(offset..offset, "y")], None, cx)
+        });
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        change_history_hunks(&editor, cx),
+        vec![(0..2, ChangeState::Modified)]
+    );
+}
+
+#[gpui::test]
+async fn test_change_history_marks_undo_of_typing_then_deleting_after_saves(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "file": "first line\nsecond line\nthird line\nfourth line\nfifth line\nsixth line\nseventh line\n",
+        }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+    cx.update(|cx| set_git_gutter_setting(cx, GitGutterSetting::AllFilesWithHistory));
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/root/file"), cx)
+        })
+        .await
+        .unwrap();
+    buffer.update(cx, |buffer, _| {
+        buffer.set_group_interval(Duration::from_secs(60))
+    });
+    let buffer_id = cx.read(|cx| buffer.read(cx).remote_id());
+    let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
+    let _editor = cx.add_window(|window, cx| {
+        build_editor_with_project(project.clone(), multibuffer, window, cx)
+    });
+    cx.run_until_parked();
+
+    let edit = |buffer: &Entity<language::Buffer>,
+                range: Range<usize>,
+                text: &str,
+                cx: &mut TestAppContext| {
+        buffer.update(cx, |buffer, cx| buffer.edit([(range, text)], None, cx));
+        cx.run_until_parked();
+    };
+    let finalize = |buffer: &Entity<language::Buffer>, cx: &mut TestAppContext| {
+        buffer.update(cx, |buffer, _| {
+            buffer.finalize_last_transaction();
+        });
+    };
+    let save = async |cx: &mut TestAppContext| {
+        project
+            .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+    };
+
+    // The same steps as Scintilla's harness script: "Z" on line 6, then " X"
+    // typed and backspaced on line 5 as one transaction, save, " C" on
+    // line 4, save, undo twice, "D" on line 7.
+    edit(&buffer, 67..67, " Z", cx);
+    finalize(&buffer, cx);
+    edit(&buffer, 56..56, " ", cx);
+    edit(&buffer, 57..57, "X", cx);
+    edit(&buffer, 57..58, "", cx);
+    edit(&buffer, 56..57, "", cx);
+    finalize(&buffer, cx);
+    save(cx).await;
+    edit(&buffer, 45..45, " C", cx);
+    finalize(&buffer, cx);
+    save(cx).await;
+    buffer.update(cx, |buffer, cx| buffer.undo(cx));
+    cx.run_until_parked();
+    buffer.update(cx, |buffer, cx| buffer.undo(cx));
+    cx.run_until_parked();
+    edit(&buffer, 82..82, " D", cx);
+    advance_local_change_debounce(cx);
+
+    assert_eq!(
+        buffer.read_with(cx, |buffer, _| buffer.text()),
+        "first line\nsecond line\nthird line\nfourth line\nfifth line\nsixth line Z\nseventh line D\n"
+    );
+    // Scintilla's harness gives "00011230" for these steps.
+    use ChangeState::*;
+    assert_eq!(
+        change_history_line_states(buffer_id, cx),
+        Some(vec![
+            Original,
+            Original,
+            Original,
+            RevertedOriginal,
+            RevertedOriginal,
+            Saved,
+            Modified,
+            Original
+        ])
+    );
 }

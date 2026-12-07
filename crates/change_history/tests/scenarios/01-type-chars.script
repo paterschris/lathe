@@ -1,0 +1,8 @@
+# typing marks the edited lines as modified
+I 0 one\ntwo\nthree
+M
+I 4 X
+M
+I 9 Y
+M
+T

@@ -1,0 +1,19 @@
+# several save / edit / undo cycles
+I 0 aa\nbb\ncc
+S
+I 1 X
+I 4 Y
+M
+S
+M
+U
+M
+I 7 Z
+M
+S
+M
+U 2
+M
+R 2
+M
+T

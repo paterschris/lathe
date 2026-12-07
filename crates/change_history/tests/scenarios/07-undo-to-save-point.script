@@ -1,0 +1,9 @@
+# undoing back to the save point removes the post-save marks
+I 0 abc\ndef\nghi
+S
+M
+I 4 X
+M
+U
+M
+T

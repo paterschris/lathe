@@ -1,0 +1,9 @@
+# a typed then removed character leaves the line modified (deletion point)
+I 0 hello\nworld
+S
+M
+I 5 X
+M
+D 5 1
+M
+T

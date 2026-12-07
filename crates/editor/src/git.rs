@@ -8,6 +8,16 @@ use ::git::{
 use buffer_diff::{BufferDiff, DiffHunkStatus, DiffHunkStatusKind};
 use project::git_store::Repository;
 
+/// How files outside a git repository get their change marks when
+/// `git.git_gutter` asks for all files.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalMarks {
+    /// Compare against the text of the last save or reload (`all_files`).
+    AgainstLastSave,
+    /// Follow edits with Notepad++'s change history (`all_files_with_history`).
+    ChangeHistory,
+}
+
 #[derive(Clone)]
 struct ResolvedDiffHunk {
     buffer_range: Range<text::Anchor>,
@@ -356,6 +366,14 @@ impl Editor {
             self.load_diff_task.take();
             for buffer_id in self.local_change_diffs.keys().copied().collect::<Vec<_>>() {
                 self.remove_local_change_diff(buffer_id, cx);
+            }
+            for buffer_id in self
+                .change_history_marks
+                .keys()
+                .copied()
+                .collect::<Vec<_>>()
+            {
+                self.remove_change_history_marks(buffer_id, cx);
             }
         } else if had_renderer && !has_renderer {
             self.buffer.update(cx, |buffer, cx| {
@@ -980,6 +998,11 @@ impl Editor {
     ) {
         let snapshot = self.snapshot(window, cx);
         let selection = self.selections.newest::<Point>(&self.display_snapshot(cx));
+        if self.go_to_change_history_block(&snapshot, selection.head(), Direction::Next, window, cx)
+        {
+            return;
+        }
+
         self.go_to_hunk_before_or_after_position(
             &snapshot,
             selection.head(),
@@ -988,6 +1011,51 @@ impl Editor {
             window,
             cx,
         );
+    }
+
+    /// Jumps to the next or previous block of lines marked by the change
+    /// history, skipping the block the cursor is in and wrapping around at the
+    /// ends, as Notepad++ does. Returns false if no buffer here uses change
+    /// history marks, so the diff hunks are navigated instead.
+    fn go_to_change_history_block(
+        &mut self,
+        snapshot: &EditorSnapshot,
+        position: Point,
+        direction: Direction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(blocks) = self
+            .change_history_block_rows(snapshot, cx)
+            .filter(|blocks| !blocks.is_empty())
+        else {
+            return false;
+        };
+
+        let row = match direction {
+            Direction::Next => blocks
+                .iter()
+                .find(|block| block.start.0 > position.row)
+                .or_else(|| blocks.first()),
+            Direction::Prev => blocks
+                .iter()
+                .rev()
+                .find(|block| block.end.0 <= position.row)
+                .or_else(|| blocks.last()),
+        };
+        let Some(row) = row.map(|block| block.start.0) else {
+            return true;
+        };
+
+        let destination = Point::new(row, 0);
+        self.unfold_ranges(&[destination..destination], false, false, cx);
+        self.change_selections(
+            SelectionEffects::scroll(Autoscroll::center()),
+            window,
+            cx,
+            |s| s.select_ranges([destination..destination]),
+        );
+        true
     }
 
     pub(super) fn collapse_all_diff_hunks(
@@ -2137,6 +2205,10 @@ impl Editor {
     ) {
         let snapshot = self.snapshot(window, cx);
         let selection = self.selections.newest::<Point>(&snapshot.display_snapshot);
+        if self.go_to_change_history_block(&snapshot, selection.head(), Direction::Prev, window, cx)
+        {
+            return;
+        }
         self.go_to_hunk_before_or_after_position(
             &snapshot,
             selection.head(),
@@ -3307,13 +3379,22 @@ impl Editor {
         buffers: impl IntoIterator<Item = Entity<Buffer>>,
         cx: &mut Context<Self>,
     ) -> Task<()> {
-        let show_changes_for_all_files = matches!(
-            ProjectSettings::get_global(cx).git.git_gutter,
-            GitGutterSetting::AllFiles
-        ) && project.read(cx).is_local();
+        let git_gutter_setting = ProjectSettings::get_global(cx).git.git_gutter;
+        let local_marks = if project.read(cx).is_local() {
+            match git_gutter_setting {
+                GitGutterSetting::AllFiles => Some(LocalMarks::AgainstLastSave),
+                GitGutterSetting::AllFilesWithHistory => Some(LocalMarks::ChangeHistory),
+                GitGutterSetting::TrackedFiles | GitGutterSetting::Hide => None,
+            }
+        } else {
+            None
+        };
         let mut tasks = Vec::new();
         let mut local_change_buffers = Vec::new();
+        let mut change_history_buffers = Vec::new();
         let mut remove_local_diffs = Vec::new();
+        let mut remove_change_histories = Vec::new();
+        let mut change_history_task = Task::ready(());
         project.update(cx, |project, cx| {
             let git_store = project.git_store().clone();
             git_store.update(cx, |git_store, cx| {
@@ -3322,12 +3403,22 @@ impl Editor {
                     let is_in_repository = git_store
                         .repository_and_path_for_buffer_id(buffer_id, cx)
                         .is_some();
-                    if show_changes_for_all_files && !is_in_repository {
-                        local_change_buffers.push(buffer);
+                    if let (Some(marks), false) = (local_marks, is_in_repository) {
+                        match marks {
+                            LocalMarks::AgainstLastSave => {
+                                remove_change_histories.push(buffer_id);
+                                local_change_buffers.push(buffer);
+                            }
+                            LocalMarks::ChangeHistory => {
+                                remove_local_diffs.push(buffer_id);
+                                change_history_buffers.push(buffer);
+                            }
+                        }
                         continue;
                     }
 
                     remove_local_diffs.push(buffer_id);
+                    remove_change_histories.push(buffer_id);
                     if project::File::from_dyn(buffer.read(cx).file()).is_some() {
                         tasks.push(git_store.open_display_diff(buffer, cx));
                     }
@@ -3339,6 +3430,22 @@ impl Editor {
             self.remove_local_change_diff(buffer_id, cx);
         }
 
+        for buffer_id in remove_change_histories {
+            self.remove_change_history_marks(buffer_id, cx);
+        }
+
+        if !change_history_buffers.is_empty() {
+            change_history_task = cx.spawn(async move |editor, cx| {
+                editor
+                    .update(cx, |editor, cx| {
+                        for buffer in change_history_buffers {
+                            editor.attach_change_history_marks(buffer, cx);
+                        }
+                    })
+                    .log_err();
+            });
+        }
+
         let editor = cx.entity();
         let buffer = self.buffer.clone();
         let local_change_task = if local_change_buffers.is_empty() {
@@ -3347,23 +3454,39 @@ impl Editor {
             self.update_local_change_diffs(local_change_buffers, cx)
         };
         cx.spawn(async move |_, cx| {
-            let (diffs, ()) = future::join(future::join_all(tasks), local_change_task).await;
+            let ((diffs, ()), ()) = future::join(
+                future::join(future::join_all(tasks), local_change_task),
+                change_history_task,
+            )
+            .await;
             if editor.read_with(cx, |editor, _cx| editor.diff_hunk_renderer.is_some()) {
                 return;
             }
 
             // A buffer can leave its repository while its git diff is loading;
-            // the local diff attached since then must not be replaced.
-            let local_buffer_ids = editor.read_with(cx, |editor, _cx| {
-                editor
-                    .local_change_diffs
-                    .keys()
-                    .copied()
-                    .collect::<HashSet<_>>()
-            });
+            // the local diff or change history attached since then must not be
+            // replaced.
+            let (local_buffer_ids, change_history_buffer_ids) =
+                editor.read_with(cx, |editor, _cx| {
+                    (
+                        editor
+                            .local_change_diffs
+                            .keys()
+                            .copied()
+                            .collect::<HashSet<_>>(),
+                        editor
+                            .change_history_marks
+                            .keys()
+                            .copied()
+                            .collect::<HashSet<_>>(),
+                    )
+                });
             buffer.update(cx, |buffer, cx| {
                 for diff in diffs.into_iter().flatten() {
-                    if !local_buffer_ids.contains(&diff.read(cx).buffer_id) {
+                    let buffer_id = diff.read(cx).buffer_id;
+                    if !local_buffer_ids.contains(&buffer_id)
+                        && !change_history_buffer_ids.contains(&buffer_id)
+                    {
                         buffer.add_diff(diff, cx);
                     }
                 }

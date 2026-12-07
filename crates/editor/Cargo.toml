@@ -46,6 +46,7 @@ convert_case.workspace = true
 dap.workspace = true
 db.workspace = true
 buffer_diff.workspace = true
+change_history.workspace = true
 emojis.workspace = true
 feature_flags.workspace = true
 file_icons.workspace = true
