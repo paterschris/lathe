@@ -1838,31 +1838,36 @@ impl MergeEditorView {
                 else {
                     return;
                 };
-                let text = |range: &Range<Anchor>| -> String {
-                    snapshot.text_for_range(range.clone()).collect()
-                };
-                let mut choice = ConflictChoice::for_conflict(
-                    conflict.range.clone(),
-                    text(&conflict.range),
-                    text(&conflict.ours),
-                    text(&conflict.theirs),
-                );
-                // A conflict that opened resolved keeps how it opened, so Reset
-                // still puts that back.
-                let offsets = |range: &Range<Anchor>| {
-                    range.start.to_offset(&snapshot)..range.end.to_offset(&snapshot)
-                };
-                if let Some(position) = self
-                    .unchecked_opened_choices
-                    .iter()
-                    .position(|opened| offsets(&opened.range) == offsets(&conflict.range))
-                {
+                // A conflict that opened resolved and was unchecked gets its
+                // choice back, which knows how it opened and each side's exact
+                // text. Its markers may start with a newline the conflict's
+                // range leaves out, at the end of a file without one.
+                let conflict_offsets = conflict.range.start.to_offset(&snapshot)
+                    ..conflict.range.end.to_offset(&snapshot);
+                if let Some(position) = self.unchecked_opened_choices.iter().position(|opened| {
+                    let start = opened.range.start.to_offset(&snapshot);
+                    let end = opened.range.end.to_offset(&snapshot);
+                    end == conflict_offsets.end && start <= conflict_offsets.start
+                }) {
                     let opened = self.unchecked_opened_choices.remove(position);
-                    choice.opened_text = opened.opened_text;
-                    choice.opened_take_ours = opened.opened_take_ours;
-                    choice.opened_take_theirs = opened.opened_take_theirs;
+                    let current: String = snapshot.text_for_range(opened.range.clone()).collect();
+                    if current == opened.original {
+                        (opened.range.clone(), opened)
+                    } else {
+                        return;
+                    }
+                } else {
+                    let text = |range: &Range<Anchor>| -> String {
+                        snapshot.text_for_range(range.clone()).collect()
+                    };
+                    let choice = ConflictChoice::for_conflict(
+                        conflict.range.clone(),
+                        text(&conflict.range),
+                        text(&conflict.ours),
+                        text(&conflict.theirs),
+                    );
+                    (conflict.range.clone(), choice)
                 }
-                (conflict.range.clone(), choice)
             }
             CheckboxTarget::Choice(range) => {
                 let Some(position) = self
@@ -2565,7 +2570,7 @@ impl MergeEditorView {
                     .style(ButtonStyle::Subtle)
                     .label_size(LabelSize::Small)
                     .disabled(
-                        self.unchecked_opened_choices.is_empty()
+                        !self.has_unchecked_opened_choices(cx)
                             && !self.choices.iter().any(|choice| {
                                 choice.take_ours != choice.opened_take_ours
                                     || choice.take_theirs != choice.opened_take_theirs
@@ -2635,6 +2640,19 @@ impl MergeEditorView {
         }
     }
 
+    /// Whether a conflict that opened resolved still has the markers it was
+    /// unchecked to, so Reset can put it back. Resolving those markers some
+    /// other way leaves nothing to reset.
+    fn has_unchecked_opened_choices(&self, cx: &App) -> bool {
+        let snapshot = self.buffer.read(cx).snapshot();
+        self.unchecked_opened_choices.iter().any(|choice| {
+            snapshot
+                .text_for_range(choice.range.clone())
+                .collect::<String>()
+                == choice.original
+        })
+    }
+
     /// Puts every choice back the way it was when the tab opened: conflicts
     /// resolved by checkbox get their markers back, and one-sided changes go
     /// back to checked or unchecked as they were then. A choice whose text was
@@ -2674,7 +2692,7 @@ impl MergeEditorView {
         // Each kept choice now holds the text it opened with; find where it
         // landed after the edits before it.
         let snapshot = self.buffer.read(cx).snapshot();
-        kept.sort_by_key(|(range, _)| range.start);
+        kept.sort_by_key(|(range, _)| (range.start, range.end));
         let mut delta: isize = 0;
         let mut edits = edits.iter().peekable();
         for (range, mut choice) in kept {
@@ -3218,6 +3236,7 @@ fn main() {
                 "hand.txt": "x\n2 and 3\ny\n",
                 "ours.txt": "x\n2\ny\n",
                 "taken.txt": "a\nB\n",
+                "eof.txt": "x\n2",
             }),
         )
         .await;
@@ -3349,6 +3368,46 @@ fn main() {
                 "a\nB\n",
                 "Reset puts the region back the way it opened"
             );
+        });
+
+        // At the end of a file without a final newline, unchecking and checking
+        // the side it opened with again gives back exactly the file's text.
+        let view = open(
+            cx,
+            "eof.txt",
+            ConflictStages {
+                base: Some("x\n1".into()),
+                ours: Some("x\n2".into()),
+                theirs: Some("x\n3".into()),
+                binary: false,
+            },
+        )
+        .await;
+        let target = view.read_with(cx, |view, _| {
+            CheckboxTarget::Choice(view.choices[0].range.clone())
+        });
+        view.update(cx, |view, cx| {
+            view.toggle_side(&target, ConflictSide::Ours, cx)
+        });
+        cx.run_until_parked();
+        let conflict = view.read_with(cx, |view, cx| {
+            assert!(view.buffer_text(cx).contains("<<<<<<< LOCAL"));
+            CheckboxTarget::Conflict(
+                view.conflict_set.read(cx).snapshot.conflicts[0]
+                    .range
+                    .clone(),
+            )
+        });
+        view.update(cx, |view, cx| {
+            view.toggle_side(&conflict, ConflictSide::Theirs, cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| assert_eq!(view.buffer_text(cx), "x\n3"));
+        view.update(cx, |view, cx| view.reset_choices(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.buffer_text(cx), "x\n2");
+            assert!(view.choices[0].take_ours && !view.choices[0].take_theirs);
         });
     }
 
