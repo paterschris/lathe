@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Optional
 
 ROOT = Path(__file__).resolve().parent.parent
 RESOURCES = ROOT / "crates/zed/resources"
@@ -39,10 +40,12 @@ CHANNELS = {
     "dev": ("-dev", "22543B", "0B1B13"),
 }
 
-# Linux and Windows app icons leave room around the tile; at 32 px and under
-# the tile fills more of the canvas and uses the simplified small layers.
+# Linux app icons leave room around the tile; at 32 px and under the tile fills
+# more of the canvas and uses the simplified small layers. Windows icons fill the
+# whole canvas, like other apps in the taskbar and Start menu, or they look small.
 TILE_FRACTION = 0.9
 SMALL_TILE_FRACTION = 0.96
+ICO_TILE_FRACTION = 1.0
 ICO_SIZES = (256, 64, 48, 32, 24, 16)
 
 
@@ -90,14 +93,16 @@ def main() -> None:
         composer = work / "compose-app-icon"
         subprocess.run(["xcrun", "swiftc", "-O", str(COMPOSER), "-o", str(composer)], check=True)
 
-        def compose(destination: Path, size: int, top: str, bottom: str) -> None:
+        def compose(destination: Path, size: int, top: str, bottom: str, fraction: Optional[float] = None) -> None:
             small = size <= 32
+            if fraction is None:
+                fraction = SMALL_TILE_FRACTION if small else TILE_FRACTION
             subprocess.run(
                 [
                     str(composer),
                     str(destination),
                     str(size),
-                    str(SMALL_TILE_FRACTION if small else TILE_FRACTION),
+                    str(fraction),
                     top,
                     bottom,
                     *map(str, small_layers if small else large_layers),
@@ -112,7 +117,7 @@ def main() -> None:
             entries = []
             for size in ICO_SIZES:
                 png = work / f"{channel}-{size}.png"
-                compose(png, size, top, bottom)
+                compose(png, size, top, bottom, ICO_TILE_FRACTION)
                 entries.append((size, png.read_bytes()))
             write_ico(RESOURCES / f"windows/app-icon{suffix}.ico", entries)
 
