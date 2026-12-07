@@ -1076,9 +1076,11 @@ async fn open_merge_tool(
                 cx,
             );
             // For a file that came without markers, the view may write
-            // conflicts of its own, which reach the file only when saved.
+            // conflicts of its own, which reach the file only when saved. A
+            // dirty buffer counts too: closing without saving discards it.
             cx.observe_release(&view, move |_, view, cx| {
-                release_tx.send(view.has_written_conflicts_left(cx)).ok();
+                let unfinished = view.has_written_conflicts_left(cx) || view.is_dirty(cx);
+                release_tx.send(unfinished).ok();
             })
         })
     })?;

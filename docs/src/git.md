@@ -321,7 +321,7 @@ Each conflicted file opens as a tab in the window that already has the repositor
 
 Binary files can't be merged this way; `lathe --merge` reports the error and Git leaves the file for you to resolve another way.
 
-Some tools, such as chezmoi, pass a file to write that has no conflict markers. Lathe then compares the three versions itself, as VS Code does, and leaves the rest of the file as it is. A change that only one side made gets a checkbox in that side's pane, checked if the file already has it; checking it puts that side's lines in the file, and unchecking it puts the file's own lines back. Where both sides changed the same lines differently, Lathe writes conflict markers for you to resolve. Closing the tab with any of those markers left reports the merge as not done, even if you didn't save. To use Lathe with `chezmoi merge`:
+Some tools, such as chezmoi, pass a file to write that has no conflict markers. Lathe then compares the three versions itself, as VS Code does, and leaves the rest of the file as it is. A change that only one side made gets a checkbox in that side's pane, checked if the file already has it; checking it puts that side's lines in the file, and unchecking it puts the file's own lines back. Where both sides changed the same lines differently, Lathe writes conflict markers for you to resolve. Closing the tab with any of those markers left reports the merge as not done, even if you didn't save. Closing it with other unsaved changes does too, so save before you close. To use Lathe with `chezmoi merge`:
 
 ```toml
 # ~/.config/chezmoi/chezmoi.toml

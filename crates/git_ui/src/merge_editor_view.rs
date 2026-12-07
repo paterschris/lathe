@@ -77,9 +77,10 @@ pub struct MergeEditorView {
     /// VCS), which drives the merge itself: the view offers "Done" to save
     /// and hand the file back, and never stages anything.
     merge_tool: bool,
-    /// How many conflicts this view found itself and wrote as markers, for a
-    /// merge tool's file that came without any.
-    seeded_conflicts: usize,
+    /// Whether this view seeded choices and markers of its own, for a merge
+    /// tool's file that came without any. Markers can also be written later,
+    /// when a seeded choice is unchecked or reset.
+    seeded: bool,
     show_base: bool,
     /// Compare the side panes with the result ignoring whitespace, so changes
     /// that only reindent or reflow aren't highlighted.
@@ -142,6 +143,11 @@ struct ConflictChoice {
     /// that made it.
     offer_ours: bool,
     offer_theirs: bool,
+    /// The text this choice put in the result when the tab opened, and which
+    /// sides were checked then, so Reset can put the region back as it was.
+    opened_text: String,
+    opened_take_ours: bool,
+    opened_take_theirs: bool,
 }
 
 impl ConflictChoice {
@@ -149,6 +155,9 @@ impl ConflictChoice {
     fn for_conflict(range: Range<Anchor>, original: String, ours: String, theirs: String) -> Self {
         Self {
             range,
+            opened_text: original.clone(),
+            opened_take_ours: false,
+            opened_take_theirs: false,
             original,
             ours,
             theirs,
@@ -888,7 +897,7 @@ impl MergeEditorView {
             stages,
             whole_file_conflict,
             merge_tool: false,
-            seeded_conflicts: 0,
+            seeded: false,
             show_base: false,
             ignore_whitespace: false,
             syncing_split_scroll: false,
@@ -1130,7 +1139,6 @@ impl MergeEditorView {
         // Each choice with its region's offsets in `result`, and the length
         // of the text the edits leave there.
         let mut choices: Vec<(usize, usize, ConflictChoice)> = Vec::new();
-        let mut conflicts = 0;
         for region in regions {
             let range = byte_range_for_rows(&starts, &region.result_rows);
             let current = &result[range.clone()];
@@ -1153,6 +1161,9 @@ impl MergeEditorView {
                 persistent: !region.is_conflict(),
                 offer_ours: region.ours_changed,
                 offer_theirs: region.theirs_changed,
+                opened_text: current.to_string(),
+                opened_take_ours: false,
+                opened_take_theirs: false,
             };
             if region.is_conflict() {
                 // A filled-in file holds ours only because it was the stand-in
@@ -1161,9 +1172,21 @@ impl MergeEditorView {
                 choice.take_theirs = !fill && !choice.take_ours && current == choice.theirs;
                 choice.original = conflict_marker_text(&region, "LOCAL", "REMOTE");
                 if !choice.take_ours && !choice.take_theirs {
-                    edits.push((range, choice.original));
-                    conflicts += 1;
-                    continue;
+                    // Only write markers where the file still shows the base
+                    // text. Any other text here is the user's own resolution,
+                    // made by hand, so keep it as a choice rather than
+                    // replacing it with markers.
+                    let untouched = fill
+                        || region
+                            .base
+                            .as_deref()
+                            .is_some_and(|base| current == lead(base));
+                    if untouched {
+                        edits.push((range, choice.original));
+                        continue;
+                    }
+                    choice.original = current.to_string();
+                    choice.persistent = true;
                 }
             } else {
                 let side_text = if region.ours_changed {
@@ -1184,6 +1207,9 @@ impl MergeEditorView {
                     }
                 }
             }
+            choice.opened_text = choice.text().unwrap_or_else(|| choice.original.clone());
+            choice.opened_take_ours = choice.take_ours;
+            choice.opened_take_theirs = choice.take_theirs;
             let len = choice.text().map_or(range.len(), |text| text.len());
             choices.push((range.start, len, choice));
         }
@@ -1203,26 +1229,25 @@ impl MergeEditorView {
             choice.range = region_anchors(&snapshot, start, start + len);
             self.choices.push(choice);
         }
-        self.seeded_conflicts = conflicts;
+        self.seeded = true;
         self.refresh_change_highlights(cx);
         cx.notify();
     }
 
-    /// Whether this view wrote conflict markers of its own.
-    #[cfg(test)]
-    fn wrote_conflicts(&self) -> bool {
-        self.seeded_conflicts > 0
-    }
-
-    /// Whether markers this view wrote are still in the buffer. They reach
-    /// the file only when saved, so a merge tool's caller can't tell from the
-    /// file whether they were left. Parsed here rather than read from the
-    /// conflict set, which catches up with edits in the background.
+    /// Whether conflict markers this view wrote may still be in the buffer.
+    /// They reach the file only when saved, so a merge tool's caller can't
+    /// tell from the file whether they were left. Parsed here rather than read
+    /// from the conflict set, which catches up with edits in the background.
     pub fn has_written_conflicts_left(&self, cx: &App) -> bool {
-        self.seeded_conflicts > 0
+        self.seeded
             && !ConflictSet::parse(&self.buffer.read(cx).text_snapshot())
                 .conflicts
                 .is_empty()
+    }
+
+    /// Whether the result has changes that aren't saved to the file yet.
+    pub fn is_dirty(&self, cx: &App) -> bool {
+        self.buffer.read(cx).is_dirty()
     }
 
     /// Saves the result and closes this tab, which is what tells a waiting
@@ -2517,13 +2542,12 @@ impl MergeEditorView {
                 Button::new("reset-choices", "Reset")
                     .style(ButtonStyle::Subtle)
                     .label_size(LabelSize::Small)
-                    .disabled(
-                        !self.choices.iter().any(|choice| {
-                            !choice.persistent || choice.take_ours || choice.take_theirs
-                        }),
-                    )
+                    .disabled(!self.choices.iter().any(|choice| {
+                        choice.take_ours != choice.opened_take_ours
+                            || choice.take_theirs != choice.opened_take_theirs
+                    }))
                     .tooltip(Tooltip::text(
-                        "Put back the conflicts resolved with the checkboxes",
+                        "Put every region back the way it was when the tab opened",
                     ))
                     .on_click(cx.listener(|this, _, _, cx| this.reset_choices(cx))),
             )
@@ -2586,9 +2610,10 @@ impl MergeEditorView {
         }
     }
 
-    /// Puts every conflict resolved by checkbox back to its markers, and
-    /// unchecks every one-sided change. A choice whose text was edited by
-    /// hand is dropped and its text left alone.
+    /// Puts every choice back the way it was when the tab opened: conflicts
+    /// resolved by checkbox get their markers back, and one-sided changes go
+    /// back to checked or unchecked as they were then. A choice whose text was
+    /// edited by hand is dropped and its text left alone.
     fn reset_choices(&mut self, cx: &mut Context<Self>) {
         let snapshot = self.buffer.read(cx).snapshot();
         let mut edits = Vec::new();
@@ -2600,12 +2625,12 @@ impl MergeEditorView {
             }
             let range =
                 choice.range.start.to_offset(&snapshot)..choice.range.end.to_offset(&snapshot);
-            if current != choice.original {
-                edits.push((range.clone(), choice.original.clone()));
+            if current != choice.opened_text {
+                edits.push((range.clone(), choice.opened_text.clone()));
             }
-            if choice.persistent {
-                choice.take_ours = false;
-                choice.take_theirs = false;
+            choice.take_ours = choice.opened_take_ours;
+            choice.take_theirs = choice.opened_take_theirs;
+            if choice.text().is_some() {
                 kept.push((range, choice));
             }
         }
@@ -2614,8 +2639,8 @@ impl MergeEditorView {
             self.buffer
                 .update(cx, |buffer, cx| buffer.edit(edits.clone(), None, cx));
         }
-        // Each kept choice now holds its original text; find where it landed
-        // after the edits before it.
+        // Each kept choice now holds the text it opened with; find where it
+        // landed after the edits before it.
         let snapshot = self.buffer.read(cx).snapshot();
         kept.sort_by_key(|(range, _)| range.start);
         let mut delta: isize = 0;
@@ -2626,7 +2651,7 @@ impl MergeEditorView {
                 delta += text.len() as isize - edited.len() as isize;
             }
             let start = range.start.saturating_add_signed(delta);
-            choice.range = region_anchors(&snapshot, start, start + choice.original.len());
+            choice.range = region_anchors(&snapshot, start, start + choice.opened_text.len());
             self.choices.push(choice);
         }
         self.refresh_change_highlights(cx);
@@ -3019,7 +3044,7 @@ fn main() {
         view.read_with(cx, |view, cx| {
             assert_eq!(view.buffer_text(cx), source, "nothing is taken on open");
             assert_eq!(view.conflict_set.read(cx).snapshot.conflicts.len(), 0);
-            assert!(!view.wrote_conflicts());
+            assert!(!view.has_written_conflicts_left(cx));
             let offered: Vec<_> = view
                 .choices
                 .iter()
@@ -3090,7 +3115,7 @@ fn main() {
                 "x\n<<<<<<< LOCAL\n2\n||||||| base\n1\n=======\n3\n>>>>>>> REMOTE\ny\n"
             );
             assert_eq!(view.conflict_set.read(cx).snapshot.conflicts.len(), 1);
-            assert!(view.wrote_conflicts());
+            assert!(view.has_written_conflicts_left(cx));
         });
         view.update(cx, |view, cx| view.resolve_all(ConflictSide::Theirs, cx));
         cx.run_until_parked();
@@ -3140,7 +3165,120 @@ fn main() {
                 view.buffer_text(cx),
                 "a\n<<<<<<< LOCAL\nb\n=======\nB\n>>>>>>> REMOTE\n"
             );
-            assert!(view.wrote_conflicts());
+            assert!(view.has_written_conflicts_left(cx));
+        });
+    }
+
+    /// Text a user resolved by hand before running the merge tool is kept
+    /// instead of being replaced by markers, markers written after the tab
+    /// opened still count as unfinished, and Reset puts a one-sided change
+    /// back the way it opened rather than deleting lines.
+    #[gpui::test]
+    async fn test_merge_tool_keeps_unfinished_and_hand_made_resolutions(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/scratch"),
+            json!({
+                "hand.txt": "x\n2 and 3\ny\n",
+                "ours.txt": "x\n2\ny\n",
+                "taken.txt": "a\nB\n",
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [Path::new(path!("/scratch"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        cx.run_until_parked();
+
+        let open = async |cx: &mut VisualTestContext, file: &str, stages: ConflictStages| {
+            let buffer = project
+                .update(cx, |project, cx| {
+                    project.open_local_buffer(Path::new(path!("/scratch")).join(file), cx)
+                })
+                .await
+                .unwrap();
+            let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+            let conflict_set = git_store
+                .update(cx, |git_store, cx| {
+                    git_store.open_merge_tool_conflict_set(buffer.clone(), cx)
+                })
+                .await;
+            let view = workspace.update_in(cx, |workspace, window, cx| {
+                open_merge_tool_editor(workspace, buffer, conflict_set, stages, window, cx)
+            });
+            cx.run_until_parked();
+            view
+        };
+        let both_changed = || ConflictStages {
+            base: Some("x\n1\ny\n".into()),
+            ours: Some("x\n2\ny\n".into()),
+            theirs: Some("x\n3\ny\n".into()),
+            binary: false,
+        };
+
+        // Neither side's text is here, so this is the user's own resolution.
+        let view = open(cx, "hand.txt", both_changed()).await;
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.buffer_text(cx), "x\n2 and 3\ny\n");
+            assert_eq!(
+                view.conflict_set.read(cx).snapshot.conflicts.len(),
+                0,
+                "no markers are written over the user's text"
+            );
+            assert!(!view.has_written_conflicts_left(cx));
+        });
+
+        // The file already has ours, so it opens checked; unchecking it writes
+        // markers after the tab opened, which still count as unfinished.
+        let view = open(cx, "ours.txt", both_changed()).await;
+        let target = view.read_with(cx, |view, _| {
+            CheckboxTarget::Choice(view.choices[0].range.clone())
+        });
+        view.update(cx, |view, cx| {
+            view.toggle_side(&target, ConflictSide::Ours, cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.buffer_text(cx).contains("<<<<<<< LOCAL"));
+            assert!(
+                view.has_written_conflicts_left(cx),
+                "markers written after open are still in the buffer"
+            );
+        });
+
+        // A one-sided change the file already has opens checked, so Reset must
+        // leave the file's text alone.
+        let view = open(
+            cx,
+            "taken.txt",
+            ConflictStages {
+                base: Some("a\nb\n".into()),
+                ours: Some("a\nb\n".into()),
+                theirs: Some("a\nB\n".into()),
+                binary: false,
+            },
+        )
+        .await;
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.buffer_text(cx),
+                "a\nB\n",
+                "the file already has theirs"
+            );
+        });
+        view.update(cx, |view, cx| view.reset_choices(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.buffer_text(cx),
+                "a\nB\n",
+                "Reset puts the region back the way it opened"
+            );
         });
     }
 
