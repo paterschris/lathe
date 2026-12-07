@@ -229,6 +229,7 @@ impl AppState {
 
         let user_agent = format!("Collab/{VERSION} ({})", REVISION.unwrap_or("unknown"));
         let http_client = reqwest::Client::builder()
+            .use_preconfigured_tls(http_client_tls::tls_config())
             .user_agent(user_agent)
             .build()
             .context("failed to construct HTTP client")?;

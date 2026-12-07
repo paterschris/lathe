@@ -11,7 +11,6 @@ workspace = true
 [lib]
 path = "src/http_client_tls.rs"
 doctest = false
-test = false
 
 [dependencies]
 log = { workspace = true, features = ["serde"] }

@@ -110,6 +110,27 @@ Desktop and paired-phone sockets receive `{ "type": "challenge", "nonce": "<b64,
 
 Success: `{ "type": "auth_ok" }`, then `desktop_status` for phones. Pairing sockets get no challenge; they send one `sealed` message.
 
+### Post-quantum migration
+
+Pairing and frame confidentiality should move first. Define a versioned wire
+format with the phone app and use a reviewed hybrid KEM and AEAD construction
+supported by both clients. Bind the protocol version, peer identities, and
+pairing transcript to key derivation, and authenticate frame direction and
+sequence numbers. Verify cross-client test vectors, pairing link sizes, and the
+relay's frame limit before rollout. Require fresh pairing for the new version
+and reject attempts to fall back to v1 for devices paired on the new version.
+
+For relay authentication, verify ML-DSA-65 signing and verification support in
+the deployed Workers runtime, Rust desktop library, and phone runtime before
+selecting a wire encoding. Add a versioned challenge that binds the role,
+identity, and nonce, and validate key and signature lengths before verification.
+The desktop ID is derived from its signing key and routes to a Durable Object.
+Moving to a new signing key therefore needs a new ID and fresh pairing, including
+device registration and push subscriptions. Deploy relay support before enabling
+it in clients, test both versions during the transition, then retire v1 after
+supported clients can re-pair. Keep the new identity's authentication path
+independent of Ed25519 so it cannot be downgraded.
+
 ### Close codes
 
 | Code | Meaning |
