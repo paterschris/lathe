@@ -66,6 +66,10 @@ pub struct MergeEditorView {
     /// Conflicts resolved with the side panes' checkboxes. Kept so a choice
     /// can be changed or undone after the markers are gone from the buffer.
     choices: Vec<ConflictChoice>,
+    /// Choices for conflicts that opened resolved, then were unchecked back to
+    /// markers. The conflict set owns those markers now, so these only remember
+    /// how the region opened, for Reset and for the next checkbox click.
+    unchecked_opened_choices: Vec<ConflictChoice>,
     /// The file's base/ours/theirs versions from the git index. Until they
     /// load, or when loading fails (e.g. remote projects), the side panes are
     /// derived from the conflict markers instead.
@@ -893,6 +897,7 @@ impl MergeEditorView {
             view_mode: MergeViewMode::Split,
             layout: SplitLayout::ResultBelow,
             choices: Vec::new(),
+            unchecked_opened_choices: Vec::new(),
             split: None,
             stages,
             whole_file_conflict,
@@ -1836,12 +1841,27 @@ impl MergeEditorView {
                 let text = |range: &Range<Anchor>| -> String {
                     snapshot.text_for_range(range.clone()).collect()
                 };
-                let choice = ConflictChoice::for_conflict(
+                let mut choice = ConflictChoice::for_conflict(
                     conflict.range.clone(),
                     text(&conflict.range),
                     text(&conflict.ours),
                     text(&conflict.theirs),
                 );
+                // A conflict that opened resolved keeps how it opened, so Reset
+                // still puts that back.
+                let offsets = |range: &Range<Anchor>| {
+                    range.start.to_offset(&snapshot)..range.end.to_offset(&snapshot)
+                };
+                if let Some(position) = self
+                    .unchecked_opened_choices
+                    .iter()
+                    .position(|opened| offsets(&opened.range) == offsets(&conflict.range))
+                {
+                    let opened = self.unchecked_opened_choices.remove(position);
+                    choice.opened_text = opened.opened_text;
+                    choice.opened_take_ours = opened.opened_take_ours;
+                    choice.opened_take_theirs = opened.opened_take_theirs;
+                }
                 (conflict.range.clone(), choice)
             }
             CheckboxTarget::Choice(range) => {
@@ -1881,10 +1901,12 @@ impl MergeEditorView {
         self.buffer.update(cx, |buffer, cx| {
             buffer.edit([(start..end, replacement.as_str())], None, cx);
         });
+        let snapshot = self.buffer.read(cx).snapshot();
+        choice.range = region_anchors(&snapshot, start, start + replacement.len());
         if new_text.is_some() || choice.persistent {
-            let snapshot = self.buffer.read(cx).snapshot();
-            choice.range = region_anchors(&snapshot, start, start + replacement.len());
             self.choices.push(choice);
+        } else if choice.opened_take_ours || choice.opened_take_theirs {
+            self.unchecked_opened_choices.push(choice);
         }
         cx.notify();
     }
@@ -2542,10 +2564,13 @@ impl MergeEditorView {
                 Button::new("reset-choices", "Reset")
                     .style(ButtonStyle::Subtle)
                     .label_size(LabelSize::Small)
-                    .disabled(!self.choices.iter().any(|choice| {
-                        choice.take_ours != choice.opened_take_ours
-                            || choice.take_theirs != choice.opened_take_theirs
-                    }))
+                    .disabled(
+                        self.unchecked_opened_choices.is_empty()
+                            && !self.choices.iter().any(|choice| {
+                                choice.take_ours != choice.opened_take_ours
+                                    || choice.take_theirs != choice.opened_take_theirs
+                            }),
+                    )
                     .tooltip(Tooltip::text(
                         "Put every region back the way it was when the tab opened",
                     ))
@@ -2618,9 +2643,16 @@ impl MergeEditorView {
         let snapshot = self.buffer.read(cx).snapshot();
         let mut edits = Vec::new();
         let mut kept = Vec::new();
-        for mut choice in std::mem::take(&mut self.choices) {
+        let choices = std::mem::take(&mut self.choices)
+            .into_iter()
+            .map(|choice| (choice.text(), choice));
+        // Conflicts that opened resolved and were unchecked hold their markers.
+        let unchecked = std::mem::take(&mut self.unchecked_opened_choices)
+            .into_iter()
+            .map(|choice| (Some(choice.original.clone()), choice));
+        for (expected, mut choice) in choices.chain(unchecked) {
             let current: String = snapshot.text_for_range(choice.range.clone()).collect();
-            if choice.text().as_deref() != Some(current.as_str()) {
+            if expected.as_deref() != Some(current.as_str()) {
                 continue;
             }
             let range =
@@ -2635,7 +2667,7 @@ impl MergeEditorView {
             }
         }
         if !edits.is_empty() {
-            edits.sort_by_key(|(range, _)| range.start);
+            edits.sort_by_key(|(range, _)| (range.start, range.end));
             self.buffer
                 .update(cx, |buffer, cx| buffer.edit(edits.clone(), None, cx));
         }
@@ -2646,7 +2678,10 @@ impl MergeEditorView {
         let mut delta: isize = 0;
         let mut edits = edits.iter().peekable();
         for (range, mut choice) in kept {
-            while let Some((edited, text)) = edits.next_if(|(edited, _)| edited.start < range.start)
+            // Edits that end where this choice starts are before it too, unless
+            // it's this choice's own edit.
+            while let Some((edited, text)) =
+                edits.next_if(|(edited, _)| edited.end <= range.start && *edited != range)
             {
                 delta += text.len() as isize - edited.len() as isize;
             }
@@ -3249,6 +3284,41 @@ fn main() {
                 view.has_written_conflicts_left(cx),
                 "markers written after open are still in the buffer"
             );
+        });
+        // Reset puts back the side it opened with, not the markers.
+        view.update(cx, |view, cx| view.reset_choices(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.buffer_text(cx), "x\n2\ny\n");
+            assert!(view.choices[0].take_ours);
+            assert!(!view.has_written_conflicts_left(cx));
+        });
+        // Also after unchecking it and then taking the other side from the
+        // markers.
+        let target = view.read_with(cx, |view, _| {
+            CheckboxTarget::Choice(view.choices[0].range.clone())
+        });
+        view.update(cx, |view, cx| {
+            view.toggle_side(&target, ConflictSide::Ours, cx)
+        });
+        cx.run_until_parked();
+        let conflict = view.read_with(cx, |view, cx| {
+            CheckboxTarget::Conflict(
+                view.conflict_set.read(cx).snapshot.conflicts[0]
+                    .range
+                    .clone(),
+            )
+        });
+        view.update(cx, |view, cx| {
+            view.toggle_side(&conflict, ConflictSide::Theirs, cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| assert_eq!(view.buffer_text(cx), "x\n3\ny\n"));
+        view.update(cx, |view, cx| view.reset_choices(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.buffer_text(cx), "x\n2\ny\n");
+            assert!(view.choices[0].take_ours && !view.choices[0].take_theirs);
         });
 
         // A one-sided change the file already has opens checked, so Reset must
