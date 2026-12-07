@@ -119,7 +119,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
 Name: "addtopath"; Description: "Add the &lathe CLI to your PATH"; GroupDescription: "Additional tasks:"
-Name: "associatewithfiles"; Description: "Add {#LatheDisplayName} to the ""Open with"" menu for code and text files"; GroupDescription: "Additional tasks:"
+Name: "associatewithfiles"; Description: "Add {#LatheDisplayName} to the ""Open with"" menu for code and text files"; GroupDescription: "Additional tasks:"; Flags: checkedonce
 Name: "addcontextmenu"; Description: "Add ""Open with {#LatheDisplayName}"" to the right-click menu of files and folders"; GroupDescription: "Additional tasks:"; Flags: unchecked
 
 [Files]
