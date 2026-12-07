@@ -119,7 +119,12 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
 Name: "addtopath"; Description: "Add the &lathe CLI to your PATH"; GroupDescription: "Additional tasks:"
-Name: "associatewithfiles"; Description: "Add {#LatheDisplayName} to the ""Open with"" menu for code and text files"; GroupDescription: "Additional tasks:"; Flags: checkedonce
+; Checked on a fresh install. Upgrades show it unchecked unless the previous
+; install had it selected: Inno falls back to a task's default when the
+; previous install never recorded it, and auto-update runs Setup silently, so
+; a checked default would quietly add Open with for everyone upgrading.
+Name: "associatewithfiles"; Description: "Add {#LatheDisplayName} to the ""Open with"" menu for code and text files"; GroupDescription: "Additional tasks:"; Check: not IsUpgrade
+Name: "associatewithfiles"; Description: "Add {#LatheDisplayName} to the ""Open with"" menu for code and text files"; GroupDescription: "Additional tasks:"; Flags: unchecked; Check: IsUpgrade
 Name: "addcontextmenu"; Description: "Add ""Open with {#LatheDisplayName}"" to the right-click menu of files and folders"; GroupDescription: "Additional tasks:"; Flags: unchecked
 
 [Files]
@@ -319,6 +324,12 @@ Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\{#LatheProgId}"
 Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\{#LatheProgId}\command"; ValueType: string; ValueData: """{app}\libexec\lathe-editor.exe"" ""%V"""; Tasks: addcontextmenu
 
 [Code]
+// True when Setup found a previous install of this channel.
+function IsUpgrade: Boolean;
+begin
+  Result := WizardForm.PrevAppDir <> '';
+end;
+
 function NeedsAddPath(NewDir: string): boolean;
 var
   OrigPath: string;
