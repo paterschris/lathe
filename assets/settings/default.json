@@ -1305,6 +1305,13 @@
     },
     // When enabled, agent edits will be displayed in single-file editors for review
     "single_file_review": false,
+    // When enabled, changes that external agents write to files themselves (with
+    // their own tools, outside the editor) can be reviewed like the Zed agent's edits.
+    // Applies to the edits an agent reports with a diff. Reviewing only applies to
+    // agents that use the v1 ACP protocol for now; edits from v2 DiffPatch sessions,
+    // which are behind a beta flag, aren't reviewed yet. A deletion of text (an edit
+    // with empty new text) is only reviewed when it empties the file.
+    "review_external_agent_edits": false,
     // Whether to keep the machine awake while the agent is working, so a long
     // run is not interrupted by the system going to sleep.
     "prevent_idle_sleep": true,
