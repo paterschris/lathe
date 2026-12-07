@@ -85,7 +85,9 @@ impl CloudApiClient {
             // Use the same TLS configuration as the rest of Zed (the platform
             // certificate verifier), instead of yawc's default connector which only
             // trusts the bundled webpki roots and ignores the system trust store.
-            let tls_connector = TlsConnector::from(Arc::new(http_client_tls::tls_config()));
+            let tls_config =
+                http_client_tls::tls_config().context("failed to build TLS configuration")?;
+            let tls_connector = TlsConnector::from(Arc::new(tls_config));
             let websocket = WebSocket::connect(connect_url)
                 .with_connector(tls_connector)
                 .with_request(

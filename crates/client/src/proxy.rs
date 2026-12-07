@@ -86,7 +86,8 @@ async fn connect_tls_to_proxy(
     let proxy_domain = rustls_pki_types::ServerName::try_from(proxy_domain)
         .context("invalid DNS name for proxy TLS")?
         .to_owned();
-    let tls_connector =
-        tokio_rustls::TlsConnector::from(std::sync::Arc::new(http_client_tls::tls_config()));
+    let tls_config =
+        http_client_tls::tls_config().context("failed to build TLS configuration for proxy")?;
+    let tls_connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls_config));
     Ok(tls_connector.connect(proxy_domain, stream).await?)
 }
