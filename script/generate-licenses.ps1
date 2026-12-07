@@ -38,10 +38,13 @@ $failFlag = $env:ALLOW_MISSING_LICENSES ? "" : "--fail"
 # `cargo about -o` replaces the file it writes, so it writes to a temporary file that is
 # appended after the theme and icon licenses.
 $codeLicensesFile = New-TemporaryFile
-$args = @('about', 'generate', $failFlag, '-c', 'script/licenses/zed-licenses.toml', $templateFile, '-o', $codeLicensesFile.FullName) | Where-Object { $_ }
-cargo @args
-Get-Content $codeLicensesFile -Encoding utf8 | Add-Content -Path $outputFile
-Remove-Item $codeLicensesFile
+try {
+    $args = @('about', 'generate', $failFlag, '-c', 'script/licenses/zed-licenses.toml', $templateFile, '-o', $codeLicensesFile.FullName) | Where-Object { $_ }
+    cargo @args
+    Get-Content $codeLicensesFile -Encoding utf8 | Add-Content -Path $outputFile
+} finally {
+    Remove-Item $codeLicensesFile
+}
 
 Write-Host "Applying replacements"
 $replacements = @{
