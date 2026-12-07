@@ -59,6 +59,9 @@ enum Placement {
 pub(crate) struct ReportedEdit {
     pub old_text: Option<String>,
     pub new_text: String,
+    /// Whether the file existed when the tool call that made this edit was announced,
+    /// before its write landed, if that was checked in time.
+    pub file_existed: Option<bool>,
 }
 
 impl AcpThread {
@@ -87,8 +90,9 @@ impl AcpThread {
             // file from then on records its reload exactly. Noting whether the file
             // exists before the write tells a creation from an overwrite whose old text
             // the agent didn't report.
-            let fs = self.project.read(cx).fs().clone();
             let mut paths_to_check = Vec::new();
+            // Only the call's first announcement is checked, before its write can land.
+            let check_existence = !self.external_edit_paths_existed.contains_key(id);
             for location in &call.locations {
                 let buffer = self
                     .project
@@ -102,25 +106,33 @@ impl AcpThread {
                         action_log.agent_will_write_file(buffer, cx)
                     });
                 }
-                if !self
-                    .external_edit_paths_existed
-                    .contains_key(&location.path)
-                {
+                if check_existence {
                     paths_to_check.push(location.path.clone());
                 }
             }
-            if !paths_to_check.is_empty() {
+            if check_existence {
+                // Recorded per call, so what one call found never speaks for a later
+                // call to the same path, even when the first one never finished.
+                self.external_edit_paths_existed
+                    .insert(id.clone(), Default::default());
+                let fs = self.project.read(cx).fs().clone();
+                let id = id.clone();
                 cx.spawn(async move |this, cx| {
                     for path in paths_to_check {
                         // A read error counts as existing, so the file is never taken
                         // for a creation that Reject would delete.
                         let existed = !matches!(fs.metadata(&path).await, Ok(None));
-                        this.update(cx, |thread, _| {
+                        let recorded = this.update(cx, |thread, _| {
                             thread
                                 .external_edit_paths_existed
-                                .insert(path.clone(), existed);
-                        })
-                        .ok();
+                                .get_mut(&id)
+                                .map(|paths| paths.insert(path, existed))
+                                .is_some()
+                        });
+                        // The call's edits were already taken for review.
+                        if !matches!(recorded, Ok(true)) {
+                            break;
+                        }
                     }
                 })
                 .detach();
@@ -130,6 +142,7 @@ impl AcpThread {
         if call.underlying_status() != ToolCallStatus::Completed {
             return;
         }
+        let existed = self.external_edit_paths_existed.get(id);
         let mut edits_by_path = IndexMap::<PathBuf, Vec<ReportedEdit>>::default();
         for content in &call.structured_content {
             if let ToolCallContent::LegacyDiff { source, .. } = content {
@@ -139,6 +152,7 @@ impl AcpThread {
                     .push(ReportedEdit {
                         old_text: source.old_text.clone(),
                         new_text: source.new_text.clone(),
+                        file_existed: existed.and_then(|paths| paths.get(&source.path)).copied(),
                     });
             }
         }
@@ -147,6 +161,7 @@ impl AcpThread {
             return;
         }
         self.reviewed_external_edits.insert(id.clone());
+        self.external_edit_paths_existed.remove(id);
 
         // Files the agent wrote through the editor (`fs/write_text_file`) are already
         // tracked as its edits; the action log leaves those as they are.
@@ -218,10 +233,9 @@ fn review_file(
 ) -> Task<Result<()>> {
     cx.spawn(async move |this, cx| {
         let result = review_pending_edits(&this, &project, &path, cx).await;
-        // Later announcements check the file again, and later edits start a new review.
+        // Later edits start a new review.
         let dropped = this
             .update(cx, |thread, _| {
-                thread.external_edit_paths_existed.remove(&path);
                 if result.is_err() {
                     thread.pending_external_edits.remove(&path)
                 } else {
@@ -291,8 +305,10 @@ async fn review_pending_edits(
             {
                 return Ok(Placement::Changed);
             }
-            let existed_before = thread.external_edit_paths_existed.get(path).copied();
-            let before = text_before_edits(&buffer.read(cx).text(), edits, existed_before)?;
+            // Only the first edit can be a creation, so its call says whether the file
+            // existed.
+            let file_existed = edits.first().and_then(|edit| edit.file_existed);
+            let before = text_before_edits(&buffer.read(cx).text(), edits, file_existed)?;
             thread.pending_external_edits.remove(path);
             thread.action_log.update(cx, |action_log, cx| {
                 action_log.agent_wrote_file(buffer.clone(), before, cx)
@@ -398,6 +414,7 @@ mod tests {
         ReportedEdit {
             old_text: old_text.map(Into::into),
             new_text: new_text.into(),
+            file_existed: None,
         }
     }
 

@@ -3867,9 +3867,9 @@ pub struct AcpThread {
     reviewed_external_edits: HashSet<acp_v2::ToolCallId>,
     /// Reported file changes waiting for their file to reload, to be reviewed together.
     pending_external_edits: HashMap<PathBuf, Vec<external_edits::ReportedEdit>>,
-    /// Whether each file an external agent announced an edit to existed then, recorded
-    /// before the agent's write landed.
-    external_edit_paths_existed: HashMap<PathBuf, bool>,
+    /// For each external agent edit call announced and not yet reviewed, whether each
+    /// of its files existed when it was first announced, before its write landed.
+    external_edit_paths_existed: HashMap<acp_v2::ToolCallId, HashMap<PathBuf, bool>>,
     turn_id: u32,
     running_turn: Option<RunningTurn>,
     connection: Rc<dyn AgentConnection>,
@@ -27464,6 +27464,63 @@ mod tests {
         assert_eq!(
             String::from_utf8(fs.read_file_sync(path).unwrap()).unwrap(),
             "three\nfour\n"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_write_without_old_text_after_an_unfinished_announcement(cx: &mut TestAppContext) {
+        init_test(cx);
+        set_review_external_agent_edits(true, cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({})).await;
+        let (_project, thread) = thread_for_external_edits(&fs, cx).await;
+        let path = Path::new(path!("/project/later.txt"));
+
+        // An edit announced while the file didn't exist, which then failed without
+        // writing anything.
+        announce_write_without_old_text(&thread, "failed", path, cx);
+        cx.run_until_parked();
+        report_tool_call(
+            &thread,
+            "failed",
+            acp_v1::SessionUpdate::ToolCallUpdate(acp_v1::ToolCallUpdate::new(
+                "failed",
+                acp_v1::ToolCallUpdateFields::new().status(acp_v1::ToolCallStatus::Failed),
+            )),
+            cx,
+        );
+        cx.run_until_parked();
+
+        // The user creates the file, and a later call, reported only once it finished,
+        // overwrites it without old text.
+        fs.insert_file(path, b"mine\n".to_vec()).await;
+        cx.run_until_parked();
+        fs.insert_file(path, b"agent\n".to_vec()).await;
+        cx.run_until_parked();
+        report_tool_call(
+            &thread,
+            "write",
+            acp_v1::SessionUpdate::ToolCall(
+                acp_v1::ToolCall::new("write".to_string(), "Write file")
+                    .kind(acp_v1::ToolKind::Edit)
+                    .status(acp_v1::ToolCallStatus::Completed)
+                    .content(vec![acp_v1::ToolCallContent::Diff(acp_v1::Diff::new(
+                        path.to_path_buf(),
+                        "agent\n",
+                    ))]),
+            ),
+            cx,
+        );
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+
+        // What the failed call found doesn't speak for the later one, so the write isn't
+        // taken for a creation and Reject leaves the file alone.
+        assert_eq!(review_hunks(&thread, cx), vec![]);
+        reject_all_external_edits(&thread, cx).await;
+        assert_eq!(
+            String::from_utf8(fs.read_file_sync(path).unwrap()).unwrap(),
+            "agent\n"
         );
     }
 
