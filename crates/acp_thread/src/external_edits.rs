@@ -130,7 +130,12 @@ impl AcpThread {
                             thread
                                 .external_edit_paths_existed
                                 .get_mut(&id)
-                                .map(|paths| paths.insert(path, Some(existed)))
+                                .map(|paths| {
+                                    // Once any check found the file, it existed: a
+                                    // stale check never makes it look new.
+                                    let found = paths.get(&path) == Some(&Some(true));
+                                    paths.insert(path, Some(existed || found))
+                                })
                                 .is_some()
                         });
                         // The call's edits were already taken for review, or it ended.
