@@ -68,6 +68,36 @@ pub struct NodeDownloadRequest {
     pub version: Option<String>,
     /// Whether this is an npm package install rather than the Node.js runtime itself.
     pub is_npm_package: bool,
+    /// Where the bytes come from, shown so the user can see what they are trusting.
+    pub source: String,
+}
+
+/// npm resolves package names against whichever registry its configuration names, which Lathe
+/// does not read, so the prompt says so rather than naming a host that may be wrong.
+const NPM_REGISTRY_SOURCE: &str = "the npm registry (registry.npmjs.org unless npm is configured \
+    to use another)";
+
+/// Package specs that name their own source rather than a registry package: URLs, prefixed
+/// sources such as `github:user/repo` or `file:../dir`, local paths, and GitHub's `user/repo`
+/// shorthand. Registry names only contain `/` after an `@scope`.
+fn names_own_source(spec: &str) -> bool {
+    if spec.starts_with(['.', '/', '~']) {
+        return true;
+    }
+    if spec.starts_with('@') {
+        return spec.contains("://");
+    }
+    spec.contains(':') || spec.contains('/')
+}
+
+/// The version an approval can be pinned to, if `selector` names exactly one release. Ranges,
+/// wildcards and dist-tags such as `latest` can resolve to different code later, so pinning an
+/// approval to them would silently approve every future update.
+fn exact_version(selector: &str) -> Option<&str> {
+    let trimmed = selector.trim();
+    Version::parse(trimmed.strip_prefix('v').unwrap_or(trimmed))
+        .ok()
+        .map(|_| trimmed)
 }
 
 /// Lathe's `allow_binary_downloads` consent hook. Without it (headless binaries, the remote
@@ -91,8 +121,7 @@ async fn download_allowed(
 }
 
 /// Describes an `npm install` for the consent prompt. Approvals are remembered by name and
-/// version, so the versions are kept whenever every package has one; otherwise approving "this
-/// version" would be recorded as a permanent approval and later updates would never ask.
+/// version, so a version is only reported when every package names exactly one release.
 fn npm_install_request(packages: &[(&str, Option<&str>)]) -> NodeDownloadRequest {
     let name = packages
         .iter()
@@ -101,13 +130,26 @@ fn npm_install_request(packages: &[(&str, Option<&str>)]) -> NodeDownloadRequest
         .join(", ");
     let version = packages
         .iter()
-        .map(|(_, version)| *version)
+        .map(|(_, version)| version.and_then(exact_version))
         .collect::<Option<Vec<_>>>()
         .map(|versions| versions.join(", "));
+    let own_sources = packages
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| names_own_source(name))
+        .collect::<Vec<_>>();
+    let source = if own_sources.is_empty() {
+        NPM_REGISTRY_SOURCE.to_string()
+    } else if own_sources.len() == packages.len() {
+        own_sources.join(", ")
+    } else {
+        format!("{}, and {NPM_REGISTRY_SOURCE}", own_sources.join(", "))
+    };
     NodeDownloadRequest {
         name,
         version,
         is_npm_package: true,
+        source,
     }
 }
 
@@ -127,25 +169,53 @@ fn node_download_refused_error(options: &NodeBinaryOptions) -> anyhow::Error {
     }
 }
 
-/// Splits an npm package spec such as `@scope/name@1.2.3` into name and version.
-///
-/// A dist-tag such as `latest` resolves to different code over time, so it is not a version an
-/// approval can be pinned to and is reported as unknown. URLs and paths are kept whole.
+/// Splits an npm package spec such as `@scope/name@1.2.3` into its name and selector. Specs that
+/// name their own source (URLs, paths) are kept whole, since the URL is the identity.
 fn split_package_spec(spec: &str) -> (&str, Option<&str>) {
-    if spec.contains("://") || spec.starts_with(['.', '/', '~']) {
+    if names_own_source(spec) {
         return (spec, None);
     }
     match spec.rfind('@') {
-        Some(index) if index > 0 => {
-            let version = &spec[index + 1..];
-            let is_dist_tag = version
-                .strip_prefix('v')
-                .unwrap_or(version)
-                .starts_with(|character: char| character.is_ascii_alphabetic());
-            (&spec[..index], (!is_dist_tag).then_some(version))
-        }
+        Some(index) if index > 0 => (&spec[..index], Some(&spec[index + 1..])),
         _ => (spec, None),
     }
+}
+
+/// npm subcommands that fetch packages, including their aliases, so an alias cannot be used to
+/// skip consent.
+fn is_install_subcommand(subcommand: &str) -> bool {
+    matches!(
+        subcommand,
+        "install"
+            | "i"
+            | "in"
+            | "ins"
+            | "inst"
+            | "insta"
+            | "instal"
+            | "isnt"
+            | "isnta"
+            | "isntal"
+            | "isntall"
+            | "add"
+            | "ci"
+            | "clean-install"
+            | "ic"
+            | "install-clean"
+            | "isntall-clean"
+            | "update"
+            | "up"
+            | "upgrade"
+            | "udpate"
+            | "install-test"
+            | "it"
+            | "install-ci-test"
+            | "cit"
+            | "clean-install-test"
+            | "sit"
+            | "exec"
+            | "x"
+    )
 }
 
 pub struct Npm {
@@ -223,7 +293,9 @@ impl ManagedResource for Npm {
     }
 
     fn is_current(&self, context: &NpmContext) -> bool {
+        // A resource that could ask for consent must not be reused where nobody can be asked.
         self.options == context.options
+            && self.download_consent.is_some() == context.download_consent.is_some()
     }
 
     async fn obtain(
@@ -246,17 +318,7 @@ impl ManagedResource for Npm {
                 && let Ok(instance) = SystemNodeRuntime::detect().await
             {
                 Some(Box::new(instance))
-            } else if download_allowed(
-                &context.options,
-                context.download_consent.as_ref(),
-                NodeDownloadRequest {
-                    name: "Node.js".to_string(),
-                    version: Some(ManagedNodeRuntime::VERSION.to_string()),
-                    is_npm_package: false,
-                },
-            )
-            .await
-            {
+            } else if context.options.allow_binary_download {
                 let instance = ManagedNodeRuntime {
                     installation_path: ManagedNodeRuntime::installation_path()?,
                 };
@@ -265,8 +327,13 @@ impl ManagedResource for Npm {
                 } else {
                     None
                 }
-            } else {
+            } else if context.download_consent.is_none() {
+                // Nobody can be asked, so the deferred action below could only refuse.
                 return Err(node_download_refused_error(&context.options));
+            } else {
+                // Even a copy downloaded earlier is not used without consent, matching language
+                // servers: with downloads off, only binaries on PATH or configured are trusted.
+                None
             };
 
         if let Some(instance) = instance {
@@ -287,8 +354,19 @@ impl ManagedResource for Npm {
             let options = context.options.clone();
             let download_consent = context.download_consent.clone();
             let http = context.http.clone();
+            // Asked here rather than in `obtain` so the store's own management permission is
+            // checked first, and a download it forbids is refused without prompting.
             Ok(ResourceAcquisition::RequiresAction(Box::new(move || {
                 async move {
+                    let request = NodeDownloadRequest {
+                        name: "Node.js".to_string(),
+                        version: Some(ManagedNodeRuntime::VERSION.to_string()),
+                        is_npm_package: false,
+                        source: format!("https://nodejs.org/dist/{}/", ManagedNodeRuntime::VERSION),
+                    };
+                    if !download_allowed(&options, download_consent.as_ref(), request).await {
+                        return Err(node_download_refused_error(&options));
+                    }
                     let instance =
                         ManagedNodeRuntime::install_if_needed(&http, &authorize_command).await?;
                     authorize_command(instance.version_command()).await?;
@@ -406,10 +484,7 @@ impl ManagedResourceCommand<Npm> for RunNpmSubcommand {
     }
 
     async fn run(self, npm: &Npm, executor: &gpui::BackgroundExecutor) -> Self::Output {
-        // A bare `npm install` only restores the dependencies declared by something already on
-        // disk, such as the ESLint server, whose own download went through consent. Asking again
-        // would put a second, unrecognizable prompt in front of the user for the same approval.
-        if self.subcommand == "install" {
+        if is_install_subcommand(&self.subcommand) {
             let packages = self
                 .args
                 .iter()
@@ -418,6 +493,17 @@ impl ManagedResourceCommand<Npm> for RunNpmSubcommand {
                 .collect::<Vec<_>>();
             if !packages.is_empty() {
                 npm.ensure_install_allowed(&packages).await?;
+            } else {
+                // A bare install restores the dependencies of something already on disk, such as
+                // the ESLint server, whose own download was asked about first. Prompting again
+                // would ask the user to approve the same thing twice, under a name they would not
+                // recognize. Without anyone to ask, though, nothing may be fetched.
+                anyhow::ensure!(
+                    npm.options.allow_binary_download || npm.download_consent.is_some(),
+                    "refusing to run `npm {}` because `allow_binary_downloads` is `false` in \
+                    settings",
+                    self.subcommand
+                );
             }
         }
         let runtime = npm.runtime.clone();
@@ -2004,7 +2090,10 @@ mod tests {
     #[cfg(unix)]
     #[gpui::test]
     async fn allow_binary_downloads_gates_node_and_npm_downloads(cx: &mut gpui::TestAppContext) {
-        use super::{GlobalDownloadConsent, NodeDownloadRequest, Npm, RunNpmSubcommand};
+        use super::{
+            GlobalDownloadConsent, InstallNpmPackages, NPM_REGISTRY_SOURCE, NodeDownloadRequest,
+            Npm, RunNpmSubcommand,
+        };
         use gpui::{AppContext as _, UpdateGlobal as _};
         use managed_resources::{
             ExecutionBillRoot, ManagedResourceStore, ResourceExecutionBill, ResourcePermission,
@@ -2014,8 +2103,33 @@ mod tests {
             sync::{Arc, Mutex},
         };
 
+        // Whether a managed Node.js is already installed decides whether one is downloaded, and
+        // its location comes from the process-wide data directory, so run in a child process
+        // with a data directory of its own rather than the user's.
         cx.executor().allow_parking();
+        if env::var_os("LATHE_NODE_CONSENT_TEST_CHILD").is_none() {
+            let output = smol::process::Command::new(env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "tests::allow_binary_downloads_gates_node_and_npm_downloads",
+                    "--nocapture",
+                ])
+                .env("LATHE_NODE_CONSENT_TEST_CHILD", "1")
+                .env("ITERATIONS", "1")
+                .output()
+                .await
+                .expect("isolated test process");
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         let directory = tempfile::tempdir().expect("temporary runtime");
+        paths::set_custom_data_dir(&directory.path().join("data").to_string_lossy());
         let node = directory.path().join("node");
         let npm = directory.path().join("npm");
         fs::write(&node, "#!/bin/sh\necho v22.0.0\n").expect("node fixture");
@@ -2024,6 +2138,7 @@ mod tests {
             fs::set_permissions(path, fs::Permissions::from_mode(0o755))
                 .expect("executable fixture");
         }
+        let npm_ran = directory.path().join("npm.ran");
 
         let requests = Arc::new(Mutex::new(Vec::<NodeDownloadRequest>::new()));
         cx.update(|cx| {
@@ -2046,6 +2161,15 @@ mod tests {
                 })
             });
         };
+        let configured_node = settings::NodeBinarySettings {
+            path: Some(node.to_string_lossy().into_owned()),
+            npm_path: Some(npm.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let managed_node = settings::NodeBinarySettings {
+            ignore_system_version: Some(true),
+            ..Default::default()
+        };
         let store = cx.new(|_| {
             ManagedResourceStore::new(Default::default(), |_, _| {
                 gpui::Task::ready(ResourcePermission::Allowed)
@@ -2059,22 +2183,35 @@ mod tests {
             source: None,
         };
         let mut app = cx.to_async();
+        let run = |subcommand: &str, args: &[&str]| RunNpmSubcommand {
+            directory: Some(directory.path().to_path_buf()),
+            subcommand: subcommand.into(),
+            args: args.iter().map(|argument| (*argument).into()).collect(),
+        };
 
-        configure(
-            cx,
-            settings::NodeBinarySettings {
-                path: Some(node.to_string_lossy().into_owned()),
-                npm_path: Some(npm.to_string_lossy().into_owned()),
-                ..Default::default()
-            },
-        );
+        configure(cx, configured_node.clone());
+        for (subcommand, args) in [
+            ("install", &["@example/agent@1.2.3", "--save-exact"][..]),
+            ("i", &["left-pad@latest"][..]),
+        ] {
+            let error = ManagedResourceStore::execute::<Npm, _>(
+                &store,
+                "node".into(),
+                run(subcommand, args),
+                bill.clone(),
+                &mut app,
+            )
+            .await
+            .expect("configured Node needs no download")
+            .expect_err("install refused");
+            assert!(error.to_string().contains("allow_binary_downloads"));
+        }
         let error = ManagedResourceStore::execute::<Npm, _>(
             &store,
             "node".into(),
-            RunNpmSubcommand {
-                directory: Some(directory.path().to_path_buf()),
-                subcommand: "install".into(),
-                args: vec!["@example/agent@1.2.3".into(), "--save-exact".into()],
+            InstallNpmPackages {
+                directory: directory.path().to_path_buf(),
+                packages: vec![("@github/copilot-language-server".into(), "latest".into())],
             },
             bill.clone(),
             &mut app,
@@ -2083,21 +2220,66 @@ mod tests {
         .expect("configured Node needs no download")
         .expect_err("install refused");
         assert!(error.to_string().contains("allow_binary_downloads"));
-        assert!(!directory.path().join("npm.ran").exists());
+        assert!(!npm_ran.exists(), "a refused install must not run npm");
 
-        configure(
-            cx,
-            settings::NodeBinarySettings {
-                ignore_system_version: Some(true),
-                ..Default::default()
-            },
+        // Restoring the dependencies of something whose download was already asked about does
+        // not ask a second time.
+        let asked_before_bare_install = requests.lock().expect("requests lock").len();
+        ManagedResourceStore::execute::<Npm, _>(
+            &store,
+            "node".into(),
+            run("install", &[]),
+            bill.clone(),
+            &mut app,
+        )
+        .await
+        .expect("configured Node needs no download")
+        .expect("bare install runs");
+        assert!(npm_ran.exists());
+        assert_eq!(
+            requests.lock().expect("requests lock").len(),
+            asked_before_bare_install
         );
+
+        configure(cx, managed_node.clone());
         assert!(
-            ManagedResourceStore::acquire::<Npm>(&store, "node".into(), bill, &mut app)
+            ManagedResourceStore::acquire::<Npm>(&store, "node".into(), bill.clone(), &mut app)
                 .await
                 .is_err(),
             "managed Node.js must not be downloaded without consent"
         );
+
+        // A copy downloaded while downloads were allowed is not trusted once they are turned off,
+        // the same as a language server downloaded earlier.
+        let installation = ManagedNodeRuntime::installation_path().expect("installation path");
+        fs::create_dir_all(installation.join("bin")).expect("installation directory");
+        for name in ["node", "npm"] {
+            let path = installation.join("bin").join(name);
+            fs::write(&path, "#!/bin/sh\nexit 0\n").expect("managed fixture");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+                .expect("executable fixture");
+        }
+        assert!(
+            ManagedResourceStore::acquire::<Npm>(&store, "node".into(), bill.clone(), &mut app)
+                .await
+                .is_err(),
+            "a previously downloaded Node.js must not be used without consent"
+        );
+
+        // With nobody to ask, even a bare install fetches nothing.
+        configure(cx, configured_node);
+        cx.update(|cx| cx.remove_global::<GlobalDownloadConsent>());
+        let error = ManagedResourceStore::execute::<Npm, _>(
+            &store,
+            "node".into(),
+            run("ci", &[]),
+            bill,
+            &mut app,
+        )
+        .await
+        .expect("configured Node needs no download")
+        .expect_err("bare install refused without a consent hook");
+        assert!(error.to_string().contains("allow_binary_downloads"));
 
         let requests = requests.lock().expect("requests lock");
         let requests = requests
@@ -2107,14 +2289,34 @@ mod tests {
                     request.name.as_str(),
                     request.version.as_deref(),
                     request.is_npm_package,
+                    request.source.as_str(),
                 )
             })
             .collect::<Vec<_>>();
+        let node_source = format!("https://nodejs.org/dist/{}/", ManagedNodeRuntime::VERSION);
         assert_eq!(
             requests,
             [
-                ("@example/agent", Some("1.2.3"), true),
-                ("Node.js", Some(ManagedNodeRuntime::VERSION), false),
+                ("@example/agent", Some("1.2.3"), true, NPM_REGISTRY_SOURCE),
+                ("left-pad", None, true, NPM_REGISTRY_SOURCE),
+                (
+                    "@github/copilot-language-server",
+                    None,
+                    true,
+                    NPM_REGISTRY_SOURCE
+                ),
+                (
+                    "Node.js",
+                    Some(ManagedNodeRuntime::VERSION),
+                    false,
+                    node_source.as_str()
+                ),
+                (
+                    "Node.js",
+                    Some(ManagedNodeRuntime::VERSION),
+                    false,
+                    node_source.as_str()
+                ),
             ]
         );
     }
@@ -2129,6 +2331,7 @@ mod tests {
             name: "Node.js".into(),
             version: None,
             is_npm_package: false,
+            source: "https://nodejs.org".into(),
         };
         let allowed = NodeBinaryOptions {
             allow_binary_download: true,
@@ -2155,7 +2358,7 @@ mod tests {
     }
 
     #[test]
-    fn package_specs_split_into_name_and_version() {
+    fn package_specs_split_into_name_and_selector() {
         use super::split_package_spec;
 
         assert_eq!(split_package_spec("typescript"), ("typescript", None));
@@ -2165,38 +2368,87 @@ mod tests {
         );
         assert_eq!(split_package_spec("@scope/name"), ("@scope/name", None));
         assert_eq!(
-            split_package_spec("@scope/name@^1.2.3"),
-            ("@scope/name", Some("^1.2.3"))
-        );
-        assert_eq!(
             split_package_spec("@scope/name@0.0.0 - 1.2.3"),
             ("@scope/name", Some("0.0.0 - 1.2.3"))
         );
-        assert_eq!(split_package_spec("name@v1.2.3"), ("name", Some("v1.2.3")));
-        // Dist-tags move, so they cannot pin an approval.
-        assert_eq!(split_package_spec("name@latest"), ("name", None));
-        assert_eq!(
-            split_package_spec("@scope/name@next"),
-            ("@scope/name", None)
-        );
-        assert_eq!(
-            split_package_spec("git+https://host/user/repo.git"),
-            ("git+https://host/user/repo.git", None)
-        );
-        assert_eq!(split_package_spec("./local"), ("./local", None));
+        assert_eq!(split_package_spec("name@latest"), ("name", Some("latest")));
+        for spec in [
+            "git+https://host/user/repo.git",
+            "github:user/repo",
+            "user/repo",
+            "file:../local",
+            "./local",
+            "~/local",
+        ] {
+            assert_eq!(split_package_spec(spec), (spec, None));
+        }
     }
 
     #[test]
-    fn install_requests_keep_versions_so_updates_ask_again() {
-        use super::npm_install_request;
+    fn only_exact_versions_can_pin_an_approval() {
+        use super::exact_version;
+
+        assert_eq!(exact_version("1.2.3"), Some("1.2.3"));
+        assert_eq!(exact_version("v1.2.3"), Some("v1.2.3"));
+        assert_eq!(exact_version("1.2.3-beta.1"), Some("1.2.3-beta.1"));
+        // Each of these can resolve to a release the user never saw.
+        for selector in [
+            "latest",
+            "next",
+            "^1.2.3",
+            "~1.2.3",
+            "1.x",
+            "*",
+            "0.0.0 - 1.2.3",
+            "",
+        ] {
+            assert_eq!(exact_version(selector), None, "{selector}");
+        }
+    }
+
+    #[test]
+    fn install_requests_describe_what_they_fetch() {
+        use super::{NPM_REGISTRY_SOURCE, npm_install_request};
 
         let request =
             npm_install_request(&[("typescript", Some("5.4.0")), ("vtsls", Some("0.2.3"))]);
         assert_eq!(request.name, "typescript, vtsls");
         assert_eq!(request.version.as_deref(), Some("5.4.0, 0.2.3"));
+        assert_eq!(request.source, NPM_REGISTRY_SOURCE);
 
-        let request = npm_install_request(&[("typescript", Some("5.4.0")), ("vtsls", None)]);
-        assert_eq!(request.version, None);
+        for moving in [None, Some("latest"), Some("^0.2.3")] {
+            let request = npm_install_request(&[("typescript", Some("5.4.0")), ("vtsls", moving)]);
+            assert_eq!(request.version, None, "{moving:?}");
+        }
+
+        let request = npm_install_request(&[("github:user/repo", None)]);
+        assert_eq!(request.source, "github:user/repo");
+        let request = npm_install_request(&[("github:user/repo", None), ("vtsls", Some("0.2.3"))]);
+        assert_eq!(
+            request.source,
+            format!("github:user/repo, and {NPM_REGISTRY_SOURCE}")
+        );
+    }
+
+    #[test]
+    fn install_aliases_are_recognized() {
+        use super::is_install_subcommand;
+
+        for subcommand in [
+            "install",
+            "i",
+            "add",
+            "ci",
+            "clean-install",
+            "update",
+            "exec",
+            "x",
+        ] {
+            assert!(is_install_subcommand(subcommand), "{subcommand}");
+        }
+        for subcommand in ["run-script", "run", "view", "info", "--version", "ls"] {
+            assert!(!is_install_subcommand(subcommand), "{subcommand}");
+        }
     }
 
     #[test]

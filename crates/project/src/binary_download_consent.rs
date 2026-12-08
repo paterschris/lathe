@@ -35,8 +35,9 @@ pub struct BinaryDownloadRequest {
     /// that approvals are remembered under, so it must be stable across versions.
     pub name: SharedString,
     /// The version being fetched, used to decide whether a remembered approval still applies.
-    /// `None` when the source cannot describe a version, in which case only a permanent approval
-    /// applies and the user is otherwise asked every time.
+    /// `None` when the source cannot describe a version, or names one that can move (an npm
+    /// dist-tag or range). Then only a permanent approval is remembered across sessions; an
+    /// ordinary approval lasts until Lathe quits.
     pub version: Option<SharedString>,
     /// Where the bytes come from, shown so the user can see the host they are trusting.
     pub url: SharedString,
@@ -92,6 +93,10 @@ pub struct BinaryDownloadConsent {
     /// re-prompt on every keystroke, while still not becoming a permanent decision the user has
     /// forgotten making.
     session_denials: HashMap<(SharedString, Option<SharedString>), ()>,
+    /// Approvals of items with no version to pin to. Persisting one would have to record it as
+    /// permanent, which would approve every future update the user never saw, so it lasts for
+    /// the session unless the user chooses "always".
+    session_approvals: HashMap<SharedString, ()>,
 }
 
 struct PendingRequest {
@@ -134,11 +139,16 @@ struct GlobalBinaryDownloadConsent {
 impl Global for GlobalBinaryDownloadConsent {}
 
 impl BinaryDownloadConsent {
-    pub fn init(cx: &mut App) {
-        let entity = cx.new(|_| Self {
+    fn new() -> Self {
+        Self {
             pending: Vec::new(),
             session_denials: HashMap::default(),
-        });
+            session_approvals: HashMap::default(),
+        }
+    }
+
+    pub fn init(cx: &mut App) {
+        let entity = cx.new(|_| Self::new());
 
         let (sender, mut receiver) = mpsc::unbounded::<ConsentCall>();
         let service_task = cx.spawn({
@@ -204,7 +214,9 @@ impl BinaryDownloadConsent {
             return receive;
         }
 
-        if is_approved(&settings.approved_binary_downloads, &request) {
+        if is_approved(&settings.approved_binary_downloads, &request)
+            || (request.version.is_none() && self.session_approvals.contains_key(&request.name))
+        {
             respond.send(ConsentOutcome::Granted).ok();
             return receive;
         }
@@ -237,10 +249,14 @@ impl BinaryDownloadConsent {
         for (request, decision) in decisions {
             let outcome = match decision {
                 ConsentDecision::ApproveVersion => {
-                    // Nothing to pin to, so record it as permanent rather than silently
-                    // approving every future version under a bogus key.
-                    let version = request.version.clone().unwrap_or_else(|| ALWAYS.into());
-                    to_persist.push((request.name.clone(), version));
+                    match &request.version {
+                        Some(version) => {
+                            to_persist.push((request.name.clone(), version.clone()));
+                        }
+                        None => {
+                            self.session_approvals.insert(request.name.clone(), ());
+                        }
+                    }
                     ConsentOutcome::Granted
                 }
                 ConsentDecision::ApproveAlways => {
@@ -312,19 +328,16 @@ fn node_download_consent(requester: ConsentRequester) -> node_runtime::DownloadC
     Arc::new(move |request: node_runtime::NodeDownloadRequest| {
         let requester = requester.clone();
         Box::pin(async move {
-            let (kind, url) = if request.is_npm_package {
-                (
-                    BinaryDownloadKind::NpmPackages,
-                    "https://registry.npmjs.org",
-                )
+            let kind = if request.is_npm_package {
+                BinaryDownloadKind::NpmPackages
             } else {
-                (BinaryDownloadKind::NodeRuntime, "https://nodejs.org")
+                BinaryDownloadKind::NodeRuntime
             };
             let outcome = requester
                 .request(BinaryDownloadRequest {
                     name: request.name.into(),
                     version: request.version.map(Into::into),
-                    url: url.into(),
+                    url: request.source.into(),
                     kind,
                     // npm and the Node.js release archive are fetched over TLS but without a
                     // per-artifact checksum Lathe verifies.
@@ -384,5 +397,94 @@ mod tests {
             &approvals,
             &request("rust-analyzer", "0.3.2100")
         ));
+    }
+
+    #[gpui::test]
+    async fn unknown_version_approvals_last_for_the_session_only(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext as _, UpdateGlobal as _};
+        use settings::SettingsStore;
+
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.allow_binary_downloads = Some(false);
+                    settings.prompt_before_binary_downloads = Some(true);
+                });
+            });
+        });
+        let consent = cx.new(|_| BinaryDownloadConsent::new());
+        let request = BinaryDownloadRequest {
+            name: "@github/copilot-language-server".into(),
+            version: None,
+            url: "the npm registry".into(),
+            kind: BinaryDownloadKind::NpmPackages,
+            verified: false,
+        };
+
+        let first = consent.update(cx, |consent, cx| consent.request(request.clone(), cx));
+        assert_eq!(
+            consent.read_with(cx, |consent, _| consent.pending().count()),
+            1
+        );
+        consent.update(cx, |consent, cx| {
+            consent.resolve(&[(request.clone(), ConsentDecision::ApproveVersion)], cx)
+        });
+        assert_eq!(first.await, Ok(ConsentOutcome::Granted));
+
+        // Saving it would have to record "always", approving updates the user never saw.
+        cx.update(|cx| {
+            assert!(
+                ProjectSettings::get_global(cx)
+                    .approved_binary_downloads
+                    .is_empty()
+            );
+        });
+        let second = consent.update(cx, |consent, cx| consent.request(request.clone(), cx));
+        assert_eq!(second.await, Ok(ConsentOutcome::Granted));
+        assert_eq!(
+            consent.read_with(cx, |consent, _| consent.pending().count()),
+            0
+        );
+
+        // A fresh session has to ask again.
+        let next_session = cx.new(|_| BinaryDownloadConsent::new());
+        let _third = next_session.update(cx, |consent, cx| consent.request(request, cx));
+        assert_eq!(
+            next_session.read_with(cx, |consent, _| consent.pending().count()),
+            1
+        );
+    }
+
+    #[gpui::test]
+    async fn node_downloads_reach_the_broker_as_node_downloads(cx: &mut gpui::TestAppContext) {
+        for (is_npm_package, kind) in [
+            (true, BinaryDownloadKind::NpmPackages),
+            (false, BinaryDownloadKind::NodeRuntime),
+        ] {
+            let (sender, mut receiver) = mpsc::unbounded::<ConsentCall>();
+            let consent = node_download_consent(ConsentRequester(sender));
+            let answer = cx.background_spawn(consent(node_runtime::NodeDownloadRequest {
+                name: "left-pad".into(),
+                version: Some("1.3.0".into()),
+                is_npm_package,
+                source: "https://example.com/source".into(),
+            }));
+
+            let (request, respond) = receiver.next().await.expect("request reaches the broker");
+            assert_eq!(
+                request,
+                BinaryDownloadRequest {
+                    name: "left-pad".into(),
+                    version: Some("1.3.0".into()),
+                    url: "https://example.com/source".into(),
+                    kind,
+                    verified: false,
+                }
+            );
+            respond.send(ConsentOutcome::Denied).ok();
+            assert!(!answer.await);
+        }
     }
 }
