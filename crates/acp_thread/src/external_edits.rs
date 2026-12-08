@@ -469,9 +469,11 @@ pub(crate) fn text_before_edits(
         // Agents that read files as raw UTF-8 report the byte order mark at the start
         // of a file, which the buffer doesn't hold. Anywhere else, U+FEFF is content.
         if let Some(rest) = new_text.strip_prefix(BYTE_ORDER_MARK)
-            && !text.contains(new_text.as_str())
             && text.starts_with(rest)
         {
+            if text.contains(new_text.as_str()) {
+                bail!("the agent's change appears more than once in the file");
+            }
             new_text = rest.to_string();
         }
         let Some(old_text) = &edit.old_text else {
@@ -586,6 +588,15 @@ mod tests {
             )
             .unwrap(),
             Some("prefix \u{feff}b\n".into())
+        );
+        // Text at the start that also appears later with a real U+FEFF is ambiguous.
+        assert!(
+            text_before_edits(
+                "A\nx \u{feff}A\n",
+                &[edit(Some("\u{feff}a"), "\u{feff}A")],
+                Some(true)
+            )
+            .is_err()
         );
         // A created file, also when the agent edited it again before it was reviewed.
         assert_eq!(
