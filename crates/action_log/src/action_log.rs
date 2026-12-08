@@ -8,17 +8,20 @@ use futures::{
     future::Shared,
 };
 use gpui::{
-    App, AppContext, AsyncApp, Context, Entity, EventEmitter, SharedString, Subscription, Task,
-    WeakEntity,
+    App, AppContext, AsyncApp, Context, Entity, EventEmitter, FutureExt as _, SharedString,
+    Subscription, Task, WeakEntity,
 };
 use language::{Anchor, Buffer, BufferEvent, Point, ToOffset, ToPoint};
 use project::{Project, ProjectEntryId, ProjectItem, lsp_store::OpenLspBufferHandle};
 use std::{
+    cell::Cell,
     cmp,
     collections::VecDeque,
     ops::Range,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 use text::{Edit, Patch, Rope};
 use util::{RangeExt, ResultExt as _};
@@ -45,6 +48,10 @@ pub enum UndoBufferStatus {
         had_existing_content: bool,
     },
 }
+
+/// How long a reject or undo may take to save before it's dropped, so one save that hangs,
+/// say on a remote project that stopped answering, can't hold up every later one.
+const REJECT_STEP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What a reject still has to do on disk.
 enum RejectWrite {
@@ -955,8 +962,11 @@ impl ActionLog {
             cx,
         );
         cx.background_spawn(async move {
-            step.await
-                .unwrap_or_else(|| Err(anyhow::anyhow!("rejecting edits was cancelled")))
+            step.await.unwrap_or_else(|| {
+                Err(anyhow::anyhow!(
+                    "rejecting edits was cancelled or timed out"
+                ))
+            })
         })
     }
 
@@ -968,11 +978,24 @@ impl ActionLog {
         telemetry: Option<ActionLogTelemetry>,
         cx: &mut Context<Self>,
     ) -> Task<bool> {
+        let recorded_undo = Rc::new(Cell::new(false));
         let step = self.run_in_order(
-            move |this, cx| this.reject_and_record_undo(ranges_by_buffer, telemetry, cx),
+            {
+                let recorded_undo = recorded_undo.clone();
+                move |this, cx| {
+                    let (has_undo, rejects) =
+                        this.reject_and_record_undo(ranges_by_buffer, telemetry, cx);
+                    recorded_undo.set(has_undo);
+                    rejects
+                }
+            },
             cx,
         );
-        cx.background_spawn(async move { step.await.unwrap_or(false) })
+        // The undo is recorded when the reject runs, even if its saves then time out.
+        cx.spawn(async move |_, _| {
+            step.await;
+            recorded_undo.get()
+        })
     }
 
     fn reject_and_record_undo(
@@ -980,7 +1003,7 @@ impl ActionLog {
         ranges_by_buffer: Vec<(Entity<Buffer>, Vec<Range<Anchor>>)>,
         telemetry: Option<ActionLogTelemetry>,
         cx: &mut Context<Self>,
-    ) -> Task<bool> {
+    ) -> (bool, Task<()>) {
         let mut undo_buffers = Vec::new();
         let mut rejects = Vec::new();
         for (buffer, buffer_ranges) in ranges_by_buffer {
@@ -995,12 +1018,12 @@ impl ActionLog {
                 buffers: undo_buffers,
             });
         }
-        cx.background_spawn(async move {
+        let rejects = cx.background_spawn(async move {
             for result in futures::future::join_all(rejects).await {
                 result.log_err();
             }
-            has_undo
-        })
+        });
+        (has_undo, rejects)
     }
 
     /// Reverts the edits in the buffer and starts writing it to disk right away, before
@@ -1287,6 +1310,7 @@ impl ActionLog {
                     })
                     .collect();
                 this.reject_and_record_undo(ranges_by_buffer, telemetry, cx)
+                    .1
             },
             cx,
         );
@@ -1301,8 +1325,8 @@ impl ActionLog {
     /// reports the change once it's on disk. A save writes whatever the buffer holds when it
     /// starts, so no other reject or undo may change a buffer between a step's change and its
     /// save, and two writes to one file may land in either order. So a step runs right away
-    /// only if no earlier one is still running, and otherwise after it finishes. The step
-    /// runs even if the returned task is dropped, so later ones can't skip ahead.
+    /// only if no earlier one is still running, and otherwise after it finishes or times out.
+    /// The step runs even if the returned task is dropped, so later ones can't skip ahead.
     fn run_in_order<R: 'static>(
         &mut self,
         step: impl FnOnce(&mut Self, &mut Context<Self>) -> Task<R> + 'static,
@@ -1331,7 +1355,18 @@ impl ActionLog {
                     step
                 }
             };
-            let result = step.await;
+            // On timeout the step is dropped, so its notice is never sent. A write that's already
+            // running can't be stopped and may still land after the next step's, but that beats
+            // holding up every later reject and undo for good.
+            let result = step
+                .with_timeout(REJECT_STEP_TIMEOUT, cx.background_executor())
+                .await
+                .inspect_err(|_| {
+                    log::warn!(
+                        "a reject or undo didn't save within {REJECT_STEP_TIMEOUT:?}, skipping it"
+                    )
+                })
+                .ok();
             this.update(cx, |this, _| {
                 if this
                     .last_step
@@ -1343,7 +1378,9 @@ impl ActionLog {
             })
             .ok();
             drop(done_tx);
-            result_tx.send(result).ok();
+            if let Some(result) = result {
+                result_tx.send(result).ok();
+            }
         })
         .detach();
         cx.spawn(async move |_, _| result_rx.await.ok())
@@ -2889,6 +2926,62 @@ mod tests {
             ]
         );
         assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), "a\nB\nc\n");
+    }
+
+    #[gpui::test]
+    async fn test_hung_save_times_out(cx: &mut TestAppContext) {
+        let (fs, _project, action_log, buffer) = file_with_saved_agent_edit(cx).await;
+        let notices = record_notices_with_disk(&action_log, &fs, cx);
+
+        // A step whose save never finishes, with a reject queued behind it.
+        let (hung, reject) = action_log.update(cx, |log, cx| {
+            let hung = log.run_in_order(
+                |_, cx| cx.background_spawn(futures::future::pending::<()>()),
+                cx,
+            );
+            let reject = log.reject_edits_in_ranges(
+                buffer.clone(),
+                vec![Point::new(1, 0)..Point::new(1, 0)],
+                None,
+                cx,
+            );
+            (hung, reject)
+        });
+        cx.executor()
+            .advance_clock(REJECT_STEP_TIMEOUT - Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), "a\nB\nc\n");
+        assert!(notices.borrow().is_empty());
+
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(hung.await, None);
+        reject.await.unwrap();
+        assert_eq!(
+            *notices.borrow(),
+            vec![("rejected", "a\nb\nc\n".to_string())]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_queued_step_gets_its_own_timeout(cx: &mut TestAppContext) {
+        let (_fs, _project, action_log, _buffer) = file_with_saved_agent_edit(cx).await;
+        let step_time = REJECT_STEP_TIMEOUT * 2 / 3;
+
+        // Each step alone fits the timeout, but not both together.
+        let (first, second) = action_log.update(cx, |log, cx| {
+            let first =
+                log.run_in_order(move |_, cx| cx.background_executor().timer(step_time), cx);
+            let second =
+                log.run_in_order(move |_, cx| cx.background_executor().timer(step_time), cx);
+            (first, second)
+        });
+        cx.executor().advance_clock(step_time);
+        cx.run_until_parked();
+        cx.executor().advance_clock(step_time);
+        cx.run_until_parked();
+        assert_eq!(first.await, Some(()));
+        assert_eq!(second.await, Some(()));
     }
 
     #[gpui::test]
