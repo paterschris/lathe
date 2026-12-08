@@ -2910,8 +2910,6 @@ mod tests {
         }
     }
 
-    /// Has the agent edit a file in a new session, rejects that edit and undoes
-    /// the reject, and returns the notifications the agent received.
     async fn reject_and_undo_an_edit(
         asks_for_rejections: bool,
         cx: &mut gpui::TestAppContext,

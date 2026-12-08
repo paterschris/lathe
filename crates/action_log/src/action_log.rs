@@ -2563,7 +2563,6 @@ mod tests {
         );
     }
 
-    /// Records the events the action log emits.
     fn record_events(
         action_log: &Entity<ActionLog>,
         cx: &mut TestAppContext,
