@@ -162,9 +162,13 @@ impl BinaryDownloadConsent {
             }
         });
 
+        let requester = ConsentRequester(sender);
+        cx.set_global(node_runtime::GlobalDownloadConsent(node_download_consent(
+            requester.clone(),
+        )));
         cx.set_global(GlobalBinaryDownloadConsent {
             entity,
-            requester: ConsentRequester(sender),
+            requester,
             _service_task: service_task,
         });
     }
@@ -300,6 +304,36 @@ fn is_approved(approvals: &HashMap<Arc<str>, Arc<str>>, request: &BinaryDownload
         .version
         .as_ref()
         .is_some_and(|version| approved.as_ref() == version.as_ref())
+}
+
+/// Routes Node.js and npm downloads, which upstream manages through `experimental.permissions`,
+/// through the same consent as every other download so `allow_binary_downloads` still covers them.
+fn node_download_consent(requester: ConsentRequester) -> node_runtime::DownloadConsent {
+    Arc::new(move |request: node_runtime::NodeDownloadRequest| {
+        let requester = requester.clone();
+        Box::pin(async move {
+            let (kind, url) = if request.is_npm_package {
+                (
+                    BinaryDownloadKind::NpmPackages,
+                    "https://registry.npmjs.org",
+                )
+            } else {
+                (BinaryDownloadKind::NodeRuntime, "https://nodejs.org")
+            };
+            let outcome = requester
+                .request(BinaryDownloadRequest {
+                    name: request.name.into(),
+                    version: request.version.map(Into::into),
+                    url: url.into(),
+                    kind,
+                    // npm and the Node.js release archive are fetched over TLS but without a
+                    // per-artifact checksum Lathe verifies.
+                    verified: false,
+                })
+                .await;
+            outcome == ConsentOutcome::Granted
+        })
+    })
 }
 
 fn persist_approvals(approvals: Vec<(SharedString, SharedString)>, cx: &mut App) {
