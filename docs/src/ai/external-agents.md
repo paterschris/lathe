@@ -199,10 +199,13 @@ it returns from `initialize`:
 }
 ```
 
-| Key                         | What Lathe does                                                                                                      |
-| --------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `lathe/edit_rejections`     | Tells the agent which of its edits the user rejected in review, so it doesn't build on code that is no longer there. |
-| `lathe/skip_saved_defaults` | Starts new sessions with the agent's own mode and options, instead of the user's last picks for that agent.          |
+Over the ACP v2 beta, `initialize` returns them in `capabilities` instead of
+`agentCapabilities`, so the same `_meta` goes there.
+
+| Key                         | What Lathe does                                                                                                                             |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lathe/edit_rejections`     | Tells the agent which of its edits the user rejected in review, so it doesn't build on code that is no longer there.                        |
+| `lathe/skip_saved_defaults` | Starts new sessions with the agent's own mode and options. The user's picks apply only to the current session and aren't saved as defaults. |
 
 With `lathe/edit_rejections`, Lathe sends a `_lathe/edits_rejected` notification
 whenever the user rejects the agent's edits, and `_lathe/reject_undone` when they

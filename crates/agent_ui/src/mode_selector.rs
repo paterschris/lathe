@@ -18,6 +18,8 @@ pub struct ModeSelector {
     agent_server: Rc<dyn AgentServer>,
     menu_handle: PopoverMenuHandle<ContextMenu>,
     fs: Arc<dyn Fs>,
+    /// False when the agent picks its own defaults, so picks only apply to this session.
+    saves_default: bool,
     setting_mode: bool,
 }
 
@@ -26,12 +28,14 @@ impl ModeSelector {
         session_modes: Rc<dyn AgentSessionModes>,
         agent_server: Rc<dyn AgentServer>,
         fs: Arc<dyn Fs>,
+        saves_default: bool,
     ) -> Self {
         Self {
             connection: session_modes,
             agent_server,
             menu_handle: PopoverMenuHandle::default(),
             fs,
+            saves_default,
             setting_mode: false,
         }
     }
@@ -63,8 +67,10 @@ impl ModeSelector {
     }
 
     pub fn set_mode(&mut self, mode: acp::SessionConfigValueId, cx: &mut Context<Self>) {
-        self.agent_server
-            .set_default_mode(Some(mode.clone()), self.fs.clone(), cx);
+        if self.saves_default {
+            self.agent_server
+                .set_default_mode(Some(mode.clone()), self.fs.clone(), cx);
+        }
 
         let task = self.connection.set_mode(mode, cx);
         self.setting_mode = true;
@@ -214,7 +220,7 @@ mod tests {
         cx.update(|cx| {
             let session_modes: Rc<dyn AgentSessionModes> = session_modes.clone();
             let agent_server: Rc<dyn AgentServer> = agent_server.clone();
-            let selector = cx.new(|_| ModeSelector::new(session_modes, agent_server, fs));
+            let selector = cx.new(|_| ModeSelector::new(session_modes, agent_server, fs, true));
 
             selector.update(cx, |selector, cx| {
                 selector.set_mode(acp::SessionConfigValueId::new("manual"), cx);
@@ -232,13 +238,36 @@ mod tests {
     }
 
     #[gpui::test]
+    fn setting_mode_saves_no_default_for_agents_that_pick_their_own(cx: &mut TestAppContext) {
+        let agent_server = Rc::new(TestAgentServer::default());
+        let session_modes = Rc::new(TestSessionModes::new());
+        let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
+
+        cx.update(|cx| {
+            let session_modes: Rc<dyn AgentSessionModes> = session_modes.clone();
+            let agent_server: Rc<dyn AgentServer> = agent_server.clone();
+            let selector = cx.new(|_| ModeSelector::new(session_modes, agent_server, fs, false));
+
+            selector.update(cx, |selector, cx| {
+                selector.set_mode(acp::SessionConfigValueId::new("manual"), cx);
+            });
+        });
+
+        assert!(agent_server.saved_defaults.lock().is_empty());
+        assert_eq!(
+            session_modes.set_modes.borrow().as_slice(),
+            &[acp::SessionConfigValueId::new("manual")]
+        );
+    }
+
+    #[gpui::test]
     fn cycling_modes_preserves_choice_order_and_wraps(cx: &mut TestAppContext) {
         let agent_server = Rc::new(TestAgentServer::default());
         let session_modes = Rc::new(TestSessionModes::new());
         let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
         let cx = cx.add_empty_window();
         let selector = cx.new_window_entity(|_window, _cx| {
-            ModeSelector::new(session_modes.clone(), agent_server.clone(), fs)
+            ModeSelector::new(session_modes.clone(), agent_server.clone(), fs, true)
         });
 
         for _ in 0..3 {

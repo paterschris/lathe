@@ -868,10 +868,6 @@ impl AcpV2Connection {
                 .is_some_and(|session| session.options.is_some())
     }
 
-    fn skips_saved_defaults(&self) -> bool {
-        self.asks_for_lathe_extension(super::v1::SKIP_SAVED_DEFAULTS_META_KEY)
-    }
-
     fn initial_config_options(&self, cx: &App) -> Vec<acp::InitialSessionConfigOption> {
         if self.skips_saved_defaults() {
             return Vec::new();
@@ -1858,6 +1854,10 @@ impl AgentConnection for AcpV2Connection {
             session_id.clone(),
             move |message| connection.send_notification(message),
         )) as _)
+    }
+
+    fn skips_saved_defaults(&self) -> bool {
+        self.asks_for_lathe_extension(super::v1::SKIP_SAVED_DEFAULTS_META_KEY)
     }
 
     fn session_config_options(

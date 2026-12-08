@@ -186,6 +186,19 @@ impl AcpConnectionDefaults {
         *self.config_options.borrow_mut() = config_options;
     }
 
+    /// Defaults for an agent that answered `initialize` with `capabilities`.
+    fn for_agent(
+        mode: Option<acp_v2::SessionConfigValueId>,
+        config_options: HashMap<String, AgentConfigOptionValue>,
+        capabilities: &acp::AgentCapabilities,
+    ) -> Self {
+        Self::new(
+            mode,
+            config_options,
+            asks_for_lathe_extension(capabilities, SKIP_SAVED_DEFAULTS_META_KEY),
+        )
+    }
+
     fn refresh_from_settings(&self, agent_id: &AgentId, cx: &App) {
         if self.skipped {
             return;
@@ -798,10 +811,10 @@ impl AcpConnection {
             })
             .collect();
         cx.update(|cx| AdvertisedAuthMethods::record(agent_id.0.as_ref(), auth_method_names, cx));
-        let defaults = AcpConnectionDefaults::new(
+        let defaults = AcpConnectionDefaults::for_agent(
             default_mode,
             default_config_options,
-            asks_for_lathe_extension(&response.agent_capabilities, SKIP_SAVED_DEFAULTS_META_KEY),
+            &response.agent_capabilities,
         );
         let settings_subscription = cx.update({
             let agent_id = agent_id.clone();
@@ -864,11 +877,8 @@ impl AcpConnection {
         cx: &mut App,
     ) -> Self {
         let agent_id = AgentId::new("test");
-        let defaults = AcpConnectionDefaults::new(
-            None,
-            HashMap::default(),
-            asks_for_lathe_extension(&agent_capabilities, SKIP_SAVED_DEFAULTS_META_KEY),
-        );
+        let defaults =
+            AcpConnectionDefaults::for_agent(None, HashMap::default(), &agent_capabilities);
         let settings_subscription = defaults.observe_settings(agent_id.clone(), cx);
 
         Self {
@@ -2008,6 +2018,10 @@ impl AgentConnection for AcpConnection {
         )
     }
 
+    fn skips_saved_defaults(&self) -> bool {
+        self.defaults.skipped
+    }
+
     fn set_title(
         &self,
         session_id: &acp_v2::SessionId,
@@ -2346,6 +2360,7 @@ pub mod test_support {
                     auth_elicitation_request,
                     auth_elicitation_response,
                     auth_elicitation_completion,
+                    fake_agent_capabilities(),
                     cx,
                 )
                 .await?;
@@ -2533,6 +2548,10 @@ pub mod test_support {
             self.inner.edit_rejections(session_id)
         }
 
+        fn skips_saved_defaults(&self) -> bool {
+            self.inner.skips_saved_defaults()
+        }
+
         fn set_title(
             &self,
             session_id: &acp_v2::SessionId,
@@ -2581,6 +2600,7 @@ pub mod test_support {
             Mutex<Option<async_channel::Sender<acp::CreateElicitationResponse>>>,
         >,
         auth_elicitation_completion: Arc<Mutex<Option<acp::CompleteElicitationNotification>>>,
+        agent_capabilities: acp::AgentCapabilities,
         cx: &mut AsyncApp,
     ) -> Result<FakeAcpConnectionHarness> {
         let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
@@ -2609,14 +2629,7 @@ pub mod test_support {
                 async move |req: acp::InitializeRequest, responder, _cx| {
                     responder.respond(
                         acp::InitializeResponse::new(req.protocol_version)
-                            .agent_capabilities(
-                                acp::AgentCapabilities::default()
-                                    .load_session(true)
-                                    .session_capabilities(
-                                        acp::SessionCapabilities::default()
-                                            .close(acp::SessionCloseCapabilities::new()),
-                                    ),
-                            )
+                            .agent_capabilities(agent_capabilities.clone())
                             .auth_methods(vec![acp::AuthMethod::Agent(acp::AuthMethodAgent::new(
                                 "login", "Login",
                             ))]),
@@ -2808,8 +2821,24 @@ pub mod test_support {
         })
     }
 
+    pub fn fake_agent_capabilities() -> acp::AgentCapabilities {
+        acp::AgentCapabilities::default()
+            .load_session(true)
+            .session_capabilities(
+                acp::SessionCapabilities::default().close(acp::SessionCloseCapabilities::new()),
+            )
+    }
+
     pub async fn connect_fake_acp_connection(
         project: Entity<Project>,
+        cx: &mut gpui::TestAppContext,
+    ) -> FakeAcpConnectionHarness {
+        connect_fake_acp_connection_with_capabilities(project, fake_agent_capabilities(), cx).await
+    }
+
+    pub async fn connect_fake_acp_connection_with_capabilities(
+        project: Entity<Project>,
+        agent_capabilities: acp::AgentCapabilities,
         cx: &mut gpui::TestAppContext,
     ) -> FakeAcpConnectionHarness {
         cx.update(|cx| {
@@ -2825,6 +2854,7 @@ pub mod test_support {
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(None)),
+            agent_capabilities,
             &mut cx.to_async(),
         )
         .await
@@ -2854,6 +2884,7 @@ pub mod test_support {
             Arc::new(Mutex::new(Some(request))),
             Arc::new(Mutex::new(Some(response_tx))),
             Arc::new(Mutex::new(None)),
+            fake_agent_capabilities(),
             &mut cx.to_async(),
         )
         .await
@@ -2886,6 +2917,7 @@ pub mod test_support {
             Arc::new(Mutex::new(Some(request))),
             Arc::new(Mutex::new(Some(response_tx))),
             Arc::new(Mutex::new(Some(completion))),
+            fake_agent_capabilities(),
             &mut cx.to_async(),
         )
         .await
@@ -7258,6 +7290,173 @@ mod tests {
 
         assert_eq!(harness.connection.defaults.mode(), None);
         assert_eq!(harness.connection.defaults.config_option("mode"), None);
+    }
+
+    #[test]
+    fn lathe_extensions_need_a_boolean_true() {
+        for (value, asks) in [
+            (serde_json::json!(true), true),
+            (serde_json::json!(false), false),
+            (serde_json::json!("true"), false),
+            (serde_json::json!(1), false),
+            (serde_json::Value::Null, false),
+        ] {
+            let capabilities = acp::AgentCapabilities::default().meta(acp::Meta::from_iter([(
+                SKIP_SAVED_DEFAULTS_META_KEY.into(),
+                value.clone(),
+            )]));
+            assert_eq!(
+                asks_for_lathe_extension(&capabilities, SKIP_SAVED_DEFAULTS_META_KEY),
+                asks,
+                "{value}"
+            );
+        }
+        assert!(!asks_for_lathe_extension(
+            &acp::AgentCapabilities::default(),
+            SKIP_SAVED_DEFAULTS_META_KEY
+        ));
+    }
+
+    #[gpui::test]
+    async fn agents_that_skip_saved_defaults_get_none_in_new_sessions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (request, mode_requests) = new_session_with_saved_defaults(false, cx).await;
+        assert_eq!(
+            serde_json::to_value(&request.config_options).expect("serialize"),
+            serde_json::json!([{"configId": "model", "value": "large"}]),
+        );
+        assert_eq!(mode_requests, ["manual"]);
+
+        let (request, mode_requests) = new_session_with_saved_defaults(true, cx).await;
+        assert!(request.config_options.is_empty());
+        assert!(mode_requests.is_empty());
+    }
+
+    /// Returns the `session/new` request and the modes the client then set.
+    async fn new_session_with_saved_defaults(
+        skips_saved_defaults: bool,
+        cx: &mut gpui::TestAppContext,
+    ) -> (acp::NewSessionRequest, Vec<String>) {
+        init_settings_test(cx);
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree("/", serde_json::json!({ "a": {} })).await;
+        let project = project::Project::test(fs, [std::path::Path::new("/a")], cx).await;
+        let mut capabilities = test_support::fake_agent_capabilities();
+        capabilities.session_capabilities.options = Some(acp::SessionOptionsCapabilities::new());
+        if skips_saved_defaults {
+            capabilities.meta = Some(acp::Meta::from_iter([(
+                SKIP_SAVED_DEFAULTS_META_KEY.into(),
+                true.into(),
+            )]));
+        }
+        let mut harness = test_support::connect_fake_acp_connection_with_capabilities(
+            project.clone(),
+            capabilities,
+            cx,
+        )
+        .await;
+        // Enabling the beta rewrites user settings, so the saved defaults come after it.
+        cx.update(|cx| crate::acp::set_acp_beta(true, cx));
+        cx.update(|cx| {
+            AllAgentServersSettings::override_global(
+                AllAgentServersSettings(HashMap::from_iter([(
+                    "test".to_string(),
+                    settings::CustomAgentServerSettings::Custom {
+                        path: PathBuf::from("test-agent"),
+                        args: Vec::new(),
+                        env: HashMap::default(),
+                        default_mode: Some("manual".to_string()),
+                        approval: None,
+                        default_config_options: HashMap::from_iter([(
+                            "model".to_string(),
+                            AgentConfigOptionValue::from("large"),
+                        )]),
+                        favorite_config_option_values: HashMap::default(),
+                    }
+                    .into(),
+                )])),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let new_requests = Arc::new(Mutex::new(Vec::new()));
+        let mode_requests = Arc::new(Mutex::new(Vec::new()));
+        let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
+        let _agent_io_task = cx.background_spawn(
+            Agent
+                .v1()
+                .name("saved-defaults-test-agent")
+                .on_receive_request(
+                    {
+                        let new_requests = new_requests.clone();
+                        async move |request: acp::NewSessionRequest, responder, _cx| {
+                            new_requests.lock().expect("new requests").push(request);
+                            responder.respond(
+                                acp::NewSessionResponse::new("defaults-session").modes(
+                                    acp::SessionModeState::new(
+                                        "auto",
+                                        vec![
+                                            acp::SessionMode::new("auto", "Auto"),
+                                            acp::SessionMode::new("manual", "Manual"),
+                                        ],
+                                    ),
+                                ),
+                            )
+                        }
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    {
+                        let mode_requests = mode_requests.clone();
+                        async move |request: acp::SetSessionModeRequest, responder, _cx| {
+                            mode_requests
+                                .lock()
+                                .expect("mode requests")
+                                .push(request.mode_id.to_string());
+                            responder.respond(acp::SetSessionModeResponse::default())
+                        }
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_transport),
+        );
+        let (connection_tx, connection_rx) = futures::channel::oneshot::channel();
+        let _client_io_task = cx.background_spawn(connect_client_future(
+            "saved-defaults-test-client",
+            client_transport,
+            harness.connection.dispatch_tx.clone(),
+            connection_tx,
+            futures::future::pending(),
+        ));
+        Rc::get_mut(&mut harness.connection)
+            .expect("test harness should own the only ACP connection handle")
+            .connection = connection_rx.await.expect("receive SDK connection");
+        assert_eq!(
+            harness.connection.skips_saved_defaults(),
+            skips_saved_defaults
+        );
+
+        cx.update(|cx| {
+            harness.connection.clone().new_session(
+                project,
+                PathList::new(&[std::path::PathBuf::from("/a")]),
+                cx,
+            )
+        })
+        .await
+        .expect("new session");
+        cx.run_until_parked();
+
+        let request = new_requests
+            .lock()
+            .expect("new requests")
+            .pop()
+            .expect("session/new request");
+        let mode_requests = mode_requests.lock().expect("mode requests").clone();
+        (request, mode_requests)
     }
 
     #[gpui::test]
