@@ -111,6 +111,22 @@ fn npm_install_request(packages: &[(&str, Option<&str>)]) -> NodeDownloadRequest
     }
 }
 
+fn node_download_refused_error(options: &NodeBinaryOptions) -> anyhow::Error {
+    if options.allow_path_lookup {
+        anyhow!(
+            "no Node.js was found on your PATH, and `allow_binary_downloads` is `false` in \
+            settings so a managed copy was not downloaded. Install Node.js on your PATH or set \
+            `node.path`."
+        )
+    } else {
+        anyhow!(
+            "`node.ignore_system_version` is `true` and `allow_binary_downloads` is `false` in \
+            settings, so there is no way to obtain Node.js. Set `node.path` to a Node.js binary, \
+            or change one of those settings."
+        )
+    }
+}
+
 /// Splits an npm package spec such as `@scope/name@1.2.3` into name and version.
 ///
 /// A dist-tag such as `latest` resolves to different code over time, so it is not a version an
@@ -250,18 +266,7 @@ impl ManagedResource for Npm {
                     None
                 }
             } else {
-                if context.options.allow_path_lookup {
-                    bail!(
-                        "no Node.js was found on your PATH, and `allow_binary_downloads` is \
-                        `false` in settings so a managed copy was not downloaded. Install Node.js \
-                        on your PATH or set `node.path`."
-                    );
-                }
-                bail!(
-                    "`node.ignore_system_version` is `true` and `allow_binary_downloads` is \
-                    `false` in settings, so there is no way to obtain Node.js. Set `node.path` to \
-                    a Node.js binary, or change one of those settings."
-                );
+                return Err(node_download_refused_error(&context.options));
             };
 
         if let Some(instance) = instance {
