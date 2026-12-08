@@ -69,6 +69,8 @@ const PARAMETERIZED_MODEL_PICKER_META_KEY: &str = "parameterizedModelPicker";
 /// An agent sets this to `true` in its capabilities' `_meta` to be told which of its edits
 /// the user rejected in review, through the two notifications below.
 pub(super) const EDIT_REJECTIONS_META_KEY: &str = "lathe/edit_rejections";
+/// An agent sets this to `true` in its capabilities' `_meta` to start each session with its
+/// own defaults: Lathe then neither applies nor saves the mode and options the user picked.
 pub(super) const SKIP_SAVED_DEFAULTS_META_KEY: &str = "lathe/skip_saved_defaults";
 const EDITS_REJECTED_METHOD: &str = "_lathe/edits_rejected";
 const REJECT_UNDONE_METHOD: &str = "_lathe/reject_undone";

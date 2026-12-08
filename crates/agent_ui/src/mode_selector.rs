@@ -19,7 +19,7 @@ pub struct ModeSelector {
     menu_handle: PopoverMenuHandle<ContextMenu>,
     fs: Arc<dyn Fs>,
     /// False when the agent picks its own defaults, so picks only apply to this session.
-    saves_default: bool,
+    saves_defaults: bool,
     setting_mode: bool,
 }
 
@@ -28,14 +28,14 @@ impl ModeSelector {
         session_modes: Rc<dyn AgentSessionModes>,
         agent_server: Rc<dyn AgentServer>,
         fs: Arc<dyn Fs>,
-        saves_default: bool,
+        saves_defaults: bool,
     ) -> Self {
         Self {
             connection: session_modes,
             agent_server,
             menu_handle: PopoverMenuHandle::default(),
             fs,
-            saves_default,
+            saves_defaults,
             setting_mode: false,
         }
     }
@@ -67,7 +67,7 @@ impl ModeSelector {
     }
 
     pub fn set_mode(&mut self, mode: acp::SessionConfigValueId, cx: &mut Context<Self>) {
-        if self.saves_default {
+        if self.saves_defaults {
             self.agent_server
                 .set_default_mode(Some(mode.clone()), self.fs.clone(), cx);
         }

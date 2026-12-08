@@ -1243,7 +1243,7 @@ fn set_config_option_and_default(
     config_id: acp::SessionConfigId,
     value: acp::SessionConfigOptionValue,
     fs: Arc<dyn Fs>,
-    saves_default: bool,
+    saves_defaults: bool,
     window: &Window,
     cx: &mut App,
 ) -> Task<anyhow::Result<()>> {
@@ -1267,7 +1267,7 @@ fn set_config_option_and_default(
                 return Err(error);
             }
         };
-        if !saves_default {
+        if !saves_defaults {
             return Ok(());
         }
         // Saving the request would make rejected or normalized choices future defaults.
@@ -1289,7 +1289,7 @@ fn toggle_boolean_config_option(
     agent_server: Rc<dyn AgentServer>,
     config_id: acp::SessionConfigId,
     fs: Arc<dyn Fs>,
-    saves_default: bool,
+    saves_defaults: bool,
     window: &Window,
     cx: &mut App,
 ) {
@@ -1310,7 +1310,7 @@ fn toggle_boolean_config_option(
         config_id,
         acp::SessionConfigOptionValue::boolean(!boolean.current_value),
         fs,
-        saves_default,
+        saves_defaults,
         window,
         cx,
     )
