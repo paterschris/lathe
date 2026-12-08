@@ -28115,7 +28115,6 @@ mod tests {
                         None,
                         cx,
                     )
-                    .0
                 })
                 .await
                 .unwrap();
@@ -28150,12 +28149,8 @@ mod tests {
         let action_log = thread.read_with(cx, |thread, _| thread.action_log().clone());
         let (first, second) = action_log.update(cx, |log, cx| {
             let range = vec![Point::new(1, 0)..Point::new(1, 0)];
-            let first = log
-                .reject_edits_in_ranges(buffer.clone(), range.clone(), None, cx)
-                .0;
-            let second = log
-                .reject_edits_in_ranges(buffer.clone(), range, None, cx)
-                .0;
+            let first = log.reject_edits_in_ranges(buffer.clone(), range.clone(), None, cx);
+            let second = log.reject_edits_in_ranges(buffer.clone(), range, None, cx);
             (first, second)
         });
         first.await.unwrap();

@@ -1,6 +1,6 @@
 use crate::{Keep, KeepAll, OpenAgentDiff, Reject, RejectAll};
 use acp_thread::{AcpThread, AcpThreadEvent};
-use action_log::{ActionLogTelemetry, LastRejectUndo};
+use action_log::ActionLogTelemetry;
 use agent_settings::AgentSettings;
 use anyhow::Result;
 use buffer_diff::DiffHunkStatus;
@@ -415,33 +415,24 @@ fn reject_edits_in_ranges(
 
     let action_log = thread.read(cx).action_log().clone();
     let telemetry = ActionLogTelemetry::from(thread.read(cx));
-    let mut undo_buffers = Vec::new();
-
-    for (buffer, ranges) in ranges_by_buffer {
-        action_log
-            .update(cx, |action_log, cx| {
-                let (task, undo_info) =
-                    action_log.reject_edits_in_ranges(buffer, ranges, Some(telemetry.clone()), cx);
-                undo_buffers.extend(undo_info);
-                task
-            })
-            .detach_and_log_err(cx);
-    }
-    if !undo_buffers.is_empty() {
-        action_log.update(cx, |action_log, _cx| {
-            action_log.set_last_reject_undo(LastRejectUndo {
-                buffers: undo_buffers,
-            });
-        });
-
-        if let Some(workspace) = workspace.upgrade() {
-            cx.defer(move |cx| {
-                workspace.update(cx, |workspace, cx| {
+    let reject = action_log.update(cx, |action_log, cx| {
+        action_log.reject_edits_for_undo(
+            ranges_by_buffer.into_iter().collect(),
+            Some(telemetry),
+            cx,
+        )
+    });
+    cx.spawn(async move |_, cx| {
+        // An undo may already have taken the reject back while it was saving.
+        if reject.await && action_log.read_with(cx, |action_log, _| action_log.has_pending_undo()) {
+            workspace
+                .update(cx, |workspace, cx| {
                     crate::ui::show_undo_reject_toast(workspace, action_log, cx);
-                });
-            });
+                })
+                .ok();
         }
-    }
+    })
+    .detach();
 }
 
 fn update_editor_selection(

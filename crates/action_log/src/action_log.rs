@@ -1,6 +1,6 @@
 use anyhow::{Context as _, Result};
 use buffer_diff::BufferDiff;
-use collections::{BTreeMap, HashMap, HashSet};
+use collections::{BTreeMap, HashMap};
 use fs::MTime;
 use futures::{
     FutureExt, StreamExt,
@@ -8,8 +8,8 @@ use futures::{
     future::Shared,
 };
 use gpui::{
-    App, AppContext, AsyncApp, Context, Entity, EntityId, EventEmitter, SharedString, Subscription,
-    Task, WeakEntity,
+    App, AppContext, AsyncApp, Context, Entity, EventEmitter, SharedString, Subscription, Task,
+    WeakEntity,
 };
 use language::{Anchor, Buffer, BufferEvent, Point, ToOffset, ToPoint};
 use project::{Project, ProjectEntryId, ProjectItem, lsp_store::OpenLspBufferHandle};
@@ -102,8 +102,8 @@ pub struct ActionLog {
     linked_action_log: Option<Entity<ActionLog>>,
     /// Stores undo information for the most recent reject operation
     last_reject_undo: Option<LastRejectUndo>,
-    /// Per buffer, resolves once the latest reject or undo of it is on disk and reported.
-    last_steps: HashMap<EntityId, Shared<oneshot::Receiver<()>>>,
+    /// Resolves once the latest reject or undo is on disk and reported.
+    last_step: Option<Shared<oneshot::Receiver<()>>>,
     /// Tracks the last time files were read by the agent, to detect external modifications
     file_read_times: HashMap<PathBuf, MTime>,
     /// Whether to keep a history of the user's recent edits to each tracked buffer, which
@@ -122,7 +122,7 @@ impl ActionLog {
             project,
             linked_action_log: None,
             last_reject_undo: None,
-            last_steps: HashMap::default(),
+            last_step: None,
             file_read_times: HashMap::default(),
             record_user_updates: false,
         }
@@ -927,10 +927,88 @@ impl ActionLog {
         }
     }
 
+    /// Rejects the edits in `buffer_ranges`. Rejects and undos run one at a time, in the order
+    /// the user made them.
     pub fn reject_edits_in_ranges(
         &mut self,
         buffer: Entity<Buffer>,
         buffer_ranges: Vec<Range<impl language::ToPoint>>,
+        telemetry: Option<ActionLogTelemetry>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        // Anchors keep the ranges on the same text if an earlier reject or undo runs first.
+        let buffer_ranges = {
+            let snapshot = buffer.read(cx);
+            buffer_ranges
+                .into_iter()
+                .map(|range| {
+                    snapshot.anchor_before(range.start.to_point(snapshot))
+                        ..snapshot.anchor_after(range.end.to_point(snapshot))
+                })
+                .collect::<Vec<_>>()
+        };
+        let step = self.run_in_order(
+            move |this, cx| {
+                this.reject_in_buffer(buffer, buffer_ranges, telemetry, cx)
+                    .0
+            },
+            cx,
+        );
+        cx.background_spawn(async move {
+            step.await
+                .unwrap_or_else(|| Err(anyhow::anyhow!("rejecting edits was cancelled")))
+        })
+    }
+
+    /// Rejects edits in several buffers as one reject that `undo_last_reject` can take back.
+    /// Resolves to whether there's anything to undo.
+    pub fn reject_edits_for_undo(
+        &mut self,
+        ranges_by_buffer: Vec<(Entity<Buffer>, Vec<Range<Anchor>>)>,
+        telemetry: Option<ActionLogTelemetry>,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
+        let step = self.run_in_order(
+            move |this, cx| this.reject_and_record_undo(ranges_by_buffer, telemetry, cx),
+            cx,
+        );
+        cx.background_spawn(async move { step.await.unwrap_or(false) })
+    }
+
+    fn reject_and_record_undo(
+        &mut self,
+        ranges_by_buffer: Vec<(Entity<Buffer>, Vec<Range<Anchor>>)>,
+        telemetry: Option<ActionLogTelemetry>,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
+        let mut undo_buffers = Vec::new();
+        let mut rejects = Vec::new();
+        for (buffer, buffer_ranges) in ranges_by_buffer {
+            let (reject, undo) =
+                self.reject_in_buffer(buffer, buffer_ranges, telemetry.clone(), cx);
+            undo_buffers.extend(undo);
+            rejects.push(reject);
+        }
+        let has_undo = !undo_buffers.is_empty();
+        if has_undo {
+            self.last_reject_undo = Some(LastRejectUndo {
+                buffers: undo_buffers,
+            });
+        }
+        cx.background_spawn(async move {
+            for result in futures::future::join_all(rejects).await {
+                result.log_err();
+            }
+            has_undo
+        })
+    }
+
+    /// Reverts the edits in the buffer and starts writing it to disk right away, before
+    /// anything else can change the buffer, so the file ends up with exactly this reject.
+    fn reject_in_buffer(
+        &mut self,
+        buffer: Entity<Buffer>,
+        buffer_ranges: Vec<Range<Anchor>>,
         telemetry: Option<ActionLogTelemetry>,
         cx: &mut Context<Self>,
     ) -> (Task<Result<()>>, Option<PerBufferUndo>) {
@@ -941,7 +1019,6 @@ impl ActionLog {
         let mut metrics = ActionLogMetrics::for_buffer(buffer.read(cx));
         let mut undo_info: Option<PerBufferUndo> = None;
         let path = buffer_abs_path(&self.project, &buffer, cx);
-        let buffer_id = buffer.entity_id();
         let mut rejected = Vec::new();
         let write = match &tracked_buffer.status {
             TrackedBufferStatus::Created {
@@ -1062,7 +1139,6 @@ impl ActionLog {
                         }
 
                         if revert {
-                            metrics.add_edit(edit);
                             let old_range = tracked_buffer
                                 .diff_base
                                 .point_to_offset(Point::new(edit.old.start, 0))
@@ -1080,6 +1156,12 @@ impl ActionLog {
                                 new_range.start.to_offset(buffer)..new_range.end.to_offset(buffer);
                             let agent_text =
                                 buffer.text_for_range(new_range_offset).collect::<String>();
+                            // An earlier reject may have reverted this hunk already, before the
+                            // diff caught up with it.
+                            if agent_text == old_text {
+                                continue;
+                            }
+                            metrics.add_edit(edit);
                             edits_for_undo.push((new_range.clone(), agent_text));
 
                             edits_to_revert.push((new_range, old_text));
@@ -1117,7 +1199,7 @@ impl ActionLog {
         if let Some(telemetry) = telemetry {
             telemetry_report_rejected_edits(&telemetry, metrics);
         }
-        let mut rejected = path
+        let rejected = path
             .map(|path| {
                 rejected
                     .into_iter()
@@ -1130,39 +1212,32 @@ impl ActionLog {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let project = self.project.clone();
-        let step = self.run_in_order(
-            [buffer_id],
-            async move |this, cx| {
-                let result = match write {
-                    Some(RejectWrite::Save(buffer)) => {
-                        project
-                            .update(cx, |project, cx| project.save_buffer(buffer, cx))
-                            .await
-                    }
-                    Some(RejectWrite::Delete(entry_id)) => {
-                        match project.update(cx, |project, cx| project.delete_entry(entry_id, cx)) {
-                            Some(delete) => delete.await,
-                            None => {
-                                rejected.clear();
-                                Ok(())
-                            }
-                        }
-                    }
-                    None => Ok(()),
-                };
-                // Report the reject only once it's on disk, where an agent may read the file.
-                if result.is_ok() && !rejected.is_empty() {
-                    this.update(cx, |_, cx| cx.emit(ActionLogEvent::EditsRejected(rejected)))
-                        .ok();
+        let write = match write {
+            Some(RejectWrite::Save(buffer)) => {
+                let save = self
+                    .project
+                    .update(cx, |project, cx| project.save_buffer(buffer, cx));
+                cx.background_spawn(async move { save.await.map(|()| true) })
+            }
+            Some(RejectWrite::Delete(entry_id)) => {
+                match self
+                    .project
+                    .update(cx, |project, cx| project.delete_entry(entry_id, cx))
+                {
+                    Some(delete) => cx.background_spawn(async move { delete.await.map(|()| true) }),
+                    None => Task::ready(Ok(false)),
                 }
-                result
-            },
-            cx,
-        );
-        let task = cx.background_spawn(async move {
-            step.await
-                .unwrap_or_else(|| Err(anyhow::anyhow!("rejecting edits was cancelled")))
+            }
+            None => Task::ready(Ok(true)),
+        };
+        let task = cx.spawn(async move |this, cx| {
+            let written = write.await?;
+            // Report the reject only once it's on disk, where an agent may read the file.
+            if written && !rejected.is_empty() {
+                this.update(cx, |_, cx| cx.emit(ActionLogEvent::EditsRejected(rejected)))
+                    .ok();
+            }
+            Ok(())
         });
         (task, undo_info)
     }
@@ -1200,79 +1275,74 @@ impl ActionLog {
         telemetry: Option<ActionLogTelemetry>,
         cx: &mut Context<Self>,
     ) -> Task<()> {
-        // Clear any previous undo state before starting a new reject operation
-        self.last_reject_undo = None;
-
-        let mut undo_buffers = Vec::new();
-        let mut futures = Vec::new();
-
-        for buffer in self
-            .changed_buffers(cx)
-            .map(|(buffer, _)| buffer)
-            .collect::<Vec<_>>()
-        {
-            let buffer_ranges = vec![Anchor::min_max_range_for_buffer(
-                buffer.read(cx).remote_id(),
-            )];
-            let (reject_task, undo_info) =
-                self.reject_edits_in_ranges(buffer, buffer_ranges, telemetry.clone(), cx);
-
-            if let Some(undo) = undo_info {
-                undo_buffers.push(undo);
-            }
-
-            futures.push(async move {
-                reject_task.await.log_err();
-            });
-        }
-
-        // Store the undo information if we have any
-        if !undo_buffers.is_empty() {
-            self.last_reject_undo = Some(LastRejectUndo {
-                buffers: undo_buffers,
-            });
-        }
-
-        let task = futures::future::join_all(futures);
+        let step = self.run_in_order(
+            move |this, cx| {
+                // Clear any previous undo state before starting a new reject operation
+                this.last_reject_undo = None;
+                let ranges_by_buffer = this
+                    .changed_buffers(cx)
+                    .map(|(buffer, _)| {
+                        let range = Anchor::min_max_range_for_buffer(buffer.read(cx).remote_id());
+                        (buffer, vec![range])
+                    })
+                    .collect();
+                this.reject_and_record_undo(ranges_by_buffer, telemetry, cx)
+            },
+            cx,
+        );
         cx.background_spawn(async move {
-            task.await;
+            step.await;
         })
     }
 
-    /// Runs a reject or undo's disk write and notice once every earlier one for the same
-    /// buffers has finished, so files and notices end up in the order the user acted.
-    /// The step runs even if the returned task is dropped, so later ones can't skip ahead.
+    /// Runs rejects and undos one at a time, in the order the user made them.
+    ///
+    /// `step` changes the buffers, starts writing them to disk and returns a task that
+    /// reports the change once it's on disk. A save writes whatever the buffer holds when it
+    /// starts, so no other reject or undo may change a buffer between a step's change and its
+    /// save, and two writes to one file may land in either order. So a step runs right away
+    /// only if no earlier one is still running, and otherwise after it finishes. The step
+    /// runs even if the returned task is dropped, so later ones can't skip ahead.
     fn run_in_order<R: 'static>(
         &mut self,
-        buffers: impl IntoIterator<Item = EntityId>,
-        step: impl AsyncFnOnce(WeakEntity<Self>, &mut AsyncApp) -> R + 'static,
+        step: impl FnOnce(&mut Self, &mut Context<Self>) -> Task<R> + 'static,
         cx: &mut Context<Self>,
     ) -> Task<Option<R>> {
         let (done_tx, done_rx) = oneshot::channel::<()>();
         let done_rx = done_rx.shared();
-        // A buffer listed twice would otherwise make the step wait on itself.
-        let buffers = buffers.into_iter().collect::<HashSet<_>>();
-        let earlier_steps = buffers
-            .iter()
-            .filter_map(|buffer_id| self.last_steps.insert(*buffer_id, done_rx.clone()))
-            .collect::<Vec<_>>();
+        enum Step<F, R> {
+            // Held here rather than in the action log, so the save goes on if it's dropped.
+            Started(Task<R>),
+            Queued(Shared<oneshot::Receiver<()>>, F),
+        }
+        let step = match self.last_step.replace(done_rx.clone()) {
+            None => Step::Started(step(self, cx)),
+            Some(earlier_step) => Step::Queued(earlier_step, step),
+        };
         let (result_tx, result_rx) = oneshot::channel();
         cx.spawn(async move |this, cx| {
-            futures::future::join_all(earlier_steps).await;
-            let result = step(this.clone(), cx).await;
-            drop(done_tx);
+            let step = match step {
+                Step::Started(step) => step,
+                Step::Queued(earlier_step, step) => {
+                    earlier_step.await.ok();
+                    let Ok(step) = this.update(cx, |this, cx| step(this, cx)) else {
+                        return;
+                    };
+                    step
+                }
+            };
+            let result = step.await;
             this.update(cx, |this, _| {
-                for buffer_id in &buffers {
-                    if this
-                        .last_steps
-                        .get(buffer_id)
-                        .is_some_and(|last_step| last_step.ptr_eq(&done_rx))
-                    {
-                        this.last_steps.remove(buffer_id);
-                    }
+                if this
+                    .last_step
+                    .as_ref()
+                    .is_some_and(|last_step| last_step.ptr_eq(&done_rx))
+                {
+                    this.last_step = None;
                 }
             })
             .ok();
+            drop(done_tx);
             result_tx.send(result).ok();
         })
         .detach();
@@ -1283,14 +1353,17 @@ impl ActionLog {
         self.last_reject_undo.is_some()
     }
 
-    pub fn set_last_reject_undo(&mut self, undo: LastRejectUndo) {
-        self.last_reject_undo = Some(undo);
-    }
-
     /// Undoes the most recent reject operation, restoring the rejected agent changes.
     /// This is a best-effort operation: if buffers have been closed or modified externally,
     /// those buffers will be skipped.
     pub fn undo_last_reject(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        let step = self.run_in_order(|this, cx| this.undo_last_reject_now(cx), cx);
+        cx.background_spawn(async move {
+            step.await;
+        })
+    }
+
+    fn undo_last_reject_now(&mut self, cx: &mut Context<Self>) -> Task<()> {
         let Some(undo) = self.last_reject_undo.take() else {
             return Task::ready(());
         };
@@ -1347,38 +1420,27 @@ impl ActionLog {
 
         cx.notify();
 
-        let project = self.project.clone();
-        let buffer_ids = to_save
-            .iter()
-            .map(|(buffer, _)| buffer.entity_id())
+        let saves = to_save
+            .into_iter()
+            .map(|(buffer, restored)| {
+                let save = self
+                    .project
+                    .update(cx, |project, cx| project.save_buffer(buffer, cx));
+                async move { save.await.log_err().map(|()| restored) }
+            })
             .collect::<Vec<_>>();
-        let step = self.run_in_order(
-            buffer_ids,
-            async move |this, cx| {
-                let saves = to_save
-                    .into_iter()
-                    .map(|(buffer, restored)| {
-                        let save =
-                            project.update(cx, |project, cx| project.save_buffer(buffer, cx));
-                        async move { save.await.log_err().map(|()| restored) }
-                    })
-                    .collect::<Vec<_>>();
-                let restored = futures::future::join_all(saves)
-                    .await
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .collect::<Vec<_>>();
-                // Report the undo only for files it saved, where an agent may read them.
-                if !restored.is_empty() {
-                    this.update(cx, |_, cx| cx.emit(ActionLogEvent::RejectUndone(restored)))
-                        .ok();
-                }
-            },
-            cx,
-        );
-        cx.background_spawn(async move {
-            step.await;
+        cx.spawn(async move |this, cx| {
+            let restored = futures::future::join_all(saves)
+                .await
+                .into_iter()
+                .flatten()
+                .flatten()
+                .collect::<Vec<_>>();
+            // Report the undo only for files it saved, where an agent may read them.
+            if !restored.is_empty() {
+                this.update(cx, |_, cx| cx.emit(ActionLogEvent::RejectUndone(restored)))
+                    .ok();
+            }
         })
     }
 
@@ -2129,7 +2191,7 @@ mod tests {
 
         action_log
             .update(cx, |log, cx| {
-                let (task, _) = log.reject_edits_in_ranges(buffer.clone(), vec![2..5], None, cx);
+                let task = log.reject_edits_in_ranges(buffer.clone(), vec![2..5], None, cx);
                 task
             })
             .await
@@ -2254,7 +2316,7 @@ mod tests {
 
         action_log
             .update(cx, |log, cx| {
-                let (task, _) = log.reject_edits_in_ranges(buffer.clone(), vec![2..5], None, cx);
+                let task = log.reject_edits_in_ranges(buffer.clone(), vec![2..5], None, cx);
                 task
             })
             .await
@@ -2435,7 +2497,7 @@ mod tests {
         // If the rejected range doesn't overlap with any hunk, we ignore it.
         action_log
             .update(cx, |log, cx| {
-                let (task, _) = log.reject_edits_in_ranges(
+                let task = log.reject_edits_in_ranges(
                     buffer.clone(),
                     vec![Point::new(4, 0)..Point::new(4, 0)],
                     None,
@@ -2471,7 +2533,7 @@ mod tests {
 
         action_log
             .update(cx, |log, cx| {
-                let (task, _) = log.reject_edits_in_ranges(
+                let task = log.reject_edits_in_ranges(
                     buffer.clone(),
                     vec![Point::new(0, 0)..Point::new(1, 0)],
                     None,
@@ -2500,7 +2562,7 @@ mod tests {
 
         action_log
             .update(cx, |log, cx| {
-                let (task, _) = log.reject_edits_in_ranges(
+                let task = log.reject_edits_in_ranges(
                     buffer.clone(),
                     vec![Point::new(4, 0)..Point::new(4, 0)],
                     None,
@@ -2596,12 +2658,8 @@ mod tests {
             let range_2 = buffer.read(cx).anchor_before(Point::new(5, 0))
                 ..buffer.read(cx).anchor_before(Point::new(5, 3));
 
-            let (task, undo) =
-                log.reject_edits_in_ranges(buffer.clone(), vec![range_1, range_2], None, cx);
-            task.detach();
-            log.set_last_reject_undo(LastRejectUndo {
-                buffers: undo.into_iter().collect(),
-            });
+            log.reject_edits_for_undo(vec![(buffer.clone(), vec![range_1, range_2])], None, cx)
+                .detach();
             assert_eq!(
                 buffer.read_with(cx, |buffer, _| buffer.text()),
                 "abc\ndef\nghi\njkl\nmno"
@@ -2679,6 +2737,183 @@ mod tests {
         events
     }
 
+    /// Each notice with `/dir/file` on disk as an agent would read it right then.
+    fn record_notices_with_disk(
+        action_log: &Entity<ActionLog>,
+        fs: &Arc<FakeFs>,
+        cx: &mut TestAppContext,
+    ) -> Rc<RefCell<Vec<(&'static str, String)>>> {
+        let notices = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let notices = notices.clone();
+            let fs = fs.clone();
+            cx.subscribe(action_log, move |_, event: &ActionLogEvent, _| {
+                let kind = match event {
+                    ActionLogEvent::EditsRejected(_) => "rejected",
+                    ActionLogEvent::RejectUndone(_) => "undone",
+                };
+                let disk = String::from_utf8(fs.read_file_sync(path!("/dir/file")).unwrap());
+                notices.borrow_mut().push((kind, disk.unwrap()));
+            })
+            .detach();
+        });
+        notices
+    }
+
+    #[gpui::test(iterations = 50)]
+    async fn test_reject_reject_and_undo_at_once(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"file": "a\nb\nc\n"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let notices = record_notices_with_disk(&action_log, &fs, cx);
+        let file_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file", cx))
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit(
+                    [
+                        (Point::new(0, 0)..Point::new(0, 1), "A"),
+                        (Point::new(2, 0)..Point::new(2, 1), "C"),
+                    ],
+                    None,
+                    cx,
+                )
+            });
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        project
+            .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        // All three in one go, so each one starts while the ones before it are still saving.
+        action_log.update(cx, |log, cx| {
+            let first_hunk = buffer.read(cx).anchor_before(Point::new(0, 0))
+                ..buffer.read(cx).anchor_before(Point::new(0, 1));
+            let second_hunk = buffer.read(cx).anchor_before(Point::new(2, 0))
+                ..buffer.read(cx).anchor_before(Point::new(2, 1));
+            log.reject_edits_in_ranges(buffer.clone(), vec![first_hunk], None, cx)
+                .detach();
+            log.reject_edits_for_undo(vec![(buffer.clone(), vec![second_hunk])], None, cx)
+                .detach();
+            log.undo_last_reject(cx).detach();
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            *notices.borrow(),
+            vec![
+                ("rejected", "a\nb\nC\n".to_string()),
+                ("rejected", "a\nb\nc\n".to_string()),
+                ("undone", "a\nb\nC\n".to_string()),
+            ]
+        );
+        assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), "a\nb\nC\n");
+    }
+
+    /// Opens `/dir/file` with "a\\nb\\nc\\n" on disk and an agent edit to "a\\nB\\nc\\n", saved.
+    async fn file_with_saved_agent_edit(
+        cx: &mut TestAppContext,
+    ) -> (
+        Arc<FakeFs>,
+        Entity<Project>,
+        Entity<ActionLog>,
+        Entity<Buffer>,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"file": "a\nb\nc\n"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let file_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file", cx))
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit([(Point::new(1, 0)..Point::new(1, 1), "B")], None, cx)
+            });
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        project
+            .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        (fs, project, action_log, buffer)
+    }
+
+    #[gpui::test(iterations = 50)]
+    async fn test_rejecting_a_hunk_twice_then_undoing(cx: &mut TestAppContext) {
+        let (fs, _project, action_log, buffer) = file_with_saved_agent_edit(cx).await;
+        let notices = record_notices_with_disk(&action_log, &fs, cx);
+
+        // A double click: the second reject may run before the diff drops the hunk.
+        action_log.update(cx, |log, cx| {
+            let hunk = buffer.read(cx).anchor_before(Point::new(1, 0))
+                ..buffer.read(cx).anchor_before(Point::new(1, 1));
+            log.reject_edits_for_undo(vec![(buffer.clone(), vec![hunk.clone()])], None, cx)
+                .detach();
+            log.reject_edits_for_undo(vec![(buffer.clone(), vec![hunk])], None, cx)
+                .detach();
+        });
+        cx.run_until_parked();
+        action_log
+            .update(cx, |log, cx| log.undo_last_reject(cx))
+            .await;
+        cx.run_until_parked();
+
+        assert_eq!(
+            *notices.borrow(),
+            vec![
+                ("rejected", "a\nb\nc\n".to_string()),
+                ("undone", "a\nB\nc\n".to_string()),
+            ]
+        );
+        assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), "a\nB\nc\n");
+    }
+
+    #[gpui::test]
+    async fn test_reject_saves_after_the_action_log_is_dropped(cx: &mut TestAppContext) {
+        // The project outlives a thread's action log.
+        let (fs, _project, action_log, buffer) = file_with_saved_agent_edit(cx).await;
+
+        let reject = action_log.update(cx, |log, cx| {
+            log.reject_edits_in_ranges(
+                buffer.clone(),
+                vec![Point::new(1, 0)..Point::new(1, 0)],
+                None,
+                cx,
+            )
+        });
+        drop(action_log);
+        reject.await.unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(
+            fs.load(path!("/dir/file").as_ref()).await.unwrap(),
+            "a\nb\nc\n"
+        );
+    }
+
     #[gpui::test(iterations = 50)]
     async fn test_undo_before_reject_saves(cx: &mut TestAppContext) {
         undo_right_after_reject(false, cx).await;
@@ -2698,7 +2933,7 @@ mod tests {
             .await;
         let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
         let action_log = cx.new(|_| ActionLog::new(project.clone()));
-        let events = record_events(&action_log, cx);
+        let notices = record_notices_with_disk(&action_log, &fs, cx);
         let file_path = project
             .read_with(cx, |project, cx| project.find_project_path("dir/file", cx))
             .unwrap();
@@ -2716,6 +2951,10 @@ mod tests {
             });
             action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
         });
+        project
+            .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+            .await
+            .unwrap();
         cx.run_until_parked();
 
         action_log.update(cx, |log, cx| {
@@ -2732,15 +2971,13 @@ mod tests {
         undo.await;
         cx.run_until_parked();
 
-        let kinds = events
-            .borrow()
-            .iter()
-            .map(|event| match event {
-                ActionLogEvent::EditsRejected(_) => "rejected",
-                ActionLogEvent::RejectUndone(_) => "undone",
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(kinds, vec!["rejected", "undone"]);
+        assert_eq!(
+            *notices.borrow(),
+            vec![
+                ("rejected", "abc\ndef\nghi".to_string()),
+                ("undone", "abc\nDEF\nghi".to_string()),
+            ]
+        );
         assert_eq!(
             fs.load(path!("/dir/file").as_ref()).await.unwrap(),
             "abc\nDEF\nghi"
@@ -2789,7 +3026,7 @@ mod tests {
 
         action_log
             .update(cx, |log, cx| {
-                let (task, _) = log.reject_edits_in_ranges(
+                let task = log.reject_edits_in_ranges(
                     buffer.clone(),
                     vec![Point::new(0, 0)..Point::new(0, 0)],
                     None,
@@ -2856,7 +3093,7 @@ mod tests {
 
         action_log
             .update(cx, |log, cx| {
-                let (task, _) = log.reject_edits_in_ranges(
+                let task = log.reject_edits_in_ranges(
                     buffer.clone(),
                     vec![Point::new(0, 0)..Point::new(0, 11)],
                     None,
@@ -2930,7 +3167,7 @@ mod tests {
         // Reject all
         action_log
             .update(cx, |log, cx| {
-                let (task, _) = log.reject_edits_in_ranges(
+                let task = log.reject_edits_in_ranges(
                     buffer.clone(),
                     vec![Point::new(0, 0)..Point::new(100, 0)],
                     None,
@@ -3006,7 +3243,7 @@ mod tests {
         // User rejects the hunk
         action_log
             .update(cx, |log, cx| {
-                let (task, _) = log.reject_edits_in_ranges(
+                let task = log.reject_edits_in_ranges(
                     buffer.clone(),
                     vec![Anchor::min_max_range_for_buffer(
                         buffer.read(cx).remote_id(),
@@ -3125,7 +3362,7 @@ mod tests {
                         .update(cx, |log, cx| {
                             let range = buffer.read(cx).random_byte_range(0, &mut rng);
                             log::info!("rejecting edits in range {:?}", range);
-                            let (task, _) =
+                            let task =
                                 log.reject_edits_in_ranges(buffer.clone(), vec![range], None, cx);
                             task
                         })
