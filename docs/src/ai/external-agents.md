@@ -224,7 +224,9 @@ undo that reject. Both have the same params:
 Each edit is one hunk of the agent's:
 
 - `oldText` is the hunk's text before the agent's edit. It's `null` when the
-  agent created the file, so rejecting deleted it.
+  agent created the file, so rejecting deleted it. In `_lathe/reject_undone`
+  it's the text the undo replaced, which includes any changes the user made
+  there after rejecting.
 - `newText` is the hunk's text when the user rejected it: the agent's text, plus
   any changes the user made inside the hunk first. It's `null` when the agent
   deleted the file, so rejecting brought it back.
