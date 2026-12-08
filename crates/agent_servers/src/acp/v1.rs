@@ -69,6 +69,7 @@ const PARAMETERIZED_MODEL_PICKER_META_KEY: &str = "parameterizedModelPicker";
 /// An agent sets this to `true` in its capabilities' `_meta` to be told which of its edits
 /// the user rejected in review, through the two notifications below.
 pub(super) const EDIT_REJECTIONS_META_KEY: &str = "lathe/edit_rejections";
+pub(super) const SKIP_SAVED_DEFAULTS_META_KEY: &str = "lathe/skip_saved_defaults";
 const EDITS_REJECTED_METHOD: &str = "_lathe/edits_rejected";
 const REJECT_UNDONE_METHOD: &str = "_lathe/reject_undone";
 async fn close_session_and_drain(
@@ -125,16 +126,26 @@ pub struct AcpConnection {
 struct AcpConnectionDefaults {
     mode: Rc<RefCell<Option<acp_v2::SessionConfigValueId>>>,
     config_options: Rc<RefCell<HashMap<String, AgentConfigOptionValue>>>,
+    /// The agent picks its own defaults, so saved ones stay unused.
+    skipped: bool,
 }
 
 impl AcpConnectionDefaults {
     fn new(
         mode: Option<acp_v2::SessionConfigValueId>,
         config_options: HashMap<String, AgentConfigOptionValue>,
+        skipped: bool,
     ) -> Self {
+        if skipped {
+            return Self {
+                skipped,
+                ..Self::default()
+            };
+        }
         Self {
             mode: Rc::new(RefCell::new(mode)),
             config_options: Rc::new(RefCell::new(config_options)),
+            skipped,
         }
     }
 
@@ -176,6 +187,9 @@ impl AcpConnectionDefaults {
     }
 
     fn refresh_from_settings(&self, agent_id: &AgentId, cx: &App) {
+        if self.skipped {
+            return;
+        }
         let Some(settings_store) = cx.try_global::<SettingsStore>() else {
             self.set(None, HashMap::default());
             return;
@@ -205,6 +219,15 @@ impl AcpConnectionDefaults {
             defaults.refresh_from_settings(&agent_id, cx);
         })
     }
+}
+
+fn asks_for_lathe_extension(capabilities: &acp::AgentCapabilities, key: &str) -> bool {
+    capabilities
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get(key))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
 }
 
 struct PendingAcpSession {
@@ -775,7 +798,11 @@ impl AcpConnection {
             })
             .collect();
         cx.update(|cx| AdvertisedAuthMethods::record(agent_id.0.as_ref(), auth_method_names, cx));
-        let defaults = AcpConnectionDefaults::new(default_mode, default_config_options);
+        let defaults = AcpConnectionDefaults::new(
+            default_mode,
+            default_config_options,
+            asks_for_lathe_extension(&response.agent_capabilities, SKIP_SAVED_DEFAULTS_META_KEY),
+        );
         let settings_subscription = cx.update({
             let agent_id = agent_id.clone();
             let defaults = defaults.clone();
@@ -814,12 +841,7 @@ impl AcpConnection {
     /// Whether the agent asked for a Lathe extension by setting its key to `true` in its
     /// capabilities' `_meta`.
     fn supports_lathe_extension(&self, key: &str) -> bool {
-        self.agent_capabilities
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.get(key))
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
+        asks_for_lathe_extension(&self.agent_capabilities, key)
     }
 
     pub fn prompt_capabilities(&self) -> acp_v2::PromptCapabilities {
@@ -842,7 +864,11 @@ impl AcpConnection {
         cx: &mut App,
     ) -> Self {
         let agent_id = AgentId::new("test");
-        let defaults = AcpConnectionDefaults::default();
+        let defaults = AcpConnectionDefaults::new(
+            None,
+            HashMap::default(),
+            asks_for_lathe_extension(&agent_capabilities, SKIP_SAVED_DEFAULTS_META_KEY),
+        );
         let settings_subscription = defaults.observe_settings(agent_id.clone(), cx);
 
         Self {
@@ -7153,6 +7179,7 @@ mod tests {
                 ),
                 ("fast".to_string(), AgentConfigOptionValue::Boolean(true)),
             ]),
+            false,
         );
         assert_eq!(
             serde_json::to_value(defaults.initial_config_options()).expect("serialize"),
@@ -7174,6 +7201,13 @@ mod tests {
         fs.insert_tree("/", serde_json::json!({ "a": {} })).await;
         let project = project::Project::test(fs, [std::path::Path::new("/a")], cx).await;
         let harness = test_support::connect_fake_acp_connection(project, cx).await;
+        let skipped = AcpConnectionDefaults::new(
+            Some(acp_v2::SessionConfigValueId::new("manual")),
+            HashMap::from_iter([("mode".to_string(), AgentConfigOptionValue::from("x"))]),
+            true,
+        );
+        let _skipped_subscription =
+            cx.update(|cx| skipped.observe_settings(AgentId::new("test"), cx));
 
         cx.update(|cx| {
             AllAgentServersSettings::override_global(
@@ -7211,6 +7245,8 @@ mod tests {
                 .and_then(AgentConfigOptionValue::as_value_id),
             Some("config-value"),
         );
+        assert_eq!(skipped.mode(), None);
+        assert_eq!(skipped.config_option("mode"), None);
 
         cx.update(|cx| {
             AllAgentServersSettings::override_global(
