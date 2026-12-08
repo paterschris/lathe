@@ -2610,14 +2610,19 @@ impl GitGraph {
     }
 
     fn fetch_initial_graph_data(&mut self, cx: &mut App) {
-        if let Some(repository) = self.get_repository(cx) {
-            repository.update(cx, |repository, cx| {
-                let commits = repository
-                    .graph_data(self.log_source.clone(), self.log_order, 0..usize::MAX, cx)
-                    .commits;
-                self.graph_data.add_commits(commits);
-                self.visible_indices.take();
-            });
+        let Some(repository) = self.get_repository(cx) else {
+            return;
+        };
+        let is_loading = repository.update(cx, |repository, cx| {
+            let response =
+                repository.graph_data(self.log_source.clone(), self.log_order, 0..usize::MAX, cx);
+            self.graph_data.add_commits(response.commits);
+            self.visible_indices.take();
+            response.is_loading
+        });
+        // A log that was already cached gets no `FullyLoaded` event.
+        if !is_loading {
+            self.release_head_lane_if_unreached(cx);
         }
     }
 
@@ -8893,12 +8898,14 @@ mod tests {
     }
 
     /// Lays out a graph limited to a remote branch (not the checked-out one)
-    /// with `HEAD` at `head`, once loading settles.
-    async fn selected_branch_graph_layout(
+    /// with `HEAD` at `head`, once loading settles. Returns the layout of that
+    /// graph and of a second one opened afterwards, which reads the log from
+    /// the repository's cache.
+    async fn selected_branch_graph_layouts(
         commits: Vec<Arc<InitialGraphCommitData>>,
         head: Oid,
         cx: &mut TestAppContext,
-    ) -> SelectedBranchLayout {
+    ) -> [SelectedBranchLayout; 2] {
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(
             Path::new("/project"),
@@ -8923,30 +8930,34 @@ mod tests {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
         let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
-        let git_graph = cx.new_window_entity(|window, cx| {
-            GitGraph::new(
-                repository.read(cx).id,
-                project.read(cx).git_store().clone(),
-                workspace,
-                Some(LogSource::Branches(Arc::from([SharedString::from(
-                    "refs/remotes/origin/main",
-                )]))),
-                window,
-                cx,
-            )
-        });
-        cx.run_until_parked();
-
-        git_graph.read_with(&*cx, |graph, _| SelectedBranchLayout {
-            lanes: graph
-                .graph_data
-                .commits
-                .iter()
-                .map(|entry| entry.lane)
-                .collect(),
-            pinned_head: graph.graph_data.pinned_head,
-            head_missing_from_log: graph.head_missing_from_log,
-        })
+        let mut open_graph = || {
+            let git_graph = cx.new_window_entity(|window, cx| {
+                GitGraph::new(
+                    repository.read(cx).id,
+                    project.read(cx).git_store().clone(),
+                    workspace.clone(),
+                    Some(LogSource::Branches(Arc::from([SharedString::from(
+                        "refs/remotes/origin/main",
+                    )]))),
+                    window,
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+            git_graph.read_with(&*cx, |graph, _| SelectedBranchLayout {
+                lanes: graph
+                    .graph_data
+                    .commits
+                    .iter()
+                    .map(|entry| entry.lane)
+                    .collect(),
+                pinned_head: graph.graph_data.pinned_head,
+                head_missing_from_log: graph.head_missing_from_log,
+            })
+        };
+        let first = open_graph();
+        let reopened = open_graph();
+        [first, reopened]
     }
 
     #[gpui::test]
@@ -8977,17 +8988,20 @@ mod tests {
 
         // Only `origin/main` is selected, not the checked-out `main`, but its
         // history still reaches `HEAD`, which keeps the leftmost lane.
-        let layout = selected_branch_graph_layout(commits.clone(), head, cx).await;
-        assert_eq!(layout.lanes, vec![1, 0, 0]);
-        assert_eq!(layout.head_missing_from_log, None);
+        for layout in selected_branch_graph_layouts(commits.clone(), head, cx).await {
+            assert_eq!(layout.lanes, vec![1, 0, 0]);
+            assert_eq!(layout.head_missing_from_log, None);
+        }
 
         // When the selected history never reaches `HEAD`, the held lane is
-        // released once the log is loaded instead of staying empty.
+        // released once the log is loaded instead of staying empty, including
+        // for a graph reopened over the already cached log.
         let unreachable_head = Oid::random(&mut rng);
-        let layout = selected_branch_graph_layout(commits, unreachable_head, cx).await;
-        assert_eq!(layout.lanes, vec![0, 1, 0]);
-        assert_eq!(layout.pinned_head, None);
-        assert_eq!(layout.head_missing_from_log, Some(unreachable_head));
+        for layout in selected_branch_graph_layouts(commits, unreachable_head, cx).await {
+            assert_eq!(layout.lanes, vec![0, 1, 0]);
+            assert_eq!(layout.pinned_head, None);
+            assert_eq!(layout.head_missing_from_log, Some(unreachable_head));
+        }
     }
 
     #[gpui::test]
