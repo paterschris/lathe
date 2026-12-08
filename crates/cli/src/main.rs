@@ -183,7 +183,7 @@ struct Args {
     /// merge when nothing is left to resolve, saving the result like Done.
     /// With conflicts left, it leaves the file unresolved, asking first if
     /// that would discard changes.
-    #[arg(long, requires = "merge")]
+    #[arg(long)]
     finish_on_close: bool,
     /// Generate shell completions for Zed
     #[arg(long, value_names = ["SHELL"])]
@@ -324,6 +324,21 @@ fn merge_request(
         open_behavior,
         env,
     })
+}
+
+fn parse_args(
+    arguments: impl IntoIterator<Item = impl Into<std::ffi::OsString> + Clone>,
+) -> Result<Args, clap::Error> {
+    let args = Args::try_parse_from(arguments)?;
+    // Checked here because clap's `requires` doesn't catch the flag without
+    // `--merge`.
+    if args.finish_on_close && args.merge.is_empty() {
+        return Err(Args::command().error(
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "--finish-on-close only works with --merge",
+        ));
+    }
+    Ok(args)
 }
 
 /// Returns whether a `--diff` argument refers to an existing path, allowing a
@@ -536,6 +551,39 @@ mod tests {
         assert!(error.contains("MERGED"), "{error}");
     }
 
+    #[test]
+    fn test_finish_on_close_flag() {
+        let args =
+            parse_args(["lathe", "--finish-on-close", "--merge", "r", "l", "b", "m"]).unwrap();
+        assert!(args.finish_on_close);
+        let args = parse_args(["lathe", "--merge", "r", "l", "b", "m"]).unwrap();
+        assert!(!args.finish_on_close);
+        assert!(
+            parse_args(["lathe", "--finish-on-close", "file.txt"]).is_err(),
+            "the flag only goes with --merge"
+        );
+
+        // A request from a CLI that predates the flag leaves it off.
+        let request: CliRequest = serde_json::from_value(json!({
+            "Merge": {
+                "remote": "r",
+                "local": "l",
+                "base": null,
+                "merged": "m",
+                "open_behavior": "default",
+                "env": null,
+            }
+        }))
+        .unwrap();
+        let CliRequest::Merge {
+            finish_on_close, ..
+        } = request
+        else {
+            panic!("expected a merge request");
+        };
+        assert!(!finish_on_close);
+    }
+
     fn cwd() -> PathBuf {
         env::current_dir().unwrap()
     }
@@ -725,7 +773,7 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
-    let args = Args::parse();
+    let args = parse_args(std::env::args_os()).unwrap_or_else(|error| error.exit());
 
     // `zed --askpass` Makes zed operate in nc/netcat mode for use with askpass
     if let Some(socket) = &args.askpass {
