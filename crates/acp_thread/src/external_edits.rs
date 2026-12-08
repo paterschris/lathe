@@ -464,8 +464,16 @@ pub(crate) fn text_before_edits(
 ) -> Result<Option<String>> {
     let mut text = current.to_string();
     for (index, edit) in edits.iter().enumerate().rev() {
-        let mut new_text = without_bom(&edit.new_text);
+        let mut new_text = edit.new_text.clone();
         LineEnding::normalize(&mut new_text);
+        // Agents that read files as raw UTF-8 report the byte order mark at the start
+        // of a file, which the buffer doesn't hold. Anywhere else, U+FEFF is content.
+        if let Some(rest) = new_text.strip_prefix(BYTE_ORDER_MARK)
+            && !text.contains(new_text.as_str())
+            && text.starts_with(rest)
+        {
+            new_text = rest.to_string();
+        }
         let Some(old_text) = &edit.old_text else {
             // Creating the file must be the first edit and leave exactly its text.
             if index == 0 && new_text == text && file_existed == Some(false) {
@@ -473,7 +481,7 @@ pub(crate) fn text_before_edits(
             }
             bail!("the agent didn't report the file's old text");
         };
-        let mut old_text = without_bom(old_text);
+        let mut old_text = old_text.clone();
         LineEnding::normalize(&mut old_text);
         if new_text.is_empty() {
             if old_text.is_empty() {
@@ -481,7 +489,7 @@ pub(crate) fn text_before_edits(
             }
             // A deletion can only be placed when it emptied the file.
             if text.is_empty() {
-                text = old_text;
+                text = without_byte_order_mark(old_text);
                 continue;
             }
             bail!("can't tell where the agent deleted text");
@@ -494,15 +502,22 @@ pub(crate) fn text_before_edits(
         if text[start + next_char..].contains(new_text.as_str()) {
             bail!("the agent's change appears more than once in the file");
         }
+        if start == 0 {
+            old_text = without_byte_order_mark(old_text);
+        }
         text.replace_range(start..start + new_text.len(), &old_text);
     }
     Ok(Some(text))
 }
 
-/// Agents that read files as raw UTF-8 report a byte order mark at the start of a
-/// file's text, but the buffer doesn't hold one.
-fn without_bom(text: &str) -> String {
-    text.strip_prefix('\u{feff}').unwrap_or(text).to_string()
+const BYTE_ORDER_MARK: char = '\u{feff}';
+
+/// Drops the byte order mark from text that starts the file.
+fn without_byte_order_mark(text: String) -> String {
+    match text.strip_prefix(BYTE_ORDER_MARK) {
+        Some(rest) => rest.to_string(),
+        None => text,
+    }
 }
 
 #[cfg(test)]
@@ -557,6 +572,20 @@ mod tests {
         assert_eq!(
             text_before_edits("new\n", &[edit(None, "\u{feff}new\n")], Some(false)).unwrap(),
             None
+        );
+        // U+FEFF anywhere but the start of the file is content, and stays.
+        assert_eq!(
+            text_before_edits("prefix B\n", &[edit(Some("\u{feff}b"), "B")], Some(true)).unwrap(),
+            Some("prefix \u{feff}b\n".into())
+        );
+        assert_eq!(
+            text_before_edits(
+                "prefix \u{feff}B\n",
+                &[edit(Some("\u{feff}b"), "\u{feff}B")],
+                Some(true)
+            )
+            .unwrap(),
+            Some("prefix \u{feff}b\n".into())
         );
         // A created file, also when the agent edited it again before it was reviewed.
         assert_eq!(
