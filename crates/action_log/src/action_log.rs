@@ -1,14 +1,18 @@
 use anyhow::{Context as _, Result};
 use buffer_diff::BufferDiff;
-use collections::{BTreeMap, HashMap};
+use collections::{BTreeMap, HashMap, HashSet};
 use fs::MTime;
-use futures::{FutureExt, StreamExt, channel::mpsc};
+use futures::{
+    FutureExt, StreamExt,
+    channel::{mpsc, oneshot},
+    future::Shared,
+};
 use gpui::{
-    App, AppContext, AsyncApp, Context, Entity, EventEmitter, SharedString, Subscription, Task,
-    WeakEntity,
+    App, AppContext, AsyncApp, Context, Entity, EntityId, EventEmitter, SharedString, Subscription,
+    Task, WeakEntity,
 };
 use language::{Anchor, Buffer, BufferEvent, Point, ToOffset, ToPoint};
-use project::{Project, ProjectItem, lsp_store::OpenLspBufferHandle};
+use project::{Project, ProjectEntryId, ProjectItem, lsp_store::OpenLspBufferHandle};
 use std::{
     cmp,
     collections::VecDeque,
@@ -40,6 +44,12 @@ pub enum UndoBufferStatus {
     Created {
         had_existing_content: bool,
     },
+}
+
+/// What a reject still has to do on disk.
+enum RejectWrite {
+    Save(Entity<Buffer>),
+    Delete(ProjectEntryId),
 }
 
 /// The file's absolute path, including on a remote host, where `as_local` has none.
@@ -92,6 +102,8 @@ pub struct ActionLog {
     linked_action_log: Option<Entity<ActionLog>>,
     /// Stores undo information for the most recent reject operation
     last_reject_undo: Option<LastRejectUndo>,
+    /// Per buffer, resolves once the latest reject or undo of it is on disk and reported.
+    last_steps: HashMap<EntityId, Shared<oneshot::Receiver<()>>>,
     /// Tracks the last time files were read by the agent, to detect external modifications
     file_read_times: HashMap<PathBuf, MTime>,
     /// Whether to keep a history of the user's recent edits to each tracked buffer, which
@@ -110,6 +122,7 @@ impl ActionLog {
             project,
             linked_action_log: None,
             last_reject_undo: None,
+            last_steps: HashMap::default(),
             file_read_times: HashMap::default(),
             record_user_updates: false,
         }
@@ -928,12 +941,13 @@ impl ActionLog {
         let mut metrics = ActionLogMetrics::for_buffer(buffer.read(cx));
         let mut undo_info: Option<PerBufferUndo> = None;
         let path = buffer_abs_path(&self.project, &buffer, cx);
+        let buffer_id = buffer.entity_id();
         let mut rejected = Vec::new();
-        let task = match &tracked_buffer.status {
+        let write = match &tracked_buffer.status {
             TrackedBufferStatus::Created {
                 existing_file_content,
             } => {
-                let task = if let Some(existing_file_content) = existing_file_content {
+                let write = if let Some(existing_file_content) = existing_file_content {
                     // Capture the agent's content before restoring existing file content
                     let agent_content = buffer.read(cx).text();
                     let buffer_id = buffer.read(cx).remote_id();
@@ -963,8 +977,7 @@ impl ActionLog {
                         },
                     });
 
-                    self.project
-                        .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+                    Some(RejectWrite::Save(buffer.clone()))
                 } else {
                     // For a file created by AI with no pre-existing content,
                     // only delete the file if we're certain it contains only AI content
@@ -980,15 +993,12 @@ impl ActionLog {
                         initial_version == current_version && current_content == tracked_content;
 
                     if is_ai_only_content {
-                        let delete = buffer.read(cx).entry_id(cx).and_then(|entry_id| {
-                            self.project
-                                .update(cx, |project, cx| project.delete_entry(entry_id, cx))
-                        });
+                        let entry_id = buffer.read(cx).entry_id(cx);
                         // With no file on disk to delete, the agent's text stays in the buffer.
-                        if delete.is_some() {
+                        if entry_id.is_some() {
                             rejected.push((None, Some(current_content), 0));
                         }
-                        delete.unwrap_or_else(|| Task::ready(Ok(())))
+                        entry_id.map(RejectWrite::Delete)
                     } else {
                         // Not sure how to disentangle edits made by the user
                         // from edits made by the AI at this point.
@@ -996,30 +1006,26 @@ impl ActionLog {
                         //
                         // TODO: Better solution (disable "Reject" after user makes some
                         // edit or find a way to differentiate between AI and user edits)
-                        Task::ready(Ok(()))
+                        None
                     }
                 };
 
                 metrics.add_edits(tracked_buffer.unreviewed_edits.edits());
                 self.tracked_buffers.remove(&buffer);
                 cx.notify();
-                task
+                write
             }
             TrackedBufferStatus::Deleted => {
                 rejected.push((Some(tracked_buffer.diff_base.to_string()), None, 0));
                 buffer.update(cx, |buffer, cx| {
                     buffer.set_text(tracked_buffer.diff_base.to_string(), cx)
                 });
-                let save = self
-                    .project
-                    .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx));
-
                 // Clear all tracked edits for this buffer and start over as if we just read it.
                 metrics.add_edits(tracked_buffer.unreviewed_edits.edits());
                 self.tracked_buffers.remove(&buffer);
                 self.buffer_read(buffer.clone(), cx);
                 cx.notify();
-                save
+                Some(RejectWrite::Save(buffer.clone()))
             }
             TrackedBufferStatus::Modified => {
                 let edits_to_restore = buffer.update(cx, |buffer, cx| {
@@ -1105,14 +1111,13 @@ impl ActionLog {
                     });
                 }
 
-                self.project
-                    .update(cx, |project, cx| project.save_buffer(buffer, cx))
+                Some(RejectWrite::Save(buffer))
             }
         };
         if let Some(telemetry) = telemetry {
             telemetry_report_rejected_edits(&telemetry, metrics);
         }
-        let rejected = path
+        let mut rejected = path
             .map(|path| {
                 rejected
                     .into_iter()
@@ -1125,14 +1130,39 @@ impl ActionLog {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        // Report the reject only once it's on disk, where an agent may read the file.
-        let task = cx.spawn(async move |this, cx| {
-            task.await?;
-            if !rejected.is_empty() {
-                this.update(cx, |_, cx| cx.emit(ActionLogEvent::EditsRejected(rejected)))
-                    .ok();
-            }
-            Ok(())
+        let project = self.project.clone();
+        let step = self.run_in_order(
+            [buffer_id],
+            async move |this, cx| {
+                let result = match write {
+                    Some(RejectWrite::Save(buffer)) => {
+                        project
+                            .update(cx, |project, cx| project.save_buffer(buffer, cx))
+                            .await
+                    }
+                    Some(RejectWrite::Delete(entry_id)) => {
+                        match project.update(cx, |project, cx| project.delete_entry(entry_id, cx)) {
+                            Some(delete) => delete.await,
+                            None => {
+                                rejected.clear();
+                                Ok(())
+                            }
+                        }
+                    }
+                    None => Ok(()),
+                };
+                // Report the reject only once it's on disk, where an agent may read the file.
+                if result.is_ok() && !rejected.is_empty() {
+                    this.update(cx, |_, cx| cx.emit(ActionLogEvent::EditsRejected(rejected)))
+                        .ok();
+                }
+                result
+            },
+            cx,
+        );
+        let task = cx.background_spawn(async move {
+            step.await
+                .unwrap_or_else(|| Err(anyhow::anyhow!("rejecting edits was cancelled")))
         });
         (task, undo_info)
     }
@@ -1209,6 +1239,46 @@ impl ActionLog {
         })
     }
 
+    /// Runs a reject or undo's disk write and notice once every earlier one for the same
+    /// buffers has finished, so files and notices end up in the order the user acted.
+    /// The step runs even if the returned task is dropped, so later ones can't skip ahead.
+    fn run_in_order<R: 'static>(
+        &mut self,
+        buffers: impl IntoIterator<Item = EntityId>,
+        step: impl AsyncFnOnce(WeakEntity<Self>, &mut AsyncApp) -> R + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<R>> {
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let done_rx = done_rx.shared();
+        // A buffer listed twice would otherwise make the step wait on itself.
+        let buffers = buffers.into_iter().collect::<HashSet<_>>();
+        let earlier_steps = buffers
+            .iter()
+            .filter_map(|buffer_id| self.last_steps.insert(*buffer_id, done_rx.clone()))
+            .collect::<Vec<_>>();
+        let (result_tx, result_rx) = oneshot::channel();
+        cx.spawn(async move |this, cx| {
+            futures::future::join_all(earlier_steps).await;
+            let result = step(this.clone(), cx).await;
+            drop(done_tx);
+            this.update(cx, |this, _| {
+                for buffer_id in &buffers {
+                    if this
+                        .last_steps
+                        .get(buffer_id)
+                        .is_some_and(|last_step| last_step.ptr_eq(&done_rx))
+                    {
+                        this.last_steps.remove(buffer_id);
+                    }
+                }
+            })
+            .ok();
+            result_tx.send(result).ok();
+        })
+        .detach();
+        cx.spawn(async move |_, _| result_rx.await.ok())
+    }
+
     pub fn has_pending_undo(&self) -> bool {
         self.last_reject_undo.is_some()
     }
@@ -1225,7 +1295,7 @@ impl ActionLog {
             return Task::ready(());
         };
 
-        let mut save_tasks = Vec::with_capacity(undo.buffers.len());
+        let mut to_save = Vec::with_capacity(undo.buffers.len());
 
         for per_buffer_undo in undo.buffers {
             // Skip if the buffer entity has been deallocated
@@ -1272,26 +1342,43 @@ impl ActionLog {
                 self.buffer_edited(buffer.clone(), cx);
             }
 
-            let save = self
-                .project
-                .update(cx, |project, cx| project.save_buffer(buffer, cx));
-            save_tasks.push(async move { save.await.log_err().map(|()| restored) });
+            to_save.push((buffer, restored));
         }
 
         cx.notify();
 
-        // Report the undo only for files it saved, where an agent may read them.
-        cx.spawn(async move |this, cx| {
-            let restored = futures::future::join_all(save_tasks)
-                .await
-                .into_iter()
-                .flatten()
-                .flatten()
-                .collect::<Vec<_>>();
-            if !restored.is_empty() {
-                this.update(cx, |_, cx| cx.emit(ActionLogEvent::RejectUndone(restored)))
-                    .ok();
-            }
+        let project = self.project.clone();
+        let buffer_ids = to_save
+            .iter()
+            .map(|(buffer, _)| buffer.entity_id())
+            .collect::<Vec<_>>();
+        let step = self.run_in_order(
+            buffer_ids,
+            async move |this, cx| {
+                let saves = to_save
+                    .into_iter()
+                    .map(|(buffer, restored)| {
+                        let save =
+                            project.update(cx, |project, cx| project.save_buffer(buffer, cx));
+                        async move { save.await.log_err().map(|()| restored) }
+                    })
+                    .collect::<Vec<_>>();
+                let restored = futures::future::join_all(saves)
+                    .await
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .collect::<Vec<_>>();
+                // Report the undo only for files it saved, where an agent may read them.
+                if !restored.is_empty() {
+                    this.update(cx, |_, cx| cx.emit(ActionLogEvent::RejectUndone(restored)))
+                        .ok();
+                }
+            },
+            cx,
+        );
+        cx.background_spawn(async move {
+            step.await;
         })
     }
 
@@ -2590,6 +2677,74 @@ mod tests {
             .detach();
         });
         events
+    }
+
+    #[gpui::test(iterations = 50)]
+    async fn test_undo_before_reject_saves(cx: &mut TestAppContext) {
+        undo_right_after_reject(false, cx).await;
+    }
+
+    #[gpui::test(iterations = 50)]
+    async fn test_undo_after_dropping_the_reject_task(cx: &mut TestAppContext) {
+        undo_right_after_reject(true, cx).await;
+    }
+
+    /// Undoes a reject straight away, while the reject's save may still be running.
+    async fn undo_right_after_reject(drop_reject_task: bool, cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"file": "abc\ndef\nghi"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let events = record_events(&action_log, cx);
+        let file_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file", cx))
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(1, 0)..Point::new(1, 3), "DEF")], None, cx)
+                    .unwrap()
+            });
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        cx.run_until_parked();
+
+        action_log.update(cx, |log, cx| {
+            let reject = log.reject_all_edits(None, cx);
+            if drop_reject_task {
+                drop(reject);
+            } else {
+                reject.detach();
+            }
+        });
+        // On some seeds the reject's save is still being written when the undo starts.
+        cx.executor().simulate_random_delay().await;
+        let undo = action_log.update(cx, |log, cx| log.undo_last_reject(cx));
+        undo.await;
+        cx.run_until_parked();
+
+        let kinds = events
+            .borrow()
+            .iter()
+            .map(|event| match event {
+                ActionLogEvent::EditsRejected(_) => "rejected",
+                ActionLogEvent::RejectUndone(_) => "undone",
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(kinds, vec!["rejected", "undone"]);
+        assert_eq!(
+            fs.load(path!("/dir/file").as_ref()).await.unwrap(),
+            "abc\nDEF\nghi"
+        );
     }
 
     #[gpui::test(iterations = 10)]
