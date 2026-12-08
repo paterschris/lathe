@@ -3305,6 +3305,8 @@ Or add this to your settings.json:
 
 `boolean` values
 
+To change this in the Settings Editor (`Cmd+,`), open **Version Control** and toggle **Current Branch First** under **Git Graph**.
+
 Or add this to your settings.json:
 
 ```json [settings]

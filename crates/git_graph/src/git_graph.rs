@@ -2148,6 +2148,9 @@ pub struct GitGraph {
     /// The commit the graph's leftmost lane was laid out for, so a later
     /// change of `HEAD` or the setting can tell the layout is stale.
     pinned_head_sha: Option<Oid>,
+    /// A `HEAD` the fully loaded log turned out not to contain, so no lane is
+    /// held for it until the source, branches, or `HEAD` change.
+    head_missing_from_log: Option<Oid>,
 }
 
 impl GitGraph {
@@ -2493,6 +2496,7 @@ impl GitGraph {
             drop_target_entry_idx: None,
             drop_target_column: None,
             pinned_head_sha: None,
+            head_missing_from_log: None,
         };
 
         this.configure_head_lane(cx);
@@ -2524,6 +2528,7 @@ impl GitGraph {
                                 None => self.pending_selection_not_found(),
                             }
                         }
+                        self.release_head_lane_if_unreached(cx);
                         let count = match self.graph_data.max_commit_count {
                             AllCommitCount::FullyLoaded(count) | AllCommitCount::Loading(count) => {
                                 count
@@ -2582,6 +2587,8 @@ impl GitGraph {
                 // meaning we are not inside the initial repo loading state
                 // NOTE: this fixes an loading performance regression
                 if self.needs_relayout_for_head_change(&repository, cx) {
+                    // A moved branch may reach `HEAD` now.
+                    self.head_missing_from_log = None;
                     self.invalidate_state(cx);
                 }
             }
@@ -3357,6 +3364,7 @@ impl GitGraph {
             return;
         }
         self.log_source = log_source;
+        self.head_missing_from_log = None;
         self.invalidate_state(cx);
     }
 
@@ -3432,26 +3440,30 @@ impl GitGraph {
             .ok();
     }
 
-    /// The checked-out commit, if the current log source includes it. The
-    /// leftmost lane is only held for it when it will actually show up.
+    /// The checked-out commit the leftmost lane is held for. Selected branches
+    /// can reach `HEAD` without naming the checked-out branch (a remote branch
+    /// that contains it, say), so the lane is held for them too and released
+    /// by [`Self::release_head_lane_if_unreached`] once the log turns out not
+    /// to contain `HEAD`.
     fn head_for_pinned_lane(&self, cx: &App) -> Option<Oid> {
-        if !GitGraphSettings::get_global(cx).current_branch_first {
+        if !GitGraphSettings::get_global(cx).current_branch_first || !self.supports_branch_filters()
+        {
             return None;
         }
-        let repository = self.get_repository(cx)?;
-        let repository = repository.read(cx);
-        let includes_head = match &self.log_source {
-            LogSource::All | LogSource::LocalBranches => true,
-            LogSource::Branches(ref_names) => repository
-                .branch
-                .as_ref()
-                .is_some_and(|branch| ref_names.contains(&branch.ref_name)),
-            LogSource::Branch(_) | LogSource::Sha(_) | LogSource::Path(_) => false,
+        let head = self.head_sha(cx)?;
+        (self.head_missing_from_log != Some(head)).then_some(head)
+    }
+
+    /// Lays the graph out again without the held lane when the fully loaded
+    /// log never reached `HEAD`, so the leftmost lane doesn't stay empty.
+    fn release_head_lane_if_unreached(&mut self, cx: &mut App) {
+        let Some(head) = self.graph_data.pinned_head else {
+            return;
         };
-        if !includes_head {
-            return None;
-        }
-        repository.head_commit.as_ref()?.sha.parse().ok()
+        self.head_missing_from_log = Some(head);
+        self.graph_data.clear();
+        self.configure_head_lane(cx);
+        self.fetch_initial_graph_data(cx);
     }
 
     fn head_sha(&self, cx: &App) -> Option<Oid> {
@@ -6443,6 +6455,10 @@ impl GitGraph {
                 } else {
                     (0, false)
                 };
+                // A relayout of an already loaded log gets no `FullyLoaded` event.
+                if !is_loading {
+                    self.release_head_lane_if_unreached(cx);
+                }
 
                 (commit_count, is_loading)
             }
@@ -8868,6 +8884,110 @@ mod tests {
 
         assert_eq!(commit_count, 0);
         assert!(!is_loading, "empty graph data should stop loading");
+    }
+
+    struct SelectedBranchLayout {
+        lanes: Vec<usize>,
+        pinned_head: Option<Oid>,
+        head_missing_from_log: Option<Oid>,
+    }
+
+    /// Lays out a graph limited to a remote branch (not the checked-out one)
+    /// with `HEAD` at `head`, once loading settles.
+    async fn selected_branch_graph_layout(
+        commits: Vec<Arc<InitialGraphCommitData>>,
+        head: Oid,
+        cx: &mut TestAppContext,
+    ) -> SelectedBranchLayout {
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({
+                ".git": {},
+                "file.txt": "content",
+            }),
+        )
+        .await;
+        fs.set_graph_commits(Path::new("/project/.git"), commits);
+        fs.set_head_for_repo(Path::new("/project/.git"), &[], head.to_string());
+
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("should have a repository")
+        });
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
+        let git_graph = cx.new_window_entity(|window, cx| {
+            GitGraph::new(
+                repository.read(cx).id,
+                project.read(cx).git_store().clone(),
+                workspace,
+                Some(LogSource::Branches(Arc::from([SharedString::from(
+                    "refs/remotes/origin/main",
+                )]))),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        git_graph.read_with(&*cx, |graph, _| SelectedBranchLayout {
+            lanes: graph
+                .graph_data
+                .commits
+                .iter()
+                .map(|entry| entry.lane)
+                .collect(),
+            pinned_head: graph.graph_data.pinned_head,
+            head_missing_from_log: graph.head_missing_from_log,
+        })
+    }
+
+    #[gpui::test]
+    async fn test_selected_branches_hold_leftmost_lane_for_head(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let mut rng = StdRng::seed_from_u64(7);
+        let newer_tip = Oid::random(&mut rng);
+        let head = Oid::random(&mut rng);
+        let base = Oid::random(&mut rng);
+        let commits = vec![
+            Arc::new(InitialGraphCommitData {
+                sha: newer_tip,
+                parents: smallvec![base],
+                ref_names: vec!["origin/feature".into()],
+            }),
+            Arc::new(InitialGraphCommitData {
+                sha: head,
+                parents: smallvec![base],
+                ref_names: vec!["HEAD -> main".into(), "origin/main".into()],
+            }),
+            Arc::new(InitialGraphCommitData {
+                sha: base,
+                parents: smallvec![],
+                ref_names: vec![],
+            }),
+        ];
+
+        // Only `origin/main` is selected, not the checked-out `main`, but its
+        // history still reaches `HEAD`, which keeps the leftmost lane.
+        let layout = selected_branch_graph_layout(commits.clone(), head, cx).await;
+        assert_eq!(layout.lanes, vec![1, 0, 0]);
+        assert_eq!(layout.head_missing_from_log, None);
+
+        // When the selected history never reaches `HEAD`, the held lane is
+        // released once the log is loaded instead of staying empty.
+        let unreachable_head = Oid::random(&mut rng);
+        let layout = selected_branch_graph_layout(commits, unreachable_head, cx).await;
+        assert_eq!(layout.lanes, vec![0, 1, 0]);
+        assert_eq!(layout.pinned_head, None);
+        assert_eq!(layout.head_missing_from_log, Some(unreachable_head));
     }
 
     #[gpui::test]

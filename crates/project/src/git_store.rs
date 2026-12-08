@@ -12242,6 +12242,26 @@ mod tests {
     }
 
     #[test]
+    fn test_log_source_proto_roundtrip() {
+        for log_source in [
+            LogSource::All,
+            LogSource::LocalBranches,
+            LogSource::Branches(Arc::from([
+                SharedString::from("refs/heads/main"),
+                SharedString::from("refs/remotes/origin/feature"),
+            ])),
+            LogSource::Branch("refs/heads/main".into()),
+            LogSource::Sha(Oid::from_bytes(&[0xab; 20]).unwrap()),
+            LogSource::Path(repo_path("src/main.rs")),
+        ] {
+            assert_eq!(
+                log_source_from_proto(log_source_to_proto(&log_source)).unwrap(),
+                log_source
+            );
+        }
+    }
+
+    #[test]
     fn test_map_head_blame_through_diff() {
         let head = "a\nb\nc\nd\n";
         let blame = [(1, 0..2), (2, 2..3), (3, 3..4)];
