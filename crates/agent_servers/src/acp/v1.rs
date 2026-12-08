@@ -2892,6 +2892,30 @@ mod tests {
     async fn test_rejected_edits_reach_an_agent_that_asked(cx: &mut gpui::TestAppContext) {
         init_settings_test(cx);
 
+        // Agents that don't ask aren't told, even with a live session.
+        assert!(reject_and_undo_an_edit(false, cx).await.is_empty());
+
+        let notifications = reject_and_undo_an_edit(true, cx).await;
+        let expected_params = serde_json::json!({
+            "sessionId": "review-session",
+            "edits": [{ "path": "/a/file.txt", "oldText": "two\n", "newText": "TWO\n", "line": 1 }],
+        });
+        let methods = notifications
+            .iter()
+            .map(|notification| notification.method.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(methods, [EDITS_REJECTED_METHOD, REJECT_UNDONE_METHOD]);
+        for notification in &notifications {
+            assert_eq!(notification.params, expected_params);
+        }
+    }
+
+    /// Has the agent edit a file in a new session, rejects that edit and undoes
+    /// the reject, and returns the notifications the agent received.
+    async fn reject_and_undo_an_edit(
+        asks_for_rejections: bool,
+        cx: &mut gpui::TestAppContext,
+    ) -> Vec<UntypedMessage> {
         let fs = fs::FakeFs::new(cx.executor());
         fs.insert_tree(
             "/",
@@ -2932,16 +2956,12 @@ mod tests {
         let connection = Rc::get_mut(&mut harness.connection)
             .expect("test harness should own the only ACP connection handle");
         connection.connection = connection_rx.await.expect("receive SDK connection");
-        // Agents that don't ask aren't told.
-        assert!(
-            connection
-                .edit_rejections(&acp_v2::SessionId::new("review-session"))
-                .is_none()
-        );
-        connection.agent_capabilities.meta = Some(acp::Meta::from_iter([(
-            EDIT_REJECTIONS_META_KEY.into(),
-            true.into(),
-        )]));
+        if asks_for_rejections {
+            connection.agent_capabilities.meta = Some(acp::Meta::from_iter([(
+                EDIT_REJECTIONS_META_KEY.into(),
+                true.into(),
+            )]));
+        }
 
         let thread = cx
             .update(|cx| {
@@ -2953,6 +2973,13 @@ mod tests {
             })
             .await
             .expect("new session");
+        assert_eq!(
+            harness
+                .connection
+                .edit_rejections(&acp_v2::SessionId::new("review-session"))
+                .is_some(),
+            asks_for_rejections
+        );
         let action_log = thread.read_with(cx, |thread, _| thread.action_log().clone());
         let file_path = project
             .read_with(cx, |project, cx| {
@@ -2974,22 +3001,11 @@ mod tests {
             .update(cx, |log, cx| log.reject_all_edits(None, cx))
             .await;
         cx.run_until_parked();
-        let expected_params = serde_json::json!({
-            "sessionId": "review-session",
-            "edits": [{ "path": "/a/file.txt", "oldText": "two\n", "newText": "TWO\n", "line": 1 }],
-        });
-        let rejected = notifications.recv().await.expect("rejection notification");
-        assert_eq!(rejected.method, EDITS_REJECTED_METHOD);
-        assert_eq!(rejected.params, expected_params);
-
         action_log
             .update(cx, |log, cx| log.undo_last_reject(cx))
             .await;
         cx.run_until_parked();
-        let undone = notifications.recv().await.expect("undo notification");
-        assert_eq!(undone.method, REJECT_UNDONE_METHOD);
-        assert_eq!(undone.params, expected_params);
-        assert!(notifications.try_recv().is_err());
+        std::iter::from_fn(|| notifications.try_recv().ok()).collect()
     }
 
     #[gpui::test]

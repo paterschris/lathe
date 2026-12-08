@@ -42,6 +42,16 @@ pub enum UndoBufferStatus {
     },
 }
 
+/// The file's absolute path, including on a remote host, where `as_local` has none.
+fn buffer_abs_path(
+    project: &Entity<Project>,
+    buffer: &Entity<Buffer>,
+    cx: &App,
+) -> Option<PathBuf> {
+    let project_path = buffer.read(cx).project_path(cx)?;
+    project.read(cx).absolute_path(&project_path, cx)
+}
+
 /// What the action log tells its owner when the user rejects edits, or undoes a reject.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActionLogEvent {
@@ -916,11 +926,7 @@ impl ActionLog {
 
         let mut metrics = ActionLogMetrics::for_buffer(buffer.read(cx));
         let mut undo_info: Option<PerBufferUndo> = None;
-        let path = buffer
-            .read(cx)
-            .file()
-            .and_then(|file| file.as_local())
-            .map(|file| file.abs_path(cx));
+        let path = buffer_abs_path(&self.project, &buffer, cx);
         let mut rejected = Vec::new();
         let task = match &tracked_buffer.status {
             TrackedBufferStatus::Created {
@@ -980,11 +986,23 @@ impl ActionLog {
                                 self.project
                                     .update(cx, |project, cx| project.delete_entry(entry_id, cx))
                             })
-                            .inspect(|_| rejected.push((None, current_content, 0)))
                             .unwrap_or_else(|| Task::ready(Ok(())));
+                        // Only a file that is really gone counts as rejected.
+                        let deleted = path.clone().map(|path| ReviewedEdit {
+                            path,
+                            old_text: None,
+                            new_text: current_content,
+                            row: 0,
+                        });
 
-                        cx.background_spawn(async move {
+                        cx.spawn(async move |this, cx| {
                             task.await?;
+                            if let Some(deleted) = deleted {
+                                this.update(cx, |_, cx| {
+                                    cx.emit(ActionLogEvent::EditsRejected(vec![deleted]))
+                                })
+                                .ok();
+                            }
                             Ok(())
                         })
                     } else {
@@ -1228,11 +1246,7 @@ impl ActionLog {
             let Some(buffer) = per_buffer_undo.buffer.upgrade() else {
                 continue;
             };
-            let path = buffer
-                .read(cx)
-                .file()
-                .and_then(|file| file.as_local())
-                .map(|file| file.abs_path(cx));
+            let path = buffer_abs_path(&self.project, &buffer, cx);
 
             buffer.update(cx, |buffer, cx| {
                 let mut valid_edits = Vec::new();
