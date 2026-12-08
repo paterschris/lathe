@@ -1067,9 +1067,12 @@ async fn open_merge_tool(
         .await?;
     // The file may already be open with unsaved edits, which the merge then
     // starts from. Discarding the merge puts those back rather than losing
-    // them with a reload.
-    let unsaved_before_merge =
-        buffer.read_with(cx, |buffer, _| buffer.is_dirty().then(|| buffer.text()));
+    // them with a reload, unless a save during the merge replaced them.
+    let unsaved_before_merge = buffer.read_with(cx, |buffer, _| {
+        buffer
+            .is_dirty()
+            .then(|| (buffer.text(), buffer.saved_version().clone()))
+    });
     let conflict_set = project
         .read_with(cx, |project, _| project.git_store().clone())
         .update(cx, |git_store, cx| {
@@ -1147,6 +1150,11 @@ async fn open_merge_tool(
             }
         }
         Some(MergeToolClose::Unresolved | MergeToolClose::Abort) if is_dirty => {
+            let unsaved_before_merge = unsaved_before_merge.and_then(|(text, saved_version)| {
+                buffer
+                    .read_with(cx, |buffer, _| *buffer.saved_version() == saved_version)
+                    .then_some(text)
+            });
             if let Some(text) = unsaved_before_merge {
                 buffer.update(cx, |buffer, cx| {
                     let len = buffer.len();
@@ -1849,6 +1857,41 @@ mod tests {
                 .unwrap(),
             "a\nb\n",
         );
+
+        // Once saved during the merge, closing with conflicts left goes back
+        // to what was saved, not to the edits from before the merge.
+        let mut done = run_with(
+            cx,
+            "both.txt",
+            "edited.txt",
+            true,
+            cli::OpenBehavior::Default,
+        );
+        project
+            .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+            .await
+            .unwrap();
+        let saved = app_state
+            .fs
+            .load(Path::new(path!("/root/edited.txt")))
+            .await
+            .unwrap();
+        buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "later\n")], None, cx));
+        window
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.active_pane().update(cx, |pane, cx| {
+                        pane.close_active_item(&Default::default(), window, cx)
+                            .detach_and_log_err(cx)
+                    })
+                })
+            })
+            .unwrap();
+        cx.background_executor.run_until_parked();
+        cx.simulate_prompt_answer("Discard");
+        cx.background_executor.run_until_parked();
+        assert_eq!(poll!(&mut done), Poll::Ready(Ok(Ok(1))));
+        assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), saved);
         drop((workspace, merge_workspace, project, buffer));
 
         // Only theirs changed: the change opens unchecked, so take it by
