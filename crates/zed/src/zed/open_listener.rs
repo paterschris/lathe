@@ -1065,6 +1065,11 @@ async fn open_merge_tool(
     let buffer = project
         .update(cx, |project, cx| project.open_local_buffer(&merged, cx))
         .await?;
+    // The file may already be open with unsaved edits, which the merge then
+    // starts from. Discarding the merge puts those back rather than losing
+    // them with a reload.
+    let unsaved_before_merge =
+        buffer.read_with(cx, |buffer, _| buffer.is_dirty().then(|| buffer.text()));
     let conflict_set = project
         .read_with(cx, |project, _| project.git_store().clone())
         .update(cx, |git_store, cx| {
@@ -1142,14 +1147,21 @@ async fn open_merge_tool(
             }
         }
         Some(MergeToolClose::Unresolved | MergeToolClose::Abort) if is_dirty => {
-            // Discard the result, as closing an editor with "Don't Save" does,
-            // so it doesn't linger unsaved in the project.
-            project
-                .update(cx, |project, cx| {
-                    project.reload_buffers(HashSet::from_iter([buffer]), false, cx)
-                })
-                .await
-                .log_err();
+            if let Some(text) = unsaved_before_merge {
+                buffer.update(cx, |buffer, cx| {
+                    let len = buffer.len();
+                    buffer.edit([(0..len, text)], None, cx);
+                });
+            } else {
+                // Discard the result, as closing an editor with "Don't Save"
+                // does, so it doesn't linger unsaved in the project.
+                project
+                    .update(cx, |project, cx| {
+                        project.reload_buffers(HashSet::from_iter([buffer]), false, cx)
+                    })
+                    .await
+                    .log_err();
+            }
         }
         _ => {}
     }
@@ -1719,11 +1731,16 @@ mod tests {
                     "changed.txt": "{{ z }}\na\nb\n",
                     "conflicted.txt": "a\nb\n",
                     "marked.txt": "a\n<<<<<<< ours\nb\n=======\nB\n>>>>>>> theirs\n",
+                    "edited.txt": "a\nb\n",
                 }),
             )
             .await;
 
-        let run = |cx: &mut TestAppContext, local: &str, merged: &str, finish_on_close: bool| {
+        let run_with = |cx: &mut TestAppContext,
+                        local: &str,
+                        merged: &str,
+                        finish_on_close: bool,
+                        open_behavior: cli::OpenBehavior| {
             let (done_tx, done_rx) = futures::channel::oneshot::channel();
             let paths = MergeToolPaths {
                 remote: PathBuf::from(path!("/root/theirs.txt")),
@@ -1737,7 +1754,7 @@ mod tests {
                     let status = open_merge_tool(
                         paths,
                         finish_on_close,
-                        cli::OpenBehavior::AlwaysNew,
+                        open_behavior,
                         None,
                         &DiscardResponseSink,
                         &app_state,
@@ -1753,6 +1770,15 @@ mod tests {
             cx.background_executor.run_until_parked();
             done_rx
         };
+        let run = |cx: &mut TestAppContext, local: &str, merged: &str, finish_on_close: bool| {
+            run_with(
+                cx,
+                local,
+                merged,
+                finish_on_close,
+                cli::OpenBehavior::AlwaysNew,
+            )
+        };
         let active_workspace = |cx: &mut TestAppContext| {
             let window = cx
                 .windows()
@@ -1765,6 +1791,65 @@ mod tests {
                 .unwrap();
             (window, workspace)
         };
+
+        // The file is already open with unsaved edits, which the merge starts
+        // from. Closing it with conflicts left puts those edits back.
+        let OpenResult { workspace, .. } = cx
+            .update(|cx| {
+                workspace::open_paths(
+                    &[PathBuf::from(path!("/root"))],
+                    app_state.clone(),
+                    OpenOptions::default(),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/root/edited.txt"), cx)
+            })
+            .await
+            .unwrap();
+        buffer.update(cx, |buffer, cx| buffer.edit([(4..4, "mine\n")], None, cx));
+        let mut done = run_with(
+            cx,
+            "both.txt",
+            "edited.txt",
+            true,
+            cli::OpenBehavior::Default,
+        );
+        let (window, merge_workspace) = active_workspace(cx);
+        assert_eq!(
+            merge_workspace, workspace,
+            "the merge should reuse the window"
+        );
+        window
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.active_pane().update(cx, |pane, cx| {
+                        pane.close_active_item(&Default::default(), window, cx)
+                            .detach_and_log_err(cx)
+                    })
+                })
+            })
+            .unwrap();
+        cx.background_executor.run_until_parked();
+        assert_eq!(poll!(&mut done), Poll::Ready(Ok(Ok(1))));
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "a\nb\nmine\n"
+        );
+        assert_eq!(
+            app_state
+                .fs
+                .load(Path::new(path!("/root/edited.txt")))
+                .await
+                .unwrap(),
+            "a\nb\n",
+        );
+        drop((workspace, merge_workspace, project, buffer));
 
         // Only theirs changed: the change opens unchecked, so take it by
         // editing the result, then close the tab.
