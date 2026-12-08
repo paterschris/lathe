@@ -480,6 +480,8 @@ fn compute_side_contents(
             .map(|conflict| side_conflict_rows(kind, &hunks, conflict, snapshot))
             .collect();
         let (changes, word_ranges) = match base_text {
+            // The base pane, compared with itself, has nothing to color.
+            Some(base_text) if text == base_text => Default::default(),
             Some(base_text) => side_changes(
                 base_text,
                 &text,
