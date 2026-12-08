@@ -22042,6 +22042,7 @@ mod tests {
         supports_truncate: bool,
         sessions: Arc<parking_lot::Mutex<HashMap<acp_v2::SessionId, WeakEntity<AcpThread>>>>,
         set_title_calls: Rc<RefCell<Vec<SharedString>>>,
+        edit_rejections: Option<Rc<RecordedEditRejections>>,
         on_user_message: Option<
             Rc<
                 dyn Fn(
@@ -22055,6 +22056,22 @@ mod tests {
         >,
     }
 
+    #[derive(Default)]
+    struct RecordedEditRejections {
+        rejected: RefCell<Vec<action_log::ReviewedEdit>>,
+    }
+
+    impl AgentEditRejections for RecordedEditRejections {
+        fn edits_rejected(&self, edits: &[action_log::ReviewedEdit]) -> Result<()> {
+            self.rejected.borrow_mut().extend_from_slice(edits);
+            Ok(())
+        }
+
+        fn reject_undone(&self, _edits: &[action_log::ReviewedEdit]) -> Result<()> {
+            Ok(())
+        }
+    }
+
     impl FakeAgentConnection {
         fn new() -> Self {
             Self {
@@ -22063,7 +22080,13 @@ mod tests {
                 on_user_message: None,
                 sessions: Arc::default(),
                 set_title_calls: Default::default(),
+                edit_rejections: None,
             }
+        }
+
+        fn with_edit_rejections(mut self, rejections: Rc<RecordedEditRejections>) -> Self {
+            self.edit_rejections = Some(rejections);
+            self
         }
 
         fn without_truncate_support(mut self) -> Self {
@@ -22187,6 +22210,15 @@ mod tests {
             Ok(())
         }
 
+        fn edit_rejections(
+            &self,
+            _session_id: &acp_v2::SessionId,
+        ) -> Option<Rc<dyn AgentEditRejections>> {
+            self.edit_rejections
+                .clone()
+                .map(|rejections| rejections as Rc<dyn AgentEditRejections>)
+        }
+
         fn truncate(
             &self,
             session_id: &acp_v2::SessionId,
@@ -22296,6 +22328,78 @@ mod tests {
                 panic!("Expected ToolCall entry, got: {:?}", thread.entries[0]);
             }
         });
+    }
+
+    #[gpui::test]
+    async fn test_rewind_tells_the_agent_its_edits_were_rejected(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/test"), json!({ "file.txt": "one\ntwo\n" }))
+            .await;
+        let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
+        let rejections = Rc::new(RecordedEditRejections::default());
+        let connection =
+            Rc::new(FakeAgentConnection::new().with_edit_rejections(rejections.clone()));
+        let thread = cx
+            .update(|cx| {
+                connection.new_session(
+                    project.clone(),
+                    PathList::new(&[Path::new(path!("/test"))]),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        thread
+            .update(cx, |thread, cx| {
+                thread.send(vec!["edit the file".into()], cx)
+            })
+            .await
+            .unwrap();
+
+        let file_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path(path!("test/file.txt"), cx)
+            })
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+        let action_log = thread.read_with(cx, |thread, _| thread.action_log().clone());
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| buffer.edit([(4..7, "TWO")], None, cx));
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        cx.run_until_parked();
+
+        let message_id = thread.read_with(cx, |thread, _| {
+            let AgentThreadEntry::UserMessage(message) = &thread.entries[0] else {
+                panic!("expected user message at index 0");
+            };
+            message.client_id.clone().unwrap()
+        });
+        thread
+            .update(cx, |thread, cx| thread.rewind(message_id, cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "one\ntwo\n"
+        );
+        assert_eq!(
+            *rejections.rejected.borrow(),
+            vec![action_log::ReviewedEdit {
+                path: path!("/test/file.txt").into(),
+                old_text: Some("two\n".into()),
+                new_text: Some("TWO\n".into()),
+                row: 1,
+            }]
+        );
     }
 
     /// Tests that rewinding properly cleans up terminals that were created after
