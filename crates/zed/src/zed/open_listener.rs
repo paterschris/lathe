@@ -1194,7 +1194,9 @@ fn show_unsaved_merge_result(
         return;
     };
     let message = format!("{error:#}");
-    let shown = window.update(cx, |_, window, cx| {
+    let shown = window.update(cx, |multi_workspace, window, cx| {
+        window.activate_window();
+        multi_workspace.activate(workspace.clone(), None, window, cx);
         workspace.update(cx, |workspace, cx| {
             let project = workspace.project().clone();
             let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project), window, cx));
@@ -1908,9 +1910,17 @@ mod tests {
         cx.background_executor.run_until_parked();
         assert_eq!(poll!(&mut done), Poll::Ready(Ok(Ok(1))));
 
+        // Quitting while a merge is still opening doesn't wait for it, as
+        // there's no tab to close yet.
+        let waits = cx.update(|cx| {
+            crate::zed::begin_merge_tool_wait(cx);
+            crate::zed::close_merge_tools_before_quit(cx)
+        });
+        assert!(!waits);
+
         // Quitting with nothing left to resolve saves the result first.
         let mut done = run(cx, "base.txt", "quit.txt", true);
-        let (window, workspace) = active_workspace(cx);
+        let (_, workspace) = active_workspace(cx);
         let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
         let buffer = project
             .update(cx, |project, cx| {
@@ -1920,13 +1930,10 @@ mod tests {
             .unwrap();
         buffer.update(cx, |buffer, cx| buffer.edit([(10..11, "B")], None, cx));
         drop((workspace, project, buffer));
-        let waits = cx.update(|cx| {
-            crate::zed::begin_merge_tool_wait(cx);
-            crate::zed::close_merge_tools_before_quit(&[window], cx)
-        });
+        let waits = cx.update(crate::zed::close_merge_tools_before_quit);
         assert!(waits, "quitting should wait for the merge to report back");
         assert!(
-            !cx.update(|cx| crate::zed::close_merge_tools_before_quit(&[window], cx)),
+            !cx.update(crate::zed::close_merge_tools_before_quit),
             "quitting again shouldn't wait"
         );
         cx.background_executor.run_until_parked();

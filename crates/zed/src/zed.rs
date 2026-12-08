@@ -396,17 +396,21 @@ pub fn end_merge_tool_wait(cx: &mut App) {
 /// (saving the result first when `--finish-on-close` finishes it) before the
 /// app quits. Quitting outright would end the app before that could happen.
 /// Returns whether quitting has to wait for that.
-pub(crate) fn close_merge_tools_before_quit(
-    workspace_windows: &[WindowHandle<MultiWorkspace>],
-    cx: &mut App,
-) -> bool {
+pub(crate) fn close_merge_tools_before_quit(cx: &mut App) -> bool {
     let waits = cx.default_global::<MergeToolWaits>();
     // Quitting again while they report back quits without waiting, so a merge
     // that never does can't keep the app open.
     if waits.count == 0 || waits.quit_requested {
         return false;
     }
-    waits.quit_requested = true;
+    // All windows as they are now, since a merge may have opened one while
+    // the quit was being prepared.
+    let workspace_windows = cx
+        .windows()
+        .into_iter()
+        .filter_map(|window| window.downcast::<MultiWorkspace>())
+        .collect::<Vec<_>>();
+    let mut closed_any = false;
     for workspace_window in workspace_windows {
         workspace_window
             .update(cx, |multi_workspace, window, cx| {
@@ -422,13 +426,19 @@ pub(crate) fn close_merge_tools_before_quit(
                             .collect::<Vec<_>>();
                         for item_id in merge_tools {
                             pane.remove_item(item_id, false, true, window, cx);
+                            closed_any = true;
                         }
                     });
                 }
             })
             .log_err();
     }
-    true
+    // A merge still opening has no tab to close yet, and nothing to lose by
+    // quitting now.
+    if closed_any {
+        cx.default_global::<MergeToolWaits>().quit_requested = true;
+    }
+    closed_any
 }
 
 /// Cancels a quit that's waiting for merge tools to report back, when one
@@ -1906,7 +1916,7 @@ fn quit(_: &Quit, cx: &mut App) {
             return Ok(());
         }
 
-        if cx.update(|cx| close_merge_tools_before_quit(&workspace_windows, cx)) {
+        if cx.update(close_merge_tools_before_quit) {
             return Ok(());
         }
         cx.update(|cx| cx.quit());

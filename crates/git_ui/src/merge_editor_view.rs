@@ -2845,6 +2845,20 @@ impl Item for MergeEditorView {
         let buffer = self.buffer.clone();
         project.update(cx, |project, cx| project.save_buffer(buffer, cx))
     }
+
+    fn reload(
+        &mut self,
+        project: Entity<Project>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<()>> {
+        let buffers = collections::HashSet::from_iter([self.buffer.clone()]);
+        let reload = project.update(cx, |project, cx| project.reload_buffers(buffers, true, cx));
+        cx.background_spawn(async move {
+            reload.await?;
+            Ok(())
+        })
+    }
 }
 
 /// Opens the merge editor for the file in the active editor. Does nothing when
@@ -3641,6 +3655,21 @@ fn main() {
             assert_eq!(view.merge_tool_close(cx), MergeToolClose::Unresolved);
             assert!(view.close_confirmation(cx).is_none());
         });
+
+        // Reloading, as "Discard Edits" does when the file changed on disk,
+        // goes back to what's saved.
+        buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "v\n")], None, cx));
+        view.update_in(cx, |view, window, cx| {
+            Item::reload(view, project.clone(), window, cx)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            fs.load(Path::new(path!("/scratch/merged.txt")))
+                .await
+                .unwrap()
+        );
 
         // With nothing left to resolve, closing saves.
         view.update(cx, |view, cx| view.resolve_all(ConflictSide::Theirs, cx));
