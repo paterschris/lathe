@@ -427,9 +427,14 @@ async fn wait_for_reload(
 ) -> Result<()> {
     let mut waited = Duration::ZERO;
     loop {
-        let mut on_disk = fs.load(path).await?;
+        let bytes = fs.load_bytes(path).await?;
+        let (text, is_dirty, encoding) = buffer.read_with(cx, |buffer, _| {
+            (buffer.text(), buffer.is_dirty(), buffer.encoding())
+        });
+        // Decode the way the buffer's reload does, which drops a byte order mark and
+        // reads files that aren't UTF-8.
+        let mut on_disk = encoding.decode(&bytes).0.into_owned();
         LineEnding::normalize(&mut on_disk);
-        let (text, is_dirty) = buffer.read_with(cx, |buffer, _| (buffer.text(), buffer.is_dirty()));
         if text == on_disk {
             return Ok(());
         }
@@ -459,7 +464,7 @@ pub(crate) fn text_before_edits(
 ) -> Result<Option<String>> {
     let mut text = current.to_string();
     for (index, edit) in edits.iter().enumerate().rev() {
-        let mut new_text = edit.new_text.clone();
+        let mut new_text = without_bom(&edit.new_text);
         LineEnding::normalize(&mut new_text);
         let Some(old_text) = &edit.old_text else {
             // Creating the file must be the first edit and leave exactly its text.
@@ -468,7 +473,7 @@ pub(crate) fn text_before_edits(
             }
             bail!("the agent didn't report the file's old text");
         };
-        let mut old_text = old_text.clone();
+        let mut old_text = without_bom(old_text);
         LineEnding::normalize(&mut old_text);
         if new_text.is_empty() {
             if old_text.is_empty() {
@@ -492,6 +497,12 @@ pub(crate) fn text_before_edits(
         text.replace_range(start..start + new_text.len(), &old_text);
     }
     Ok(Some(text))
+}
+
+/// Agents that read files as raw UTF-8 report a byte order mark at the start of a
+/// file's text, but the buffer doesn't hold one.
+fn without_bom(text: &str) -> String {
+    text.strip_prefix('\u{feff}').unwrap_or(text).to_string()
 }
 
 #[cfg(test)]
@@ -532,6 +543,20 @@ mod tests {
         assert_eq!(
             text_before_edits("a\nB\nc\n", &[edit(Some("a\r\nb"), "a\r\nB")], Some(true)).unwrap(),
             Some("a\nb\nc\n".into())
+        );
+        // A byte order mark the agent read from the file isn't in the buffer.
+        assert_eq!(
+            text_before_edits(
+                "A\nb\n",
+                &[edit(Some("\u{feff}a"), "\u{feff}A")],
+                Some(true)
+            )
+            .unwrap(),
+            Some("a\nb\n".into())
+        );
+        assert_eq!(
+            text_before_edits("new\n", &[edit(None, "\u{feff}new\n")], Some(false)).unwrap(),
+            None
         );
         // A created file, also when the agent edited it again before it was reviewed.
         assert_eq!(
