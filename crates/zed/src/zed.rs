@@ -336,20 +336,105 @@ fn bind_on_window_closed(cx: &mut App) -> Option<gpui::Subscription> {
             .is_quit_app()
             .then(|| {
                 cx.on_window_closed(|cx, _window_id| {
-                    if cx.windows().is_empty() {
-                        cx.quit();
-                    }
+                    quit_after_last_window_closed(cx);
                 })
             })
     }
     #[cfg(not(target_os = "macos"))]
     {
         Some(cx.on_window_closed(|cx, _window_id| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
+            quit_after_last_window_closed(cx);
         }))
     }
+}
+
+/// How many `lathe --merge` runs are waiting for their tab to close, and
+/// whether the last window closed meanwhile. Quitting then would end Lathe
+/// before the merge could save its result and tell its caller how it ended,
+/// so the quit waits for the merge.
+#[derive(Default)]
+struct MergeToolWaits {
+    count: usize,
+    quit_deferred: bool,
+    quit_requested: bool,
+}
+
+impl gpui::Global for MergeToolWaits {}
+
+fn quit_after_last_window_closed(cx: &mut App) {
+    if !cx.windows().is_empty() {
+        return;
+    }
+    let waits = cx.default_global::<MergeToolWaits>();
+    if waits.count > 0 {
+        waits.quit_deferred = true;
+    } else {
+        cx.quit();
+    }
+}
+
+pub fn begin_merge_tool_wait(cx: &mut App) {
+    cx.default_global::<MergeToolWaits>().count += 1;
+}
+
+/// Ends a wait from [`begin_merge_tool_wait`], quitting if the last window
+/// closed while it waited and no other merge is still waiting.
+pub fn end_merge_tool_wait(cx: &mut App) {
+    let waits = cx.default_global::<MergeToolWaits>();
+    waits.count = waits.count.saturating_sub(1);
+    if waits.count > 0 {
+        return;
+    }
+    let quit_requested = std::mem::take(&mut waits.quit_requested);
+    let quit_deferred = std::mem::take(&mut waits.quit_deferred);
+    if quit_requested || (quit_deferred && cx.windows().is_empty()) {
+        cx.quit();
+    }
+}
+
+/// Closes every merge tool tab, so each merge reports back to its caller
+/// (saving the result first when `--finish-on-close` finishes it) before the
+/// app quits. Quitting outright would end the app before that could happen.
+/// Returns whether quitting has to wait for that.
+pub(crate) fn close_merge_tools_before_quit(
+    workspace_windows: &[WindowHandle<MultiWorkspace>],
+    cx: &mut App,
+) -> bool {
+    let waits = cx.default_global::<MergeToolWaits>();
+    if waits.count == 0 {
+        return false;
+    }
+    waits.quit_requested = true;
+    for workspace_window in workspace_windows {
+        workspace_window
+            .update(cx, |multi_workspace, window, cx| {
+                let panes = multi_workspace
+                    .workspaces()
+                    .flat_map(|workspace| workspace.read(cx).panes().to_vec())
+                    .collect::<Vec<_>>();
+                for pane in panes {
+                    pane.update(cx, |pane, cx| {
+                        let merge_tools = pane
+                            .items_of_type::<git_ui::merge_editor_view::MergeEditorView>()
+                            .map(|item| item.entity_id())
+                            .collect::<Vec<_>>();
+                        for item_id in merge_tools {
+                            pane.remove_item(item_id, false, true, window, cx);
+                        }
+                    });
+                }
+            })
+            .log_err();
+    }
+    // A merge that never reports back mustn't keep the app from quitting.
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(5))
+            .await;
+        cx.update(|cx| cx.quit());
+    })
+    .detach();
+    true
 }
 
 pub fn build_window_options(display_uuid: Option<Uuid>, cx: &mut App) -> WindowOptions {
@@ -1821,6 +1906,9 @@ fn quit(_: &Quit, cx: &mut App) {
             return Ok(());
         }
 
+        if cx.update(|cx| close_merge_tools_before_quit(&workspace_windows, cx)) {
+            return Ok(());
+        }
         cx.update(|cx| cx.quit());
         anyhow::Ok(())
     })

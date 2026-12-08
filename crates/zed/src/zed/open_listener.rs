@@ -12,7 +12,9 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use futures::channel::{mpsc, oneshot};
 use futures::future;
 
+use collections::HashSet;
 use futures::{FutureExt, StreamExt};
+use git_ui::merge_editor_view::MergeToolClose;
 use git_ui::multi_diff_view::MultiDiffView;
 use git_ui_core::file_diff_view::FileDiffView;
 use gpui::{App, AsyncApp, Global, TaskExt, WindowHandle};
@@ -773,10 +775,14 @@ pub async fn handle_cli_request(
             local,
             base,
             merged,
+            finish_on_close,
             open_behavior,
             env,
         } => {
-            cx.update(|cx| cx.activate(true));
+            cx.update(|cx| {
+                cx.activate(true);
+                crate::zed::begin_merge_tool_wait(cx);
+            });
             let status = match open_merge_tool(
                 MergeToolPaths {
                     remote: PathBuf::from(remote),
@@ -784,6 +790,7 @@ pub async fn handle_cli_request(
                     base: base.map(PathBuf::from),
                     merged: PathBuf::from(merged),
                 },
+                finish_on_close,
                 open_behavior,
                 env,
                 responses.as_ref(),
@@ -804,6 +811,7 @@ pub async fn handle_cli_request(
                 }
             };
             responses.send(CliResponse::Exit { status }).log_err();
+            cx.update(crate::zed::end_merge_tool_wait);
         }
         CliRequest::DebugState => {
             // Deliberately does not activate the app: activation redraws
@@ -877,9 +885,7 @@ async fn open_conflicts_tab(
             git_store
                 .repositories()
                 .values()
-                .find(|repository| {
-                    *repository.read(cx).work_directory_abs_path == *repository_root
-                })
+                .find(|repository| *repository.read(cx).work_directory_abs_path == *repository_root)
                 .cloned()
         })
     };
@@ -994,6 +1000,7 @@ async fn merge_tool_project_root(fs: &dyn Fs, path: &Path) -> PathBuf {
 /// close, and reports whether the file still has conflicts.
 async fn open_merge_tool(
     paths: MergeToolPaths,
+    finish_on_close: bool,
     open_behavior: cli::OpenBehavior,
     env: Option<collections::HashMap<String, String>>,
     responses: &dyn CliResponseSink,
@@ -1069,33 +1076,34 @@ async fn open_merge_tool(
         workspace.update(cx, |workspace, cx| {
             let view = git_ui::merge_editor_view::open_merge_tool_editor(
                 workspace,
-                buffer,
+                buffer.clone(),
                 conflict_set,
                 stages,
+                finish_on_close,
                 window,
                 cx,
             );
-            // For a file that came without markers, the view may write
-            // conflicts of its own, which reach the file only when saved. A
-            // dirty buffer counts too: closing without saving discards it.
-            cx.observe_release(&view, move |_, view, cx| {
-                release_tx
-                    .send((view.has_written_conflicts_left(cx), view.is_dirty(cx)))
-                    .ok();
+            // Observed from the app, since closing the window releases the
+            // workspace before the view.
+            App::observe_release(cx, &view, move |view, cx| {
+                release_tx.send(view.merge_tool_close(cx)).ok();
             })
         })
     })?;
+    // The workspace holds the tab, so holding it would keep the view alive
+    // after its window closes, and the wait would never end.
+    drop(workspace);
 
     // Holding only the subscription: a strong handle to the view would keep
     // it alive after its tab closes, and the wait would never end.
     let closed = async move {
         let _subscription = subscription;
-        release_rx.await.unwrap_or((false, false))
+        release_rx.await.ok()
     }
     .fuse();
     futures::pin_mut!(closed);
     let background = cx.background_executor().clone();
-    let (written_conflicts_left, unsaved) = loop {
+    let close = loop {
         let mut timer = background.timer(Duration::from_secs(1)).fuse();
         futures::select_biased! {
             left = closed => break left,
@@ -1109,13 +1117,41 @@ async fn open_merge_tool(
         }
     };
 
+    // `project` is held here, so saving works even when the window closed.
+    let is_dirty = buffer.read_with(cx, |buffer, _| buffer.is_dirty());
+    match close {
+        // Without `--finish-on-close`, the file keeps only what was saved.
+        _ if !finish_on_close => {}
+        Some(MergeToolClose::Finish) if is_dirty => {
+            project
+                .update(cx, |project, cx| project.save_buffer(buffer, cx))
+                .await
+                .with_context(|| format!("saving {}", merged.display()))?;
+        }
+        Some(MergeToolClose::Unresolved | MergeToolClose::Abort) if is_dirty => {
+            // Discard the result, as closing an editor with "Don't Save" does,
+            // so it doesn't linger unsaved in the project.
+            project
+                .update(cx, |project, cx| {
+                    project.reload_buffers(HashSet::from_iter([buffer]), false, cx)
+                })
+                .await
+                .log_err();
+        }
+        _ => {}
+    }
+
     let text = fs
         .load(&merged)
         .await
         .with_context(|| format!("reading {}", merged.display()))?;
-    let problem = if has_conflict_markers(&text) || written_conflicts_left {
+    let problem = if close == Some(MergeToolClose::Abort) {
+        Some("was aborted")
+    } else if has_conflict_markers(&text) || close != Some(MergeToolClose::Finish) {
+        // `None` means the tab went away without saying how it closed, so
+        // its result may not be in the file: fail rather than report success.
         Some("still has conflicts")
-    } else if unsaved {
+    } else if is_dirty && !finish_on_close {
         Some("was closed without saving")
     } else {
         None
@@ -1585,6 +1621,7 @@ mod tests {
     use cli::CliResponse;
     use editor::Editor;
     use futures::poll;
+    use git_ui::merge_editor_view::MergeEditorView;
     use gpui::{AppContext as _, TestAppContext, UpdateGlobal as _};
     use language::LineEnding;
     use remote::SshConnectionOptions;
@@ -1593,6 +1630,7 @@ mod tests {
     use session::Session;
     use std::{path::Path, sync::Arc, task::Poll};
     use util::path;
+    use workspace::CloseIntent;
     use workspace::{AppState, MultiWorkspace, Workspace};
 
     #[test]
@@ -1613,6 +1651,248 @@ mod tests {
         let mut late_nul = vec![b'a'; 9000];
         late_nul.push(0);
         assert!(!looks_binary(&late_nul), "git only looks at the first 8000 bytes");
+    }
+
+    /// With `--finish-on-close`, closing a `lathe --merge` tab, or its window,
+    /// saves the result when nothing is left to resolve and the merge
+    /// succeeds, and with conflicts left it's discarded and the merge fails. Without it, closing leaves what wasn't saved out of the file and
+    /// fails the merge, and closing the window still ends the wait.
+    #[gpui::test]
+    async fn test_closing_merge_tool_finishes_the_merge(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        // chezmoi's setup: ours and base are the rendered target, theirs is the
+        // file on disk, and the file to write is the template source.
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/root"),
+                json!({
+                    "base.txt": "a\nb\n",
+                    "theirs.txt": "a\nB\n",
+                    "both.txt": "a\nC\n",
+                    "one_sided.txt": "{{ x }}\na\nb\n",
+                    "quit.txt": "{{ y }}\na\nb\n",
+                    "conflicted.txt": "a\nb\n",
+                    "marked.txt": "a\n<<<<<<< ours\nb\n=======\nB\n>>>>>>> theirs\n",
+                }),
+            )
+            .await;
+
+        let run = |cx: &mut TestAppContext, local: &str, merged: &str, finish_on_close: bool| {
+            let (done_tx, done_rx) = futures::channel::oneshot::channel();
+            let paths = MergeToolPaths {
+                remote: PathBuf::from(path!("/root/theirs.txt")),
+                local: Path::new(path!("/root")).join(local),
+                base: Some(PathBuf::from(path!("/root/base.txt"))),
+                merged: Path::new(path!("/root")).join(merged),
+            };
+            cx.spawn({
+                let app_state = app_state.clone();
+                move |mut cx| async move {
+                    let status = open_merge_tool(
+                        paths,
+                        finish_on_close,
+                        cli::OpenBehavior::AlwaysNew,
+                        None,
+                        &DiscardResponseSink,
+                        &app_state,
+                        &mut cx,
+                    )
+                    .await;
+                    done_tx
+                        .send(status.map_err(|error| format!("{error:#}")))
+                        .ok();
+                }
+            })
+            .detach();
+            cx.background_executor.run_until_parked();
+            done_rx
+        };
+        let active_workspace = |cx: &mut TestAppContext| {
+            let window = cx
+                .windows()
+                .last()
+                .unwrap()
+                .downcast::<MultiWorkspace>()
+                .unwrap();
+            let workspace = window
+                .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+                .unwrap();
+            (window, workspace)
+        };
+
+        // Only theirs changed: the change opens unchecked, so take it by
+        // editing the result, then close the tab.
+        let mut done = run(cx, "base.txt", "one_sided.txt", true);
+        let (window, workspace) = active_workspace(cx);
+        assert!(
+            workspace.read_with(cx, |workspace, cx| {
+                workspace.active_item_as::<MergeEditorView>(cx).is_some()
+            }),
+            "the merge editor should be open"
+        );
+        let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/root/one_sided.txt"), cx)
+            })
+            .await
+            .unwrap();
+        buffer.update(cx, |buffer, cx| buffer.edit([(10..11, "B")], None, cx));
+        window
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.active_pane().update(cx, |pane, cx| {
+                        pane.close_active_item(&Default::default(), window, cx)
+                            .detach_and_log_err(cx)
+                    })
+                })
+            })
+            .unwrap();
+        cx.background_executor.run_until_parked();
+        assert!(!cx.has_pending_prompt(), "closing shouldn't ask to save");
+        assert_eq!(poll!(&mut done), Poll::Ready(Ok(Ok(0))));
+        assert_eq!(
+            app_state
+                .fs
+                .load(Path::new(path!("/root/one_sided.txt")))
+                .await
+                .unwrap(),
+            "{{ x }}\na\nB\n",
+            "the result was saved"
+        );
+
+        // Both sides changed the same line, so the result gets markers.
+        // Closing the window leaves the file as it was and fails the merge.
+        let mut done = run(cx, "both.txt", "conflicted.txt", true);
+        let (window, _) = active_workspace(cx);
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.background_executor.run_until_parked();
+        assert_eq!(poll!(&mut done), Poll::Ready(Ok(Ok(1))));
+        assert_eq!(
+            app_state
+                .fs
+                .load(Path::new(path!("/root/conflicted.txt")))
+                .await
+                .unwrap(),
+            "a\nb\n",
+            "the markers weren't saved"
+        );
+
+        // Closing the window with changes made since the tab opened and
+        // conflicts left asks before discarding them.
+        let mut done = run(cx, "both.txt", "conflicted.txt", true);
+        let (window, workspace) = active_workspace(cx);
+        let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/root/conflicted.txt"), cx)
+            })
+            .await
+            .unwrap();
+        buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "w\n")], None, cx));
+        let prepare_to_close = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.prepare_to_close(CloseIntent::CloseWindow, window, cx)
+                    })
+                })
+                .unwrap()
+        };
+        let closing = prepare_to_close(cx);
+        cx.background_executor.run_until_parked();
+        assert!(
+            cx.has_pending_prompt(),
+            "closing should ask before discarding"
+        );
+        cx.simulate_prompt_answer("Cancel");
+        assert!(!closing.await.unwrap(), "Cancel keeps the window");
+        let closing = prepare_to_close(cx);
+        cx.background_executor.run_until_parked();
+        cx.simulate_prompt_answer("Discard");
+        assert!(closing.await.unwrap());
+        // Held here, the workspace would keep the tab open.
+        drop(workspace);
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.background_executor.run_until_parked();
+        assert_eq!(poll!(&mut done), Poll::Ready(Ok(Ok(1))));
+        assert_eq!(
+            app_state
+                .fs
+                .load(Path::new(path!("/root/conflicted.txt")))
+                .await
+                .unwrap(),
+            "a\nb\n",
+        );
+
+        // Without the flag, closing the tab doesn't save the markers it wrote,
+        // and the merge fails.
+        let mut done = run(cx, "both.txt", "conflicted.txt", false);
+        let (window, workspace) = active_workspace(cx);
+        window
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.active_pane().update(cx, |pane, cx| {
+                        pane.close_active_item(&Default::default(), window, cx)
+                            .detach_and_log_err(cx)
+                    })
+                })
+            })
+            .unwrap();
+        cx.background_executor.run_until_parked();
+        assert_eq!(poll!(&mut done), Poll::Ready(Ok(Ok(1))));
+        assert_eq!(
+            app_state
+                .fs
+                .load(Path::new(path!("/root/conflicted.txt")))
+                .await
+                .unwrap(),
+            "a\nb\n",
+        );
+
+        // Closing the window of a file git wrote markers into ends the wait,
+        // and the merge fails.
+        let mut done = run(cx, "both.txt", "marked.txt", false);
+        let (window, _) = active_workspace(cx);
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.background_executor.run_until_parked();
+        assert_eq!(poll!(&mut done), Poll::Ready(Ok(Ok(1))));
+
+        // Quitting with nothing left to resolve saves the result first.
+        let mut done = run(cx, "base.txt", "quit.txt", true);
+        let (window, workspace) = active_workspace(cx);
+        let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/root/quit.txt"), cx)
+            })
+            .await
+            .unwrap();
+        buffer.update(cx, |buffer, cx| buffer.edit([(10..11, "B")], None, cx));
+        drop((workspace, project, buffer));
+        let waits = cx.update(|cx| {
+            crate::zed::begin_merge_tool_wait(cx);
+            crate::zed::close_merge_tools_before_quit(&[window], cx)
+        });
+        assert!(waits, "quitting should wait for the merge to report back");
+        cx.background_executor.run_until_parked();
+        assert_eq!(poll!(&mut done), Poll::Ready(Ok(Ok(0))));
+        assert_eq!(
+            app_state
+                .fs
+                .load(Path::new(path!("/root/quit.txt")))
+                .await
+                .unwrap(),
+            "{{ y }}\na\nB\n",
+        );
     }
 
     struct DiscardResponseSink;

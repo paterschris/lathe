@@ -4458,6 +4458,29 @@ impl Workspace {
                 }
             }
 
+            let confirmations = this.read_with(cx, |workspace, cx| {
+                workspace
+                    .panes
+                    .iter()
+                    .flat_map(|pane| pane.read(cx).items())
+                    .filter_map(|item| item.window_close_confirmation(cx))
+                    .collect::<Vec<_>>()
+            })?;
+            for confirmation in confirmations {
+                let answer = cx.update(|window, cx| {
+                    window.prompt(
+                        PromptLevel::Warning,
+                        confirmation.message,
+                        Some(confirmation.detail),
+                        &[confirmation.confirm_label, "Cancel"],
+                        cx,
+                    )
+                })?;
+                if answer.await != Ok(0) {
+                    return anyhow::Ok(false);
+                }
+            }
+
             // Hot-exit silently writes dirty buffers to the DB; only allow it
             // if the workspace will be reachable again, either via session
             // restore or by reopening its folder paths. Otherwise prompt, so

@@ -319,9 +319,11 @@ The arguments are the incoming version, your version, their common ancestor, and
 
 Each conflicted file opens as a tab in the window that already has the repository open, or in a new window for the repository if none does. Add `--new` to always use a new window. Lathe waits while you work, so resolve the conflicts and click **Done**: it saves the file and closes the tab, and `git mergetool` moves on to the next file. Closing the tab without resolving everything leaves the file unresolved, and Git reports the merge as not done. Lathe doesn't stage anything itself in this mode, since `git mergetool` does that.
 
+Add `--finish-on-close` to make closing the tab or its window finish the merge once nothing is left to resolve, saving the result like **Done**. Closing it with conflicts left discards your changes and leaves the file unresolved, asking first if you've changed anything. The merge tool then also has an **Abort** button, which closes the tab the same way even when everything is resolved.
+
 Binary files can't be merged this way; `lathe --merge` reports the error and Git leaves the file for you to resolve another way.
 
-Some tools, such as chezmoi, pass a file to write that has no conflict markers. Lathe then compares the three versions itself, as VS Code does, and leaves the rest of the file as it is. A change that only one side made gets a checkbox in that side's pane, checked if the file already has it; checking it puts that side's lines in the file, and unchecking it puts the file's own lines back. Where both sides changed the same lines differently, Lathe writes conflict markers for you to resolve. Closing the tab with any of those markers left reports the merge as not done, even if you didn't save. Closing it with other unsaved changes does too, so save before you close. To use Lathe with `chezmoi merge`:
+Some tools, such as chezmoi, pass a file to write that has no conflict markers. Lathe then compares the three versions itself, as VS Code does, and leaves the rest of the file as it is. A change that only one side made gets a checkbox in that side's pane, checked if the file already has it; checking it puts that side's lines in the file, and unchecking it puts the file's own lines back. Where both sides changed the same lines differently, Lathe writes conflict markers for you to resolve. Closing the tab with any of those markers left reports the merge as not done, even if you didn't save. Closing it with other unsaved changes does too, so save before you close, or use `--finish-on-close` as below. To use Lathe with `chezmoi merge`:
 
 ```toml
 # ~/.config/chezmoi/chezmoi.toml
@@ -329,7 +331,7 @@ Some tools, such as chezmoi, pass a file to write that has no conflict markers. 
     command = "bash"
     args = [
         "-c",
-        "cp {{ .Target | quote }} {{ printf \"%s.base\" .Target | quote }} && lathe --new --merge {{ .Destination | quote }} {{ .Target | quote }} {{ printf \"%s.base\" .Target | quote }} {{ .Source | quote }}",
+        "cp {{ .Target | quote }} {{ printf \"%s.base\" .Target | quote }} && lathe --new --finish-on-close --merge {{ .Destination | quote }} {{ .Target | quote }} {{ printf \"%s.base\" .Target | quote }} {{ .Source | quote }}",
     ]
 ```
 

@@ -315,6 +315,12 @@ pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
     fn close_confirmation(&self, _: &App) -> Option<CloseConfirmation> {
         None
     }
+    /// Like `close_confirmation`, but also asked when the item's window
+    /// closes or the app quits, for an item that would lose work then
+    /// without it being dirty.
+    fn window_close_confirmation(&self, _: &App) -> Option<CloseConfirmation> {
+        None
+    }
     fn is_awaiting_input(&self, _: &App) -> bool {
         false
     }
@@ -579,6 +585,7 @@ pub trait ItemHandle: 'static + Send {
     fn to_any_view(&self) -> AnyView;
     fn is_dirty(&self, cx: &App) -> bool;
     fn close_confirmation(&self, cx: &App) -> Option<CloseConfirmation>;
+    fn window_close_confirmation(&self, cx: &App) -> Option<CloseConfirmation>;
     fn is_awaiting_input(&self, cx: &App) -> bool;
     fn awaiting_input_tooltip(&self, cx: &App) -> &'static str;
     fn capability(&self, cx: &App) -> Capability;
@@ -1132,6 +1139,10 @@ impl<T: Item> ItemHandle for Entity<T> {
 
     fn close_confirmation(&self, cx: &App) -> Option<CloseConfirmation> {
         self.read(cx).close_confirmation(cx)
+    }
+
+    fn window_close_confirmation(&self, cx: &App) -> Option<CloseConfirmation> {
+        self.read(cx).window_close_confirmation(cx)
     }
 
     fn is_awaiting_input(&self, cx: &App) -> bool {

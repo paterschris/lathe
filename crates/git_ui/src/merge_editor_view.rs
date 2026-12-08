@@ -21,7 +21,7 @@ use ui::{Checkbox, ContextMenu, Divider, PopoverMenu, ToggleState, Tooltip, prel
 use util::ResultExt as _;
 use workspace::{
     Workspace,
-    item::{Item, ItemEvent, SaveOptions},
+    item::{CloseConfirmation, Item, ItemEvent, SaveOptions},
 };
 
 /// Buffer edits arrive per keystroke, and each refresh re-diffs every side
@@ -85,6 +85,17 @@ pub struct MergeEditorView {
     /// tool's file that came without any. Markers can also be written later,
     /// when a seeded choice is unchecked or reset.
     seeded: bool,
+    /// Opened by `lathe --merge --finish-on-close`: closing the tab or its
+    /// window saves the result when nothing is left to resolve, and discards
+    /// it otherwise.
+    finish_on_close: bool,
+    /// The merge tool's Abort button closed the tab, so closing it hands the
+    /// file back unresolved even with nothing left to resolve.
+    aborted: bool,
+    /// With `finish_on_close`, the result as it opened, so closing with
+    /// conflicts left can ask first when that would discard changes made
+    /// since.
+    opened_text: Option<String>,
     show_base: bool,
     /// Compare the side panes with the result ignoring whitespace, so changes
     /// that only reindent or reflow aren't highlighted.
@@ -193,6 +204,19 @@ impl ConflictChoice {
             ConflictSide::Theirs => self.offer_theirs,
         }
     }
+}
+
+/// How closing a `lathe --merge` tab hands the file back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MergeToolClose {
+    /// Nothing is left to resolve, so the result is saved and the merge is done.
+    Finish,
+    /// Conflicts are left, so the result is discarded and the file is handed
+    /// back unresolved.
+    Unresolved,
+    /// Abort was clicked: the result is discarded and the file is handed back
+    /// unresolved, even with nothing left to resolve.
+    Abort,
 }
 
 /// What a side pane checkbox applies to: a conflict still in the file, or one
@@ -903,6 +927,9 @@ impl MergeEditorView {
             whole_file_conflict,
             merge_tool: false,
             seeded: false,
+            finish_on_close: false,
+            aborted: false,
+            opened_text: None,
             show_base: false,
             ignore_whitespace: false,
             syncing_split_scroll: false,
@@ -1239,20 +1266,32 @@ impl MergeEditorView {
         cx.notify();
     }
 
-    /// Whether conflict markers this view wrote may still be in the buffer.
-    /// They reach the file only when saved, so a merge tool's caller can't
-    /// tell from the file whether they were left. Parsed here rather than read
-    /// from the conflict set, which catches up with edits in the background.
-    pub fn has_written_conflicts_left(&self, cx: &App) -> bool {
-        self.seeded
-            && !ConflictSet::parse(&self.buffer.read(cx).text_snapshot())
+    /// How closing this merge tool tab hands the file back.
+    pub fn merge_tool_close(&self, cx: &App) -> MergeToolClose {
+        if self.aborted {
+            MergeToolClose::Abort
+        } else if self.has_conflicts_left(cx) {
+            MergeToolClose::Unresolved
+        } else {
+            MergeToolClose::Finish
+        }
+    }
+
+    /// Whether the result still has conflicts, including markers this view
+    /// wrote that aren't saved yet. Parsed here rather than read from the
+    /// conflict set, which catches up with edits in the background.
+    fn has_conflicts_left(&self, cx: &App) -> bool {
+        self.whole_file_conflict
+            || !ConflictSet::parse(&self.buffer.read(cx).text_snapshot())
                 .conflicts
                 .is_empty()
     }
 
-    /// Whether the result has changes that aren't saved to the file yet.
-    pub fn is_dirty(&self, cx: &App) -> bool {
-        self.buffer.read(cx).is_dirty()
+    /// Closes this tab without saving, which tells a waiting `lathe --merge`
+    /// to hand the file back unresolved.
+    fn abort_merge_tool(&mut self, cx: &mut Context<Self>) {
+        self.aborted = true;
+        cx.emit(MergeEditorViewEvent::Close);
     }
 
     /// Saves the result and closes this tab, which is what tells a waiting
@@ -2390,20 +2429,36 @@ impl MergeEditorView {
             )
             .when(self.merge_tool, |header| {
                 let can_finish = total == 0 && !self.whole_file_conflict;
-                header.child(
-                    Button::new("merge-tool-done", "Done")
-                        .style(ButtonStyle::Filled)
-                        .label_size(LabelSize::Small)
-                        .disabled(!can_finish)
-                        .tooltip(Tooltip::text(if can_finish {
-                            "Save the merged file and hand it back to git"
-                        } else {
-                            "Resolve every conflict first. Closing this tab instead leaves the file unresolved."
-                        }))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.finish_merge_tool(cx);
-                        })),
-                )
+                let finish_on_close = self.finish_on_close;
+                header
+                    .when(finish_on_close, |header| {
+                        header.child(
+                        Button::new("merge-tool-abort", "Abort")
+                            .style(ButtonStyle::Subtle)
+                            .label_size(LabelSize::Small)
+                            .tooltip(Tooltip::text(
+                                "Close without saving and leave the file unresolved",
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.abort_merge_tool(cx);
+                            })),
+                        )
+                    })
+                    .child(
+                        Button::new("merge-tool-done", "Done")
+                            .style(ButtonStyle::Filled)
+                            .label_size(LabelSize::Small)
+                            .disabled(!can_finish)
+                            .tooltip(Tooltip::text(match (can_finish, finish_on_close) {
+                                (true, true) => "Save the merged file and hand it back. Closing the tab does the same.",
+                                (true, false) => "Save the merged file and hand it back to git",
+                                (false, true) => "Resolve every conflict first. Closing the tab now leaves the file unresolved.",
+                                (false, false) => "Resolve every conflict first. Closing this tab instead leaves the file unresolved.",
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.finish_merge_tool(cx);
+                            })),
+                    )
             })
             .into_any_element()
     }
@@ -2745,12 +2800,31 @@ impl Item for MergeEditorView {
         false
     }
 
+    // With `finish_on_close`, closing saves or discards the result itself
+    // (see `MergeToolClose`), so there's nothing to show as unsaved.
     fn is_dirty(&self, cx: &App) -> bool {
-        self.buffer.read(cx).is_dirty()
+        !self.finish_on_close && self.buffer.read(cx).is_dirty()
     }
 
     fn has_conflict(&self, cx: &App) -> bool {
-        self.buffer.read(cx).has_conflict()
+        !self.finish_on_close && self.buffer.read(cx).has_conflict()
+    }
+
+    fn close_confirmation(&self, cx: &App) -> Option<CloseConfirmation> {
+        let opened_text = self.opened_text.as_ref()?;
+        let buffer = self.buffer.read(cx);
+        let discards_changes = self.merge_tool_close(cx) == MergeToolClose::Unresolved
+            && buffer.is_dirty()
+            && buffer.text() != *opened_text;
+        discards_changes.then_some(CloseConfirmation {
+            message: "Discard your merge changes?",
+            detail: "Conflicts are left, so closing discards the changes you made and leaves the file unresolved.",
+            confirm_label: "Discard",
+        })
+    }
+
+    fn window_close_confirmation(&self, cx: &App) -> Option<CloseConfirmation> {
+        self.close_confirmation(cx)
     }
 
     fn can_save(&self, cx: &App) -> bool {
@@ -2805,6 +2879,7 @@ pub fn open_merge_tool_editor(
     buffer: Entity<Buffer>,
     conflict_set: Entity<ConflictSet>,
     stages: ConflictStages,
+    finish_on_close: bool,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Entity<MergeEditorView> {
@@ -2825,6 +2900,12 @@ pub fn open_merge_tool_editor(
             view.seed_from_stages(cx);
         }
         view
+    });
+    view.update(cx, |view, cx| {
+        view.finish_on_close = finish_on_close;
+        if finish_on_close {
+            view.opened_text = Some(view.buffer.read(cx).text());
+        }
     });
     workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
     view
@@ -2993,6 +3074,7 @@ fn main() {
                     theirs: Some(THEIRS.into()),
                     binary: false,
                 },
+                false,
                 window,
                 cx,
             )
@@ -3092,7 +3174,7 @@ fn main() {
                 })
                 .await;
             let view = workspace.update_in(cx, |workspace, window, cx| {
-                open_merge_tool_editor(workspace, buffer, conflict_set, stages, window, cx)
+                open_merge_tool_editor(workspace, buffer, conflict_set, stages, false, window, cx)
             });
             cx.run_until_parked();
             view
@@ -3112,7 +3194,7 @@ fn main() {
         view.read_with(cx, |view, cx| {
             assert_eq!(view.buffer_text(cx), source, "nothing is taken on open");
             assert_eq!(view.conflict_set.read(cx).snapshot.conflicts.len(), 0);
-            assert!(!view.has_written_conflicts_left(cx));
+            assert!(!view.has_conflicts_left(cx));
             let offered: Vec<_> = view
                 .choices
                 .iter()
@@ -3183,7 +3265,12 @@ fn main() {
                 "x\n<<<<<<< LOCAL\n2\n||||||| base\n1\n=======\n3\n>>>>>>> REMOTE\ny\n"
             );
             assert_eq!(view.conflict_set.read(cx).snapshot.conflicts.len(), 1);
-            assert!(view.has_written_conflicts_left(cx));
+            assert!(view.has_conflicts_left(cx));
+            // Without `--finish-on-close`, the tab shows it's unsaved and
+            // closing asks nothing.
+            assert!(Item::is_dirty(view, cx));
+            assert!(view.close_confirmation(cx).is_none());
+            assert!(view.window_close_confirmation(cx).is_none());
         });
         view.update(cx, |view, cx| view.resolve_all(ConflictSide::Theirs, cx));
         cx.run_until_parked();
@@ -3233,7 +3320,7 @@ fn main() {
                 view.buffer_text(cx),
                 "a\n<<<<<<< LOCAL\nb\n=======\nB\n>>>>>>> REMOTE\n"
             );
-            assert!(view.has_written_conflicts_left(cx));
+            assert!(view.has_conflicts_left(cx));
         });
     }
 
@@ -3279,7 +3366,7 @@ fn main() {
                 })
                 .await;
             let view = workspace.update_in(cx, |workspace, window, cx| {
-                open_merge_tool_editor(workspace, buffer, conflict_set, stages, window, cx)
+                open_merge_tool_editor(workspace, buffer, conflict_set, stages, false, window, cx)
             });
             cx.run_until_parked();
             view
@@ -3300,7 +3387,7 @@ fn main() {
                 0,
                 "no markers are written over the user's text"
             );
-            assert!(!view.has_written_conflicts_left(cx));
+            assert!(!view.has_conflicts_left(cx));
         });
 
         // The file already has ours, so it opens checked; unchecking it writes
@@ -3316,7 +3403,7 @@ fn main() {
         view.read_with(cx, |view, cx| {
             assert!(view.buffer_text(cx).contains("<<<<<<< LOCAL"));
             assert!(
-                view.has_written_conflicts_left(cx),
+                view.has_conflicts_left(cx),
                 "markers written after open are still in the buffer"
             );
         });
@@ -3326,7 +3413,7 @@ fn main() {
         view.read_with(cx, |view, cx| {
             assert_eq!(view.buffer_text(cx), "x\n2\ny\n");
             assert!(view.choices[0].take_ours);
-            assert!(!view.has_written_conflicts_left(cx));
+            assert!(!view.has_conflicts_left(cx));
         });
         // Also after unchecking it and then taking the other side from the
         // markers.
@@ -3474,6 +3561,99 @@ fn main() {
 
     /// In a freshly opened window the file's language can still be loading
     /// when the side panes are built; they must take it once it arrives.
+    /// Closing a merge tool's tab saves the result once nothing is left to
+    /// resolve and discards it otherwise, so it never asks to save, but it
+    /// asks before discarding changes made since the tab opened.
+    #[gpui::test]
+    async fn test_closing_merge_tool(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/scratch"), json!({ "merged.txt": "x\n1\ny\n" }))
+            .await;
+        let project = Project::test(fs.clone(), [Path::new(path!("/scratch"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        cx.run_until_parked();
+
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/scratch/merged.txt"), cx)
+            })
+            .await
+            .unwrap();
+        let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+        let conflict_set = git_store
+            .update(cx, |git_store, cx| {
+                git_store.open_merge_tool_conflict_set(buffer.clone(), cx)
+            })
+            .await;
+        let view = workspace.update_in(cx, |workspace, window, cx| {
+            open_merge_tool_editor(
+                workspace,
+                buffer.clone(),
+                conflict_set,
+                ConflictStages {
+                    base: Some("x\n1\ny\n".into()),
+                    ours: Some("x\n2\ny\n".into()),
+                    theirs: Some("x\n3\ny\n".into()),
+                    binary: false,
+                },
+                true,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        // The markers written on open leave the result unsaved, but closing
+        // neither asks to save nor asks about discarding them.
+        view.read_with(cx, |view, cx| {
+            assert!(view.buffer.read(cx).is_dirty());
+            assert!(!Item::is_dirty(view, cx));
+            assert_eq!(view.merge_tool_close(cx), MergeToolClose::Unresolved);
+            assert!(view.close_confirmation(cx).is_none());
+        });
+
+        // An edit with the conflict still there would be lost, so closing
+        // asks first.
+        buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "w\n")], None, cx));
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.merge_tool_close(cx), MergeToolClose::Unresolved);
+            assert!(view.close_confirmation(cx).is_some());
+            assert!(view.window_close_confirmation(cx).is_some());
+        });
+
+        // Once saved, closing has nothing to discard.
+        project
+            .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+            .await
+            .unwrap();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.merge_tool_close(cx), MergeToolClose::Unresolved);
+            assert!(view.close_confirmation(cx).is_none());
+        });
+
+        // With nothing left to resolve, closing saves.
+        view.update(cx, |view, cx| view.resolve_all(ConflictSide::Theirs, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.buffer_text(cx), "w\nx\n3\ny\n");
+            assert_eq!(view.merge_tool_close(cx), MergeToolClose::Finish);
+            assert!(view.close_confirmation(cx).is_none());
+        });
+
+        // Abort discards even then, without asking, since it was asked for.
+        view.update(cx, |view, cx| view.abort_merge_tool(cx));
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.merge_tool_close(cx), MergeToolClose::Abort);
+            assert!(view.close_confirmation(cx).is_none());
+        });
+    }
+
     #[gpui::test]
     async fn test_side_panes_take_language_set_later(cx: &mut TestAppContext) {
         init_test(cx);
@@ -3513,6 +3693,7 @@ fn main() {
                     theirs: Some(THEIRS.into()),
                     binary: false,
                 },
+                false,
                 window,
                 cx,
             )
