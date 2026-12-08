@@ -792,12 +792,20 @@ message GetCommitDataResponse {
 
 message GitLogSourceAll {}
 
+message GitLogSourceLocalBranches {}
+
+message GitLogSourceBranches {
+  repeated string ref_names = 1;
+}
+
 message GitLogSource {
   oneof source {
     GitLogSourceAll all = 1;
     string branch = 2;
     string sha = 3;
     string path = 4;
+    GitLogSourceLocalBranches local_branches = 5;
+    GitLogSourceBranches branches = 6;
   }
 }
 

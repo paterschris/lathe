@@ -161,6 +161,8 @@ actions!(
         SetGroupByStaging,
         /// Toggles showing entries in tree vs flat view.
         ToggleTreeView,
+        /// Toggles showing file type icons next to changed files.
+        ToggleFileIcons,
         /// Expands the selected entry to show its children.
         ExpandSelectedEntry,
         /// Collapses the selected entry to hide its children.
@@ -234,6 +236,7 @@ struct GitPanelViewOptionsMenuState {
     sort_by: GitPanelSortBy,
     group_by: GitPanelGroupBy,
     tree_view: bool,
+    file_icons: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -447,6 +450,7 @@ fn git_panel_view_options_menu(
         sort_by: GitPanelSettings::get_global(cx).sort_by,
         group_by: GitPanelSettings::get_global(cx).group_by,
         tree_view: GitPanelSettings::get_global(cx).tree_view,
+        file_icons: GitPanelSettings::get_global(cx).file_icons,
     }));
 
     ContextMenu::build_persistent(window, cx, move |context_menu, _, cx| {
@@ -482,6 +486,19 @@ fn git_panel_view_options_menu(
                             });
                             window.dispatch_action(Box::new(ToggleTreeView), cx);
                         }
+                    })
+            })
+            .separator()
+            .item({
+                let view_options_menu_state = view_options_menu_state.clone();
+                ContextMenuEntry::new("File Icons")
+                    .toggle(IconPosition::End, state.file_icons)
+                    .handler(move |window, cx| {
+                        view_options_menu_state.set(GitPanelViewOptionsMenuState {
+                            file_icons: !state.file_icons,
+                            ..state
+                        });
+                        window.dispatch_action(Box::new(ToggleFileIcons), cx);
                     })
             })
             .when(!state.tree_view, |this| {
@@ -5808,6 +5825,19 @@ impl GitPanel {
         }
     }
 
+    fn toggle_file_icons(&mut self, _: &ToggleFileIcons, _: &mut Window, cx: &mut Context<Self>) {
+        let current_setting = GitPanelSettings::get_global(cx).file_icons;
+        if let Some(workspace) = self.workspace.upgrade() {
+            let workspace = workspace.read(cx);
+            let fs = workspace.app_state().fs.clone();
+            cx.update_global::<SettingsStore, _>(|store, _cx| {
+                store.update_settings_file(fs, move |settings, _cx| {
+                    settings.git_panel.get_or_insert_default().file_icons = Some(!current_setting);
+                });
+            })
+        }
+    }
+
     fn toggle_directory(&mut self, key: &TreeKey, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(state) = self.view_mode.tree_state_mut() {
             let expanded = state.expanded_dirs.entry(key.clone()).or_insert(true);
@@ -10417,6 +10447,7 @@ impl Render for GitPanel {
             .on_action(cx.listener(Self::set_group_by_status))
             .on_action(cx.listener(Self::set_group_by_staging))
             .on_action(cx.listener(Self::toggle_tree_view))
+            .on_action(cx.listener(Self::toggle_file_icons))
             .on_action(cx.listener(Self::activate_changes_tab))
             .on_action(cx.listener(Self::activate_history_tab))
             .on_action(cx.listener(Self::activate_explorer_tab))

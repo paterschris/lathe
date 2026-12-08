@@ -11755,6 +11755,14 @@ fn log_source_to_proto(log_source: &LogSource) -> proto::GitLogSource {
     proto::GitLogSource {
         source: Some(match log_source {
             LogSource::All => proto::git_log_source::Source::All(proto::GitLogSourceAll {}),
+            LogSource::LocalBranches => {
+                proto::git_log_source::Source::LocalBranches(proto::GitLogSourceLocalBranches {})
+            }
+            LogSource::Branches(ref_names) => {
+                proto::git_log_source::Source::Branches(proto::GitLogSourceBranches {
+                    ref_names: ref_names.iter().map(|name| name.to_string()).collect(),
+                })
+            }
             LogSource::Branch(branch) => proto::git_log_source::Source::Branch(branch.to_string()),
             LogSource::Sha(sha) => proto::git_log_source::Source::Sha(sha.to_string()),
             LogSource::Path(path) => {
@@ -11770,6 +11778,14 @@ fn log_source_from_proto(log_source: proto::GitLogSource) -> Result<LogSource> {
         .context("git log source is missing source")?
     {
         proto::git_log_source::Source::All(_) => Ok(LogSource::All),
+        proto::git_log_source::Source::LocalBranches(_) => Ok(LogSource::LocalBranches),
+        proto::git_log_source::Source::Branches(branches) => Ok(LogSource::Branches(
+            branches
+                .ref_names
+                .into_iter()
+                .map(SharedString::from)
+                .collect(),
+        )),
         proto::git_log_source::Source::Branch(branch) => Ok(LogSource::Branch(branch.into())),
         proto::git_log_source::Source::Sha(sha) => Ok(LogSource::Sha(Oid::from_str(&sha)?)),
         proto::git_log_source::Source::Path(path) => {

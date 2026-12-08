@@ -3295,6 +3295,24 @@ Or add this to your settings.json:
 }
 ```
 
+### Git Graph Current Branch First
+
+- Description: Whether the Git Graph keeps the checked-out branch in its leftmost lane. When off, the leftmost lane goes to whichever branch has the newest commit.
+- Setting: `current_branch_first`
+- Default: `true`
+
+**Options**
+
+`boolean` values
+
+Or add this to your settings.json:
+
+```json [settings]
+{
+  "git_graph": { "current_branch_first": false }
+}
+```
+
 ### Git Gutter
 
 - Description: Whether or not to show the git gutter.
@@ -7379,7 +7397,7 @@ See the [debugger page](../debugger.md) for more information about debugging sup
     "dock": "right",
     "default_width": 360,
     "status_style": "icon",
-    "file_icons": false,
+    "file_icons": true,
     "folder_indicator": "icon",
     "fallback_branch_name": "main",
     "sort_by": "path",
