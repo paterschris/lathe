@@ -1176,7 +1176,26 @@ impl MergeEditorView {
         }
     }
 
-    /// `selected_index` within the stops there are now.
+    /// Selects the stop at `range`, or if there's none there, as after
+    /// switching to card view from a change, the next one after it.
+    fn select_stop_near(&mut self, range: Option<Range<Anchor>>, cx: &App) {
+        let Some(range) = range else {
+            return;
+        };
+        let snapshot = self.buffer.read(cx).snapshot();
+        let start = range.start.to_offset(&snapshot);
+        let stops = self.stops(cx);
+        self.selected_index = stops
+            .iter()
+            .position(|stop| stop.range == range)
+            .or_else(|| {
+                stops
+                    .iter()
+                    .position(|stop| stop.range.end.to_offset(&snapshot) >= start)
+            })
+            .unwrap_or(stops.len().saturating_sub(1));
+    }
+
     fn selected_stop_index(&self, total: usize) -> usize {
         self.selected_index.min(total.saturating_sub(1))
     }
@@ -1435,6 +1454,13 @@ impl MergeEditorView {
     }
 
     fn toggle_view_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Card view stops only at conflicts, while split view of a merge
+        // tool's file without markers stops at changes too, so the same index
+        // can be a different place in the other view.
+        let stops = self.stops(cx);
+        let selected = stops
+            .get(self.selected_stop_index(stops.len()))
+            .map(|stop| stop.range.clone());
         match self.view_mode {
             MergeViewMode::Cards => {
                 if self.split.is_none() {
@@ -1452,12 +1478,14 @@ impl MergeEditorView {
                     self.apply_split_contents(contents, cx);
                 }
                 self.view_mode = MergeViewMode::Split;
+                self.select_stop_near(selected, cx);
                 window.focus(&self.focus_handle(cx), cx);
                 self.refresh_split_highlights(cx);
                 self.scroll_split_to_selected(window, cx);
             }
             MergeViewMode::Split => {
                 self.view_mode = MergeViewMode::Cards;
+                self.select_stop_near(selected, cx);
                 window.focus(&self.focus_handle, cx);
             }
         }
@@ -3587,6 +3615,87 @@ fn main() {
     /// instead of being replaced by markers, markers written after the tab
     /// opened still count as unfinished, and Reset puts a one-sided change
     /// back the way it opened rather than deleting lines.
+    /// Card view stops only at conflicts and split view at changes too, so
+    /// switching views keeps the selection on the same place, not the same
+    /// index.
+    #[gpui::test]
+    async fn test_switching_views_keeps_the_selected_stop(cx: &mut TestAppContext) {
+        init_test(cx);
+        let base = "a\nb\nc\nd\ne\n";
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/scratch"), json!({ "merged.txt": base }))
+            .await;
+        let project = Project::test(fs.clone(), [Path::new(path!("/scratch"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        cx.run_until_parked();
+
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/scratch/merged.txt"), cx)
+            })
+            .await
+            .unwrap();
+        let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+        let conflict_set = git_store
+            .update(cx, |git_store, cx| {
+                git_store.open_merge_tool_conflict_set(buffer.clone(), cx)
+            })
+            .await;
+        // Theirs alone changed the first line, and both changed the fourth.
+        let view = workspace.update_in(cx, |workspace, window, cx| {
+            open_merge_tool_editor(
+                workspace,
+                buffer.clone(),
+                conflict_set,
+                ConflictStages {
+                    base: Some(base.into()),
+                    ours: Some("a\nb\nc\nD1\ne\n".into()),
+                    theirs: Some("A\nb\nc\nD2\ne\n".into()),
+                    binary: false,
+                },
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        let selected_is_conflict = |view: &MergeEditorView, cx: &App| {
+            let stops = view.stops(cx);
+            stops[view.selected_stop_index(stops.len())]
+                .conflict
+                .is_some()
+        };
+        view.update_in(cx, |view, window, cx| view.select_next_conflict(window, cx));
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.stops(cx).len(), 2);
+            assert_eq!(view.selected_index, 1);
+            assert!(selected_is_conflict(view, cx));
+        });
+        view.update_in(cx, |view, window, cx| view.toggle_view_mode(window, cx));
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.stops(cx).len(), 1);
+            assert_eq!(view.selected_index, 0);
+        });
+        view.update_in(cx, |view, window, cx| view.toggle_view_mode(window, cx));
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.selected_index, 1);
+            assert!(selected_is_conflict(view, cx));
+        });
+
+        // The change has no card, so card view selects the conflict after it.
+        view.update_in(cx, |view, window, cx| view.select_prev_conflict(window, cx));
+        view.update_in(cx, |view, window, cx| view.toggle_view_mode(window, cx));
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.selected_index, 0);
+            assert!(selected_is_conflict(view, cx));
+        });
+    }
+
     #[gpui::test]
     async fn test_merge_tool_keeps_unfinished_and_hand_made_resolutions(cx: &mut TestAppContext) {
         init_test(cx);
