@@ -1058,6 +1058,7 @@ pub struct Editor {
     gutter_highlights: TypeIdHashMap<GutterHighlight>,
     allow_git_diff_scrollbar_markers: bool,
     scrollbar_marker_state: ScrollbarMarkerState,
+    scrollbar_marks: Arc<[(Range<Anchor>, fn(&Theme) -> Hsla)]>,
     active_indent_guides_state: ActiveIndentGuidesState,
     nav_history: Option<ItemNavHistory>,
     context_menu: RefCell<Option<CodeContextMenu>>,
@@ -2466,6 +2467,7 @@ impl Editor {
             gutter_highlights: Default::default(),
             allow_git_diff_scrollbar_markers: false,
             scrollbar_marker_state: ScrollbarMarkerState::default(),
+            scrollbar_marks: Arc::default(),
             active_indent_guides_state: ActiveIndentGuidesState::default(),
             nav_history: None,
             context_menu: RefCell::new(None),
@@ -9649,6 +9651,31 @@ impl Editor {
     ) {
         self.background_highlights
             .insert(key, (Arc::new(color_fetcher), Arc::from(ranges)));
+        self.scrollbar_marker_state.dirty = true;
+        cx.notify();
+    }
+
+    /// Marks drawn in the scrollbar next to the git diff, search and
+    /// diagnostic ones, for a view that points out places of its own, such as
+    /// the merge editor's changes. Replaces any marks set before.
+    pub fn set_scrollbar_marks(
+        &mut self,
+        marks: Vec<(Range<Anchor>, fn(&Theme) -> Hsla)>,
+        cx: &mut Context<Self>,
+    ) {
+        // Called on every edit and step through the merge editor, and each
+        // change rebuilds every scrollbar marker, so unchanged marks are kept.
+        let theme = cx.theme();
+        let unchanged = self.scrollbar_marks.len() == marks.len()
+            && self.scrollbar_marks.iter().zip(&marks).all(
+                |((old_range, old_color), (new_range, new_color))| {
+                    old_range == new_range && old_color(theme) == new_color(theme)
+                },
+            );
+        if unchanged {
+            return;
+        }
+        self.scrollbar_marks = Arc::from(marks);
         self.scrollbar_marker_state.dirty = true;
         cx.notify();
     }

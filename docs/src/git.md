@@ -335,6 +335,8 @@ Some tools, such as chezmoi, pass a file to write that has no conflict markers. 
 
 If the source file is a template, taking a change writes the rendered text over the template code on those lines, so check the result before saving. The same happens with any merge tool, since chezmoi passes rendered files to merge into the template.
 
+For these files, the counter above the result counts changes and conflicts together and says how many conflicts are left. Click it, or use the arrows next to it, to go from one to the next, and the result's scrollbar marks where each one is. The side panes color what each side changed from the base, so template code that renders differently on each side isn't highlighted.
+
 ### Deleted and Binary Files
 
 Some conflicts don't have any markers to resolve: one side deleted the file and the other changed it, both sides renamed it differently, or the file is binary. For these, the Conflicts tab explains what happened and offers only the choices that apply:

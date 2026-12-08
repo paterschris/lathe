@@ -1735,6 +1735,9 @@ impl EditorElement {
                 // Diagnostics
                 (is_singleton && scrollbar_settings.diagnostics != ScrollbarDiagnostics::None && snapshot.buffer_snapshot().has_diagnostics())
                 ||
+                // Marks the view set itself
+                !editor.scrollbar_marks.is_empty()
+                ||
                 // Scrollmanager
                 editor.scroll_manager.scrollbars_visible()
                 ||
@@ -6783,7 +6786,7 @@ impl EditorElement {
             let scrollbar_settings = EditorSettings::get_global(cx).scrollbar;
             let show_git_diff_markers = scrollbar_settings.git_diff
                 && (is_singleton || editor.allow_git_diff_scrollbar_markers);
-            if !is_singleton && !show_git_diff_markers {
+            if !is_singleton && !show_git_diff_markers && editor.scrollbar_marks.is_empty() {
                 editor.scrollbar_marker_state.dirty = true;
                 editor.scrollbar_marker_state.markers = Default::default();
                 editor.scrollbar_marker_state.pending_refresh = None;
@@ -6798,6 +6801,7 @@ impl EditorElement {
 
             let scrollbar_layout = scrollbar_layout.clone();
             let background_highlights = editor.background_highlights.clone();
+            let scrollbar_marks = editor.scrollbar_marks.clone();
             let snapshot = layout.position_map.snapshot.clone();
             let change_history_hunks = layout.change_history_hunks.clone();
             let show_change_history_markers =
@@ -6866,6 +6870,28 @@ impl EditorElement {
                                         .marker_quads_for_ranges(marker_row_ranges, Some(0)),
                                 );
                             }
+
+                            let marker_row_ranges = scrollbar_marks.iter().map(|(range, color)| {
+                                let start =
+                                    range.start.to_display_point(&snapshot.display_snapshot);
+                                let end = range.end.to_display_point(&snapshot.display_snapshot);
+                                // A range ending at the start of a line doesn't
+                                // cover that line.
+                                let end_row = if end.column() == 0 && end.row() > start.row() {
+                                    DisplayRow(end.row().0 - 1)
+                                } else {
+                                    end.row()
+                                };
+                                ColoredRange {
+                                    start: start.row(),
+                                    end: end_row,
+                                    color: color(&theme),
+                                }
+                            });
+                            marker_quads.extend(
+                                scrollbar_layout
+                                    .marker_quads_for_ranges(marker_row_ranges, Some(1)),
+                            );
 
                             for (background_highlight_id, (_, background_ranges)) in
                                 background_highlights.iter().filter(|_| is_singleton)
