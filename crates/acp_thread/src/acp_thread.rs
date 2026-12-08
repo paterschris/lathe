@@ -14,7 +14,7 @@ pub mod subagents;
 mod submission;
 mod terminal;
 pub use ::terminal::HeadlessTerminal;
-use action_log::{ActionLog, ActionLogTelemetry};
+use action_log::{ActionLog, ActionLogEvent, ActionLogTelemetry};
 use agent_client_protocol::{schema::MaybeUndefined, v1::schema as acp_v1, v2::schema as acp_v2};
 use agent_settings::AgentSettings;
 use anyhow::{Context as _, Result, anyhow};
@@ -3889,6 +3889,7 @@ pub struct AcpThread {
     available_commands: Vec<acp_v2::AvailableCommand>,
     _observe_prompt_capabilities: Task<anyhow::Result<()>>,
     _idle_sleep_subscriptions: Vec<Subscription>,
+    _action_log_subscription: Subscription,
     terminals: HashMap<acp_v2::TerminalId, Entity<Terminal>>,
     pending_terminal_output: HashMap<acp_v2::TerminalId, Vec<Vec<u8>>>,
     pending_terminal_exit: HashMap<acp_v2::TerminalId, acp_v1::TerminalExitStatus>,
@@ -4197,6 +4198,7 @@ impl AcpThread {
                 | AcpThreadEvent::WorkingDirectoriesUpdated => {}
             });
 
+        let action_log_subscription = cx.subscribe(&action_log, Self::handle_action_log_event);
         let receipt_submissions = connection.receipt_submissions(&session_id, cx);
         Self {
             parent_session_id,
@@ -4247,6 +4249,7 @@ impl AcpThread {
                 idle_sleep_settings_subscription,
                 idle_sleep_event_subscription,
             ],
+            _action_log_subscription: action_log_subscription,
             terminals: HashMap::default(),
             pending_terminal_output: HashMap::default(),
             pending_terminal_exit: HashMap::default(),
@@ -4259,6 +4262,23 @@ impl AcpThread {
             streaming_text_buffer: None,
             idle_sleep_prevention: IdleSleepPrevention::Inactive,
         }
+    }
+
+    /// Tells the agent which of its edits the user rejected, or put back by undoing a reject.
+    fn handle_action_log_event(
+        &mut self,
+        _: Entity<ActionLog>,
+        event: &ActionLogEvent,
+        _cx: &mut Context<Self>,
+    ) {
+        let Some(rejections) = self.connection.edit_rejections(self.session_id()) else {
+            return;
+        };
+        let result = match event {
+            ActionLogEvent::EditsRejected(edits) => rejections.edits_rejected(edits),
+            ActionLogEvent::RejectUndone(edits) => rejections.reject_undone(edits),
+        };
+        result.log_err();
     }
 
     /// Marks an ACP subagent session, whose work its parent agent owns. Zed cannot

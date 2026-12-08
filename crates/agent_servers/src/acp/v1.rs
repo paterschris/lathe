@@ -16,7 +16,7 @@ use acp_thread::{
 use action_log::ActionLog;
 use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::{
-    Agent, Client, HandleDispatchFrom, JsonRpcRequest, Lines,
+    Agent, Client, HandleDispatchFrom, JsonRpcRequest, Lines, UntypedMessage,
     v1::{Builder, ConnectionTo, Responder},
     v2::Builder as V2Builder,
 };
@@ -66,6 +66,11 @@ use crate::CURSOR_ID;
 
 pub const GEMINI_TERMINAL_AUTH_METHOD_ID: &str = "spawn-gemini-cli";
 const PARAMETERIZED_MODEL_PICKER_META_KEY: &str = "parameterizedModelPicker";
+/// An agent sets this to `true` in its capabilities' `_meta` to be told which of its edits
+/// the user rejected in review, through the two notifications below.
+const EDIT_REJECTIONS_META_KEY: &str = "lathe/edit_rejections";
+const EDITS_REJECTED_METHOD: &str = "_lathe/edits_rejected";
+const REJECT_UNDONE_METHOD: &str = "_lathe/reject_undone";
 async fn close_session_and_drain(
     connection: &ConnectionTo<Agent>,
     session_id: acp_v2::SessionId,
@@ -804,6 +809,17 @@ impl AcpConnection {
         };
         cx.update(|cx| result.refresh_auth_status(cx));
         Ok(result)
+    }
+
+    /// Whether the agent asked for a Lathe extension by setting its key to `true` in its
+    /// capabilities' `_meta`.
+    fn supports_lathe_extension(&self, key: &str) -> bool {
+        self.agent_capabilities
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get(key))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
     }
 
     pub fn prompt_capabilities(&self) -> acp_v2::PromptCapabilities {
@@ -1949,6 +1965,21 @@ impl AgentConnection for AcpConnection {
         }
     }
 
+    fn edit_rejections(
+        &self,
+        session_id: &acp_v2::SessionId,
+    ) -> Option<Rc<dyn acp_thread::AgentEditRejections>> {
+        if !self.supports_lathe_extension(EDIT_REJECTIONS_META_KEY)
+            || !self.sessions.borrow().contains_key(session_id)
+        {
+            return None;
+        }
+        Some(Rc::new(AcpEditRejections {
+            session_id: session_id.clone(),
+            connection: self.connection.clone(),
+        }) as _)
+    }
+
     fn set_title(
         &self,
         session_id: &acp_v2::SessionId,
@@ -1979,6 +2010,49 @@ impl AgentConnection for AcpConnection {
 
     fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
         self
+    }
+}
+
+struct AcpEditRejections {
+    session_id: acp_v2::SessionId,
+    connection: ConnectionTo<Agent>,
+}
+
+impl AcpEditRejections {
+    fn notify(&self, method: &str, edits: &[action_log::ReviewedEdit]) -> Result<()> {
+        // ACP paths are strings, so a path that isn't valid UTF-8 can't be named.
+        let edits = edits
+            .iter()
+            .filter_map(|edit| {
+                Some(serde_json::json!({
+                    "path": edit.path.to_str()?,
+                    "oldText": edit.old_text,
+                    "newText": edit.new_text,
+                    "line": edit.row,
+                }))
+            })
+            .collect::<Vec<_>>();
+        if edits.is_empty() {
+            return Ok(());
+        }
+        let message = UntypedMessage::new(
+            method,
+            serde_json::json!({ "sessionId": self.session_id.0, "edits": edits }),
+        )
+        .map_err(map_acp_error)?;
+        self.connection
+            .send_notification(message)
+            .map_err(map_acp_error)
+    }
+}
+
+impl acp_thread::AgentEditRejections for AcpEditRejections {
+    fn edits_rejected(&self, edits: &[action_log::ReviewedEdit]) -> Result<()> {
+        self.notify(EDITS_REJECTED_METHOD, edits)
+    }
+
+    fn reject_undone(&self, edits: &[action_log::ReviewedEdit]) -> Result<()> {
+        self.notify(REJECT_UNDONE_METHOD, edits)
     }
 }
 
@@ -2415,6 +2489,13 @@ pub mod test_support {
             self.inner.truncate(session_id, cx)
         }
 
+        fn edit_rejections(
+            &self,
+            session_id: &acp_v2::SessionId,
+        ) -> Option<Rc<dyn acp_thread::AgentEditRejections>> {
+            self.inner.edit_rejections(session_id)
+        }
+
         fn set_title(
             &self,
             session_id: &acp_v2::SessionId,
@@ -2805,6 +2886,110 @@ mod tests {
                 .as_deref(),
             Some("Sign in again"),
         );
+    }
+
+    #[gpui::test]
+    async fn test_rejected_edits_reach_an_agent_that_asked(cx: &mut gpui::TestAppContext) {
+        init_settings_test(cx);
+
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/",
+            serde_json::json!({ "a": { "file.txt": "one\ntwo\n" } }),
+        )
+        .await;
+        let project = project::Project::test(fs, [std::path::Path::new("/a")], cx).await;
+        let mut harness = test_support::connect_fake_acp_connection(project.clone(), cx).await;
+        let (notification_tx, notifications) = async_channel::unbounded();
+        let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
+        let _agent_io_task = cx.background_spawn(
+            Agent
+                .v1()
+                .name("edit-rejections-test-agent")
+                .on_receive_request(
+                    async move |_request: acp::NewSessionRequest, responder, _cx| {
+                        responder.respond(acp::NewSessionResponse::new("review-session"))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_notification(
+                    async move |notification: UntypedMessage, _cx| {
+                        notification_tx.try_send(notification).ok();
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_notification!(),
+                )
+                .connect_to(agent_transport),
+        );
+        let (connection_tx, connection_rx) = futures::channel::oneshot::channel();
+        let _client_io_task = cx.background_spawn(connect_client_future(
+            "edit-rejections-test-client",
+            client_transport,
+            harness.connection.dispatch_tx.clone(),
+            connection_tx,
+            futures::future::pending(),
+        ));
+        let connection = Rc::get_mut(&mut harness.connection)
+            .expect("test harness should own the only ACP connection handle");
+        connection.connection = connection_rx.await.expect("receive SDK connection");
+        // Agents that don't ask aren't told.
+        assert!(
+            connection
+                .edit_rejections(&acp_v2::SessionId::new("review-session"))
+                .is_none()
+        );
+        connection.agent_capabilities.meta = Some(acp::Meta::from_iter([(
+            EDIT_REJECTIONS_META_KEY.into(),
+            true.into(),
+        )]));
+
+        let thread = cx
+            .update(|cx| {
+                harness.connection.clone().new_session(
+                    project.clone(),
+                    PathList::new(&[std::path::PathBuf::from("/a")]),
+                    cx,
+                )
+            })
+            .await
+            .expect("new session");
+        let action_log = thread.read_with(cx, |thread, _| thread.action_log().clone());
+        let file_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("a/file.txt", cx)
+            })
+            .expect("project path");
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .expect("open buffer");
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| buffer.edit([(4..7, "TWO")], None, cx));
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        cx.run_until_parked();
+
+        action_log
+            .update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        let expected_params = serde_json::json!({
+            "sessionId": "review-session",
+            "edits": [{ "path": "/a/file.txt", "oldText": "two\n", "newText": "TWO\n", "line": 1 }],
+        });
+        let rejected = notifications.recv().await.expect("rejection notification");
+        assert_eq!(rejected.method, EDITS_REJECTED_METHOD);
+        assert_eq!(rejected.params, expected_params);
+
+        action_log
+            .update(cx, |log, cx| log.undo_last_reject(cx))
+            .await;
+        cx.run_until_parked();
+        let undone = notifications.recv().await.expect("undo notification");
+        assert_eq!(undone.method, REJECT_UNDONE_METHOD);
+        assert_eq!(undone.params, expected_params);
+        assert!(notifications.try_recv().is_err());
     }
 
     #[gpui::test]

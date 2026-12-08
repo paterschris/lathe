@@ -4,7 +4,8 @@ use collections::{BTreeMap, HashMap};
 use fs::MTime;
 use futures::{FutureExt, StreamExt, channel::mpsc};
 use gpui::{
-    App, AppContext, AsyncApp, Context, Entity, SharedString, Subscription, Task, WeakEntity,
+    App, AppContext, AsyncApp, Context, Entity, EventEmitter, SharedString, Subscription, Task,
+    WeakEntity,
 };
 use language::{Anchor, Buffer, BufferEvent, Point, ToOffset, ToPoint};
 use project::{Project, ProjectItem, lsp_store::OpenLspBufferHandle};
@@ -41,6 +42,26 @@ pub enum UndoBufferStatus {
     },
 }
 
+/// What the action log tells its owner when the user rejects edits, or undoes a reject.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActionLogEvent {
+    /// Edits the user rejected, which are no longer in their files.
+    EditsRejected(Vec<ReviewedEdit>),
+    /// Edits a reject took back, which undoing the reject put back.
+    RejectUndone(Vec<ReviewedEdit>),
+}
+
+/// One edit, by the text the agent replaced and the text it wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewedEdit {
+    pub path: PathBuf,
+    /// `None` when the agent created the file.
+    pub old_text: Option<String>,
+    pub new_text: String,
+    /// The edit's first row in the file after the reject, or after undoing it.
+    pub row: u32,
+}
+
 /// Stores undo information for the most recent reject operation
 #[derive(Clone)]
 pub struct LastRejectUndo {
@@ -67,6 +88,8 @@ pub struct ActionLog {
     /// Only needed while edits that external agents write themselves are reviewed.
     record_user_updates: bool,
 }
+
+impl EventEmitter<ActionLogEvent> for ActionLog {}
 
 impl ActionLog {
     /// Creates a new, empty action log associated with the given project.
@@ -893,6 +916,12 @@ impl ActionLog {
 
         let mut metrics = ActionLogMetrics::for_buffer(buffer.read(cx));
         let mut undo_info: Option<PerBufferUndo> = None;
+        let path = buffer
+            .read(cx)
+            .file()
+            .and_then(|file| file.as_local())
+            .map(|file| file.abs_path(cx));
+        let mut rejected = Vec::new();
         let task = match &tracked_buffer.status {
             TrackedBufferStatus::Created {
                 existing_file_content,
@@ -901,6 +930,11 @@ impl ActionLog {
                     // Capture the agent's content before restoring existing file content
                     let agent_content = buffer.read(cx).text();
                     let buffer_id = buffer.read(cx).remote_id();
+                    rejected.push((
+                        Some(existing_file_content.to_string()),
+                        agent_content.clone(),
+                        0,
+                    ));
 
                     buffer.update(cx, |buffer, cx| {
                         buffer.start_transaction();
@@ -946,6 +980,7 @@ impl ActionLog {
                                 self.project
                                     .update(cx, |project, cx| project.delete_entry(entry_id, cx))
                             })
+                            .inspect(|_| rejected.push((None, current_content, 0)))
                             .unwrap_or_else(|| Task::ready(Ok(())));
 
                         cx.background_spawn(async move {
@@ -969,6 +1004,11 @@ impl ActionLog {
                 task
             }
             TrackedBufferStatus::Deleted => {
+                rejected.push((
+                    Some(tracked_buffer.diff_base.to_string()),
+                    buffer.read(cx).text(),
+                    0,
+                ));
                 buffer.update(cx, |buffer, cx| {
                     buffer.set_text(tracked_buffer.diff_base.to_string(), cx)
                 });
@@ -1042,7 +1082,20 @@ impl ActionLog {
                         }
                     }
 
+                    let reverted = edits_to_revert
+                        .iter()
+                        .map(|(range, old_text)| (range.start, old_text.clone()))
+                        .collect::<Vec<_>>();
                     buffer.edit(edits_to_revert, None, cx);
+                    for ((start, old_text), (_, agent_text)) in
+                        reverted.into_iter().zip(&edits_for_undo)
+                    {
+                        rejected.push((
+                            Some(old_text),
+                            agent_text.clone(),
+                            start.to_point(buffer).row,
+                        ));
+                    }
                     edits_for_undo
                 });
 
@@ -1060,6 +1113,21 @@ impl ActionLog {
         };
         if let Some(telemetry) = telemetry {
             telemetry_report_rejected_edits(&telemetry, metrics);
+        }
+        if let Some(path) = path
+            && !rejected.is_empty()
+        {
+            cx.emit(ActionLogEvent::EditsRejected(
+                rejected
+                    .into_iter()
+                    .map(|(old_text, new_text, row)| ReviewedEdit {
+                        path: path.clone(),
+                        old_text,
+                        new_text,
+                        row,
+                    })
+                    .collect(),
+            ));
         }
         (task, undo_info)
     }
@@ -1153,25 +1221,50 @@ impl ActionLog {
         };
 
         let mut save_tasks = Vec::with_capacity(undo.buffers.len());
+        let mut restored = Vec::new();
 
         for per_buffer_undo in undo.buffers {
             // Skip if the buffer entity has been deallocated
             let Some(buffer) = per_buffer_undo.buffer.upgrade() else {
                 continue;
             };
+            let path = buffer
+                .read(cx)
+                .file()
+                .and_then(|file| file.as_local())
+                .map(|file| file.abs_path(cx));
 
             buffer.update(cx, |buffer, cx| {
                 let mut valid_edits = Vec::new();
+                let mut restored_in_buffer = Vec::new();
 
                 for (anchor_range, text_to_restore) in per_buffer_undo.edits_to_restore {
                     if anchor_range.start.buffer_id == buffer.remote_id()
                         && anchor_range.end.buffer_id == buffer.remote_id()
                     {
+                        if let Some(path) = &path {
+                            restored_in_buffer.push((
+                                anchor_range.start,
+                                ReviewedEdit {
+                                    path: path.clone(),
+                                    old_text: Some(
+                                        buffer.text_for_range(anchor_range.clone()).collect(),
+                                    ),
+                                    new_text: text_to_restore.clone(),
+                                    row: 0,
+                                },
+                            ));
+                        }
                         valid_edits.push((anchor_range, text_to_restore));
                     }
                 }
 
                 buffer.edit(valid_edits, None, cx);
+                // Rows once every edit is back, as the reject reports them.
+                for (start, mut edit) in restored_in_buffer {
+                    edit.row = start.to_point(buffer).row;
+                    restored.push(edit);
+                }
             });
 
             if !self.tracked_buffers.contains_key(&buffer) {
@@ -1184,6 +1277,9 @@ impl ActionLog {
             save_tasks.push(save);
         }
 
+        if !restored.is_empty() {
+            cx.emit(ActionLogEvent::RejectUndone(restored));
+        }
         cx.notify();
 
         cx.background_spawn(async move {
@@ -1558,7 +1654,7 @@ mod tests {
     use rand::prelude::*;
     use serde_json::json;
     use settings::SettingsStore;
-    use std::env;
+    use std::{cell::RefCell, env, rc::Rc};
     use util::{RandomCharIter, path};
 
     #[ctor::ctor(unsafe)]
@@ -2336,6 +2432,7 @@ mod tests {
             .await;
         let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
         let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let events = record_events(&action_log, cx);
         let file_path = project
             .read_with(cx, |project, cx| project.find_project_path("dir/file", cx))
             .unwrap();
@@ -2388,9 +2485,12 @@ mod tests {
             let range_2 = buffer.read(cx).anchor_before(Point::new(5, 0))
                 ..buffer.read(cx).anchor_before(Point::new(5, 3));
 
-            let (task, _) =
+            let (task, undo) =
                 log.reject_edits_in_ranges(buffer.clone(), vec![range_1, range_2], None, cx);
             task.detach();
+            log.set_last_reject_undo(LastRejectUndo {
+                buffers: undo.into_iter().collect(),
+            });
             assert_eq!(
                 buffer.read_with(cx, |buffer, _| buffer.text()),
                 "abc\ndef\nghi\njkl\nmno"
@@ -2402,6 +2502,67 @@ mod tests {
             "abc\ndef\nghi\njkl\nmno"
         );
         assert_eq!(unreviewed_hunks(&action_log, cx), vec![]);
+        assert_eq!(
+            *events.borrow(),
+            vec![ActionLogEvent::EditsRejected(vec![
+                ReviewedEdit {
+                    path: path!("/dir/file").into(),
+                    old_text: Some("def\n".into()),
+                    new_text: "dE\nXYZf\n".into(),
+                    row: 1,
+                },
+                ReviewedEdit {
+                    path: path!("/dir/file").into(),
+                    old_text: Some("mno".into()),
+                    new_text: "mnO".into(),
+                    row: 4,
+                },
+            ])]
+        );
+
+        // Undoing reports the same edits, at their rows once both are back.
+        events.borrow_mut().clear();
+        action_log
+            .update(cx, |log, cx| log.undo_last_reject(cx))
+            .await;
+        cx.run_until_parked();
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "abc\ndE\nXYZf\nghi\njkl\nmnO"
+        );
+        assert_eq!(
+            *events.borrow(),
+            vec![ActionLogEvent::RejectUndone(vec![
+                ReviewedEdit {
+                    path: path!("/dir/file").into(),
+                    old_text: Some("def\n".into()),
+                    new_text: "dE\nXYZf\n".into(),
+                    row: 1,
+                },
+                ReviewedEdit {
+                    path: path!("/dir/file").into(),
+                    old_text: Some("mno".into()),
+                    new_text: "mnO".into(),
+                    row: 5,
+                },
+            ])]
+        );
+    }
+
+    /// Records the events the action log emits.
+    fn record_events(
+        action_log: &Entity<ActionLog>,
+        cx: &mut TestAppContext,
+    ) -> Rc<RefCell<Vec<ActionLogEvent>>> {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let events = events.clone();
+            cx.subscribe(action_log, move |_, event: &ActionLogEvent, _| {
+                events.borrow_mut().push(event.clone())
+            })
+            .detach();
+        });
+        events
     }
 
     #[gpui::test(iterations = 10)]
@@ -2413,6 +2574,7 @@ mod tests {
             .await;
         let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
         let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let events = record_events(&action_log, cx);
         let file_path = project
             .read_with(cx, |project, cx| project.find_project_path("dir/file", cx))
             .unwrap();
@@ -2459,6 +2621,15 @@ mod tests {
         assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), "content");
         assert!(fs.is_file(path!("/dir/file").as_ref()).await);
         assert_eq!(unreviewed_hunks(&action_log, cx), vec![]);
+        assert_eq!(
+            *events.borrow(),
+            vec![ActionLogEvent::EditsRejected(vec![ReviewedEdit {
+                path: path!("/dir/file").into(),
+                old_text: Some("content".into()),
+                new_text: "".into(),
+                row: 0,
+            }])]
+        );
     }
 
     #[gpui::test(iterations = 10)]
@@ -2468,6 +2639,7 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
         let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let events = record_events(&action_log, cx);
         let file_path = project
             .read_with(cx, |project, cx| {
                 project.find_project_path("dir/new_file", cx)
@@ -2515,6 +2687,15 @@ mod tests {
         cx.run_until_parked();
         assert!(!fs.is_file(path!("/dir/new_file").as_ref()).await);
         assert_eq!(unreviewed_hunks(&action_log, cx), vec![]);
+        assert_eq!(
+            *events.borrow(),
+            vec![ActionLogEvent::EditsRejected(vec![ReviewedEdit {
+                path: path!("/dir/new_file").into(),
+                old_text: None,
+                new_text: "content".into(),
+                row: 0,
+            }])]
+        );
     }
 
     #[gpui::test]
@@ -2524,6 +2705,7 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
         let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let events = record_events(&action_log, cx);
 
         let file_path = project
             .read_with(cx, |project, cx| {
@@ -2583,6 +2765,8 @@ mod tests {
 
         let content = buffer.read_with(cx, |buffer, _| buffer.text());
         assert_eq!(content, "ai content\nuser added this line");
+        // Nothing was taken back, so there's nothing to report.
+        assert_eq!(*events.borrow(), vec![]);
     }
 
     #[gpui::test]
@@ -3174,6 +3358,7 @@ mod tests {
         .await;
         let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
         let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let events = record_events(&action_log, cx);
         let file_path = project
             .read_with(cx, |project, cx| project.find_project_path("dir/file1", cx))
             .unwrap();
@@ -3237,6 +3422,21 @@ mod tests {
 
         // Verify undo state is cleared
         assert!(!action_log.read_with(cx, |log, _| log.has_pending_undo()));
+
+        // The undo reports the same edit the reject did.
+        let edit = ReviewedEdit {
+            path: path!("/dir/file1").into(),
+            old_text: Some("def\n".into()),
+            new_text: "AGENT_EDIT\n".into(),
+            row: 1,
+        };
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                ActionLogEvent::EditsRejected(vec![edit.clone()]),
+                ActionLogEvent::RejectUndone(vec![edit]),
+            ]
+        );
     }
 
     #[gpui::test]
