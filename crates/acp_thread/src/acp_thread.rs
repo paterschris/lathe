@@ -14,7 +14,7 @@ pub mod subagents;
 mod submission;
 mod terminal;
 pub use ::terminal::HeadlessTerminal;
-use action_log::{ActionLog, ActionLogTelemetry};
+use action_log::{ActionLog, ActionLogEvent, ActionLogTelemetry};
 use agent_client_protocol::{schema::MaybeUndefined, v1::schema as acp_v1, v2::schema as acp_v2};
 use agent_settings::AgentSettings;
 use anyhow::{Context as _, Result, anyhow};
@@ -3889,6 +3889,7 @@ pub struct AcpThread {
     available_commands: Vec<acp_v2::AvailableCommand>,
     _observe_prompt_capabilities: Task<anyhow::Result<()>>,
     _idle_sleep_subscriptions: Vec<Subscription>,
+    _action_log_subscription: Subscription,
     terminals: HashMap<acp_v2::TerminalId, Entity<Terminal>>,
     pending_terminal_output: HashMap<acp_v2::TerminalId, Vec<Vec<u8>>>,
     pending_terminal_exit: HashMap<acp_v2::TerminalId, acp_v1::TerminalExitStatus>,
@@ -4197,6 +4198,7 @@ impl AcpThread {
                 | AcpThreadEvent::WorkingDirectoriesUpdated => {}
             });
 
+        let action_log_subscription = cx.subscribe(&action_log, Self::handle_action_log_event);
         let receipt_submissions = connection.receipt_submissions(&session_id, cx);
         Self {
             parent_session_id,
@@ -4247,6 +4249,7 @@ impl AcpThread {
                 idle_sleep_settings_subscription,
                 idle_sleep_event_subscription,
             ],
+            _action_log_subscription: action_log_subscription,
             terminals: HashMap::default(),
             pending_terminal_output: HashMap::default(),
             pending_terminal_exit: HashMap::default(),
@@ -4259,6 +4262,23 @@ impl AcpThread {
             streaming_text_buffer: None,
             idle_sleep_prevention: IdleSleepPrevention::Inactive,
         }
+    }
+
+    /// Tells the agent which of its edits the user rejected, or put back by undoing a reject.
+    fn handle_action_log_event(
+        &mut self,
+        _: Entity<ActionLog>,
+        event: &ActionLogEvent,
+        _cx: &mut Context<Self>,
+    ) {
+        let Some(rejections) = self.connection.edit_rejections(self.session_id()) else {
+            return;
+        };
+        let result = match event {
+            ActionLogEvent::EditsRejected(edits) => rejections.edits_rejected(edits),
+            ActionLogEvent::RejectUndone(edits) => rejections.reject_undone(edits),
+        };
+        result.log_err();
     }
 
     /// Marks an ACP subagent session, whose work its parent agent owns. Zed cannot
@@ -22022,6 +22042,7 @@ mod tests {
         supports_truncate: bool,
         sessions: Arc<parking_lot::Mutex<HashMap<acp_v2::SessionId, WeakEntity<AcpThread>>>>,
         set_title_calls: Rc<RefCell<Vec<SharedString>>>,
+        edit_rejections: Option<Rc<RecordedEditRejections>>,
         on_user_message: Option<
             Rc<
                 dyn Fn(
@@ -22035,6 +22056,22 @@ mod tests {
         >,
     }
 
+    #[derive(Default)]
+    struct RecordedEditRejections {
+        rejected: RefCell<Vec<action_log::ReviewedEdit>>,
+    }
+
+    impl AgentEditRejections for RecordedEditRejections {
+        fn edits_rejected(&self, edits: &[action_log::ReviewedEdit]) -> Result<()> {
+            self.rejected.borrow_mut().extend_from_slice(edits);
+            Ok(())
+        }
+
+        fn reject_undone(&self, _edits: &[action_log::ReviewedEdit]) -> Result<()> {
+            Ok(())
+        }
+    }
+
     impl FakeAgentConnection {
         fn new() -> Self {
             Self {
@@ -22043,7 +22080,13 @@ mod tests {
                 on_user_message: None,
                 sessions: Arc::default(),
                 set_title_calls: Default::default(),
+                edit_rejections: None,
             }
+        }
+
+        fn with_edit_rejections(mut self, rejections: Rc<RecordedEditRejections>) -> Self {
+            self.edit_rejections = Some(rejections);
+            self
         }
 
         fn without_truncate_support(mut self) -> Self {
@@ -22167,6 +22210,15 @@ mod tests {
             Ok(())
         }
 
+        fn edit_rejections(
+            &self,
+            _session_id: &acp_v2::SessionId,
+        ) -> Option<Rc<dyn AgentEditRejections>> {
+            self.edit_rejections
+                .clone()
+                .map(|rejections| rejections as Rc<dyn AgentEditRejections>)
+        }
+
         fn truncate(
             &self,
             session_id: &acp_v2::SessionId,
@@ -22276,6 +22328,78 @@ mod tests {
                 panic!("Expected ToolCall entry, got: {:?}", thread.entries[0]);
             }
         });
+    }
+
+    #[gpui::test]
+    async fn test_rewind_tells_the_agent_its_edits_were_rejected(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/test"), json!({ "file.txt": "one\ntwo\n" }))
+            .await;
+        let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
+        let rejections = Rc::new(RecordedEditRejections::default());
+        let connection =
+            Rc::new(FakeAgentConnection::new().with_edit_rejections(rejections.clone()));
+        let thread = cx
+            .update(|cx| {
+                connection.new_session(
+                    project.clone(),
+                    PathList::new(&[Path::new(path!("/test"))]),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        thread
+            .update(cx, |thread, cx| {
+                thread.send(vec!["edit the file".into()], cx)
+            })
+            .await
+            .unwrap();
+
+        let file_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path(path!("test/file.txt"), cx)
+            })
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+        let action_log = thread.read_with(cx, |thread, _| thread.action_log().clone());
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| buffer.edit([(4..7, "TWO")], None, cx));
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        cx.run_until_parked();
+
+        let message_id = thread.read_with(cx, |thread, _| {
+            let AgentThreadEntry::UserMessage(message) = &thread.entries[0] else {
+                panic!("expected user message at index 0");
+            };
+            message.client_id.clone().unwrap()
+        });
+        thread
+            .update(cx, |thread, cx| thread.rewind(message_id, cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "one\ntwo\n"
+        );
+        assert_eq!(
+            *rejections.rejected.borrow(),
+            vec![action_log::ReviewedEdit {
+                path: path!("/test/file.txt").into(),
+                old_text: Some("two\n".into()),
+                new_text: Some("TWO\n".into()),
+                row: 1,
+            }]
+        );
     }
 
     /// Tests that rewinding properly cleans up terminals that were created after
@@ -27991,7 +28115,6 @@ mod tests {
                         None,
                         cx,
                     )
-                    .0
                 })
                 .await
                 .unwrap();
@@ -28026,12 +28149,8 @@ mod tests {
         let action_log = thread.read_with(cx, |thread, _| thread.action_log().clone());
         let (first, second) = action_log.update(cx, |log, cx| {
             let range = vec![Point::new(1, 0)..Point::new(1, 0)];
-            let first = log
-                .reject_edits_in_ranges(buffer.clone(), range.clone(), None, cx)
-                .0;
-            let second = log
-                .reject_edits_in_ranges(buffer.clone(), range, None, cx)
-                .0;
+            let first = log.reject_edits_in_ranges(buffer.clone(), range.clone(), None, cx);
+            let second = log.reject_edits_in_ranges(buffer.clone(), range, None, cx);
             (first, second)
         });
         first.await.unwrap();

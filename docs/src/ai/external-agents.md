@@ -185,6 +185,65 @@ Open [Agent Settings](./agent-settings.md), go to the **External Agents** page, 
 
 Registry-installed agents can also have per-agent settings under `agent_servers.<agent-id>`.
 
+### Lathe Extensions for Agent Developers {#lathe-extensions}
+
+Lathe offers a few additions to ACP that an agent can ask for. Each is off
+unless the agent sets its key to `true` in the `_meta` of the `agentCapabilities`
+it returns from `initialize`:
+
+```json
+{
+  "agentCapabilities": {
+    "_meta": { "lathe/edit_rejections": true }
+  }
+}
+```
+
+| Key                     | What Lathe does                                                                                                      |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `lathe/edit_rejections` | Tells the agent which of its edits the user rejected in review, so it doesn't build on code that is no longer there. |
+
+With `lathe/edit_rejections`, Lathe sends a `_lathe/edits_rejected` notification
+whenever the user rejects the agent's edits, and `_lathe/reject_undone` when they
+undo that reject. Both have the same params:
+
+```json
+{
+  "sessionId": "…",
+  "edits": [
+    {
+      "path": "/abs/path/file.rs",
+      "oldText": "before\n",
+      "newText": "after\n",
+      "line": 12
+    }
+  ]
+}
+```
+
+Each edit is one hunk of the agent's:
+
+- `oldText` is the hunk's text before the agent's edit. It's `null` when the
+  agent created the file, so rejecting deleted it. In `_lathe/reject_undone`
+  it's the text the undo replaced, which includes any changes the user made
+  there after rejecting.
+- `newText` is the hunk's text when the user rejected it: the agent's text, plus
+  any changes the user made inside the hunk first. It's `null` when the agent
+  deleted the file, so rejecting brought it back.
+- `line` is the hunk's 0-based first line in the file after the change the
+  notification reports. The same hunk can have a different `line` in each
+  notification.
+
+After `_lathe/edits_rejected` the file on disk has `oldText`; after
+`_lathe/reject_undone` it has `newText` again. Lathe sends each notification
+only once the change is saved, and leaves out files it couldn't save.
+
+Rejecting a thread's edits when you rewind it to an earlier message sends
+`_lathe/edits_rejected` too.
+
+Edits that external agents write to disk themselves only reach review when
+`review_external_agent_edits` is on in the [agent settings](../reference/all-settings.md#agent).
+
 ## Extension-Provided Agents {#extension-agents}
 
 Extension-provided agents are deprecated. The [ACP Registry](#registry) is now the way to install agents, and previously installed extension agents are automatically migrated to their registry equivalents.

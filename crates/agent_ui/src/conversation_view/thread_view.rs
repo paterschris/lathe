@@ -4461,7 +4461,6 @@ impl ThreadView {
                                         Some(telemetry.clone()),
                                         cx,
                                     )
-                                    .0
                                     .detach_and_log_err(cx);
                             })
                         }

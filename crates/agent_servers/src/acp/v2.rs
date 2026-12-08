@@ -226,6 +226,16 @@ struct StdioStartup {
 }
 
 impl AcpV2Connection {
+    fn asks_for_lathe_extension(&self, key: &str) -> bool {
+        self.initialize_response
+            .capabilities
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get(key))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+
     pub async fn stdio(
         agent_id: AgentId,
         project: Entity<Project>,
@@ -1824,6 +1834,22 @@ impl AgentConnection for AcpV2Connection {
         Some(self.request_elicitations.clone())
     }
 
+    fn edit_rejections(
+        &self,
+        session_id: &acp::SessionId,
+    ) -> Option<Rc<dyn acp_thread::AgentEditRejections>> {
+        if !self.asks_for_lathe_extension(super::v1::EDIT_REJECTIONS_META_KEY)
+            || !self.sessions.borrow().contains_key(session_id)
+        {
+            return None;
+        }
+        let connection = self.connection.clone();
+        Some(Rc::new(super::v1::AcpEditRejections::new(
+            session_id.clone(),
+            move |message| connection.send_notification(message),
+        )) as _)
+    }
+
     fn session_config_options(
         &self,
         session_id: &acp::SessionId,
@@ -2184,6 +2210,7 @@ mod tests {
         project: Entity<Project>,
         prompts: async_channel::Receiver<(acp::PromptRequest, Responder<acp::PromptResponse>)>,
         cancellations: async_channel::Receiver<acp::CancelSessionNotification>,
+        lathe_notifications: async_channel::Receiver<agent_client_protocol::UntypedMessage>,
         new_requests: async_channel::Receiver<(acp::NewSessionRequest, acp::RequestId)>,
         new_responses:
             async_channel::Sender<Result<acp::NewSessionResponse, agent_client_protocol::Error>>,
@@ -2262,6 +2289,7 @@ mod tests {
             let (resume_sender, resume_requests) = async_channel::unbounded();
             let (prompt_sender, prompts) = async_channel::unbounded();
             let (cancel_sender, cancellations) = async_channel::unbounded();
+            let (lathe_sender, lathe_notifications) = async_channel::unbounded();
             let (sender, received) = futures::channel::oneshot::channel();
             let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
             let agent_task = cx.background_spawn(
@@ -2415,6 +2443,15 @@ mod tests {
                         },
                         agent_client_protocol::on_receive_notification!(),
                     )
+                    .on_receive_notification(
+                        async move |notification: agent_client_protocol::UntypedMessage, _| {
+                            lathe_sender
+                                .try_send(notification)
+                                .expect("Lathe notification receiver");
+                            Ok(())
+                        },
+                        agent_client_protocol::on_receive_notification!(),
+                    )
                     .connect_with(agent_transport, async move |agent| {
                         assert!(sender.send(agent).is_ok());
                         futures::future::pending::<Result<(), agent_client_protocol::Error>>().await
@@ -2439,6 +2476,7 @@ mod tests {
                 project,
                 prompts,
                 cancellations,
+                lathe_notifications,
                 new_requests,
                 new_responses,
                 new_replies,
@@ -3285,6 +3323,61 @@ mod tests {
             harness.closes.is_empty(),
             "releasing a subagent never closes it"
         );
+    }
+
+    #[gpui::test]
+    async fn v2_rejected_edits_reach_an_agent_that_asked(cx: &mut TestAppContext) {
+        let edit = action_log::ReviewedEdit {
+            path: "/a/file.txt".into(),
+            old_text: Some("two\n".into()),
+            new_text: Some("TWO\n".into()),
+            row: 1,
+        };
+        for asks in [false, true] {
+            let mut capabilities =
+                acp::AgentCapabilities::new().session(acp::SessionCapabilities::new());
+            if asks {
+                capabilities = capabilities.meta(acp::Meta::from_iter([(
+                    super::super::v1::EDIT_REJECTIONS_META_KEY.into(),
+                    true.into(),
+                )]));
+            }
+            let harness = SessionHarness::new(capabilities, vec![], vec![], cx).await;
+            let session_id = acp::SessionId::new("review-session");
+            assert!(harness.client.edit_rejections(&session_id).is_none());
+            let mut creation = harness.create(cx);
+            harness.new_request(&mut creation, cx).await;
+            harness
+                .new_responses
+                .try_send(Ok(acp::NewSessionResponse::new("review-session")))
+                .expect("new response");
+            bounded(creation, cx).await.expect("initialized");
+
+            let Some(rejections) = harness.client.edit_rejections(&session_id) else {
+                assert!(!asks, "an agent that asked gets told");
+                continue;
+            };
+            assert!(asks, "agents that don't ask aren't told");
+            rejections
+                .edits_rejected(std::slice::from_ref(&edit))
+                .expect("send");
+            rejections
+                .reject_undone(std::slice::from_ref(&edit))
+                .expect("send");
+            for method in ["_lathe/edits_rejected", "_lathe/reject_undone"] {
+                let notification = bounded(harness.lathe_notifications.recv(), cx)
+                    .await
+                    .expect("notification");
+                assert_eq!(notification.method, method);
+                assert_eq!(
+                    notification.params,
+                    json!({
+                        "sessionId": "review-session",
+                        "edits": [{ "path": "/a/file.txt", "oldText": "two\n", "newText": "TWO\n", "line": 1 }],
+                    })
+                );
+            }
+        }
     }
 
     #[gpui::test]

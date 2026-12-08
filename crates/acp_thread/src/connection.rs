@@ -320,6 +320,15 @@ pub trait AgentConnection {
         None
     }
 
+    /// Returns a way to tell the agent which of its edits the user rejected in review, when
+    /// the agent asked to be told.
+    fn edit_rejections(
+        &self,
+        _session_id: &acp_v2::SessionId,
+    ) -> Option<Rc<dyn AgentEditRejections>> {
+        None
+    }
+
     /// Returns the title the agent persisted, since it may normalize the supplied title.
     fn set_title(
         &self,
@@ -372,6 +381,13 @@ impl dyn AgentConnection {
     pub fn downcast<T: 'static + AgentConnection + Sized>(self: Rc<Self>) -> Option<Rc<T>> {
         self.into_any().downcast().ok()
     }
+}
+
+/// Tells an agent about review decisions that took its edits back, so it doesn't build on
+/// text that is no longer in the user's files.
+pub trait AgentEditRejections {
+    fn edits_rejected(&self, edits: &[action_log::ReviewedEdit]) -> Result<()>;
+    fn reject_undone(&self, edits: &[action_log::ReviewedEdit]) -> Result<()>;
 }
 
 pub trait AgentSessionTruncate {
