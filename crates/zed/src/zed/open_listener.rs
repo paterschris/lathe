@@ -17,7 +17,8 @@ use futures::{FutureExt, StreamExt};
 use git_ui::merge_editor_view::MergeToolClose;
 use git_ui::multi_diff_view::MultiDiffView;
 use git_ui_core::file_diff_view::FileDiffView;
-use gpui::{App, AsyncApp, Global, TaskExt, WindowHandle};
+use gpui::{App, AppContext as _, AsyncApp, Entity, Global, TaskExt, WeakEntity, WindowHandle};
+use language::Buffer;
 use onboarding::FIRST_OPEN;
 use onboarding::show_onboarding_view;
 use recent_projects::{RemoteSettings, navigate_to_positions, open_remote_project};
@@ -34,7 +35,9 @@ use util::paths::{PathStyle, PathWithPosition, url_path_to_path};
 use workspace::PathList;
 use workspace::item::ItemHandle;
 use workspace::portable_workspace::{PortableWorkspace, has_portable_workspace_extension};
-use workspace::{AppState, MultiWorkspace, OpenOptions, OpenResult, SerializedWorkspaceLocation};
+use workspace::{
+    AppState, MultiWorkspace, OpenOptions, OpenResult, SerializedWorkspaceLocation, Workspace,
+};
 
 #[derive(Default, Debug)]
 pub struct OpenRequest {
@@ -1092,6 +1095,7 @@ async fn open_merge_tool(
     })?;
     // The workspace holds the tab, so holding it would keep the view alive
     // after its window closes, and the wait would never end.
+    let weak_workspace = workspace.downgrade();
     drop(workspace);
 
     // Holding only the subscription: a strong handle to the view would keep
@@ -1123,10 +1127,19 @@ async fn open_merge_tool(
         // Without `--finish-on-close`, the file keeps only what was saved.
         _ if !finish_on_close => {}
         Some(MergeToolClose::Finish) if is_dirty => {
-            project
-                .update(cx, |project, cx| project.save_buffer(buffer, cx))
-                .await
-                .with_context(|| format!("saving {}", merged.display()))?;
+            // Saving over a change made on disk during the merge would lose it.
+            let saved = if buffer.read_with(cx, |buffer, _| buffer.has_conflict()) {
+                Err(anyhow!("the file changed on disk during the merge"))
+            } else {
+                project
+                    .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+                    .await
+            };
+            if let Err(error) = saved {
+                let error = error.context(format!("saving {}", merged.display()));
+                show_unsaved_merge_result(window, &weak_workspace, buffer, &error, cx);
+                return Err(error);
+            }
         }
         Some(MergeToolClose::Unresolved | MergeToolClose::Abort) if is_dirty => {
             // Discard the result, as closing an editor with "Don't Save" does,
@@ -1165,6 +1178,34 @@ async fn open_merge_tool(
         return Ok(1);
     }
     Ok(0)
+}
+
+/// After saving a finished merge fails, opens its result in an editor with the
+/// error, so the closed merge tab doesn't take the work with it. With the
+/// window closed too, there's nowhere left to show it.
+fn show_unsaved_merge_result(
+    window: WindowHandle<MultiWorkspace>,
+    workspace: &WeakEntity<Workspace>,
+    buffer: Entity<Buffer>,
+    error: &anyhow::Error,
+    cx: &mut AsyncApp,
+) {
+    let Some(workspace) = workspace.upgrade() else {
+        return;
+    };
+    let message = format!("{error:#}");
+    let shown = window.update(cx, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            let project = workspace.project().clone();
+            let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project), window, cx));
+            workspace.add_item_to_active_pane(Box::new(editor), None, true, window, cx);
+            workspace.show_error(message, cx);
+        });
+    });
+    if shown.log_err().is_some() {
+        // A quit waiting for this merge would close the editor just opened.
+        cx.update(crate::zed::cancel_merge_tool_quit);
+    }
 }
 
 /// Resolves the CLI open behavior when no explicit open behavior flag was given.
@@ -1622,7 +1663,7 @@ mod tests {
     use editor::Editor;
     use futures::poll;
     use git_ui::merge_editor_view::MergeEditorView;
-    use gpui::{AppContext as _, TestAppContext, UpdateGlobal as _};
+    use gpui::{TestAppContext, UpdateGlobal as _};
     use language::LineEnding;
     use remote::SshConnectionOptions;
     use rope::Rope;
@@ -1673,6 +1714,7 @@ mod tests {
                     "both.txt": "a\nC\n",
                     "one_sided.txt": "{{ x }}\na\nb\n",
                     "quit.txt": "{{ y }}\na\nb\n",
+                    "changed.txt": "{{ z }}\na\nb\n",
                     "conflicted.txt": "a\nb\n",
                     "marked.txt": "a\n<<<<<<< ours\nb\n=======\nB\n>>>>>>> theirs\n",
                 }),
@@ -1883,6 +1925,10 @@ mod tests {
             crate::zed::close_merge_tools_before_quit(&[window], cx)
         });
         assert!(waits, "quitting should wait for the merge to report back");
+        assert!(
+            !cx.update(|cx| crate::zed::close_merge_tools_before_quit(&[window], cx)),
+            "quitting again shouldn't wait"
+        );
         cx.background_executor.run_until_parked();
         assert_eq!(poll!(&mut done), Poll::Ready(Ok(Ok(0))));
         assert_eq!(
@@ -1892,6 +1938,59 @@ mod tests {
                 .await
                 .unwrap(),
             "{{ y }}\na\nB\n",
+        );
+
+        // A change made on disk during the merge isn't overwritten. The
+        // merge fails, and the result opens in an editor so it isn't lost.
+        let mut done = run(cx, "base.txt", "changed.txt", true);
+        let (window, workspace) = active_workspace(cx);
+        let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/root/changed.txt"), cx)
+            })
+            .await
+            .unwrap();
+        buffer.update(cx, |buffer, cx| buffer.edit([(10..11, "B")], None, cx));
+        app_state
+            .fs
+            .save(
+                Path::new(path!("/root/changed.txt")),
+                &"changed elsewhere\n".into(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        cx.background_executor.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.active_pane().update(cx, |pane, cx| {
+                        pane.close_active_item(&Default::default(), window, cx)
+                            .detach_and_log_err(cx)
+                    })
+                })
+            })
+            .unwrap();
+        cx.background_executor.run_until_parked();
+        let Poll::Ready(Ok(Err(error))) = poll!(&mut done) else {
+            panic!("the merge should fail");
+        };
+        assert!(error.contains("changed on disk"), "{error}");
+        assert_eq!(
+            app_state
+                .fs
+                .load(Path::new(path!("/root/changed.txt")))
+                .await
+                .unwrap(),
+            "changed elsewhere\n",
+        );
+        let editor = workspace
+            .read_with(cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
+            .expect("the result should open in an editor");
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.text(cx)),
+            "{{ z }}\na\nB\n"
         );
     }
 

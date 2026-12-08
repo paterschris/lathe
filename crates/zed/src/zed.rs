@@ -401,7 +401,9 @@ pub(crate) fn close_merge_tools_before_quit(
     cx: &mut App,
 ) -> bool {
     let waits = cx.default_global::<MergeToolWaits>();
-    if waits.count == 0 {
+    // Quitting again while they report back quits without waiting, so a merge
+    // that never does can't keep the app open.
+    if waits.count == 0 || waits.quit_requested {
         return false;
     }
     waits.quit_requested = true;
@@ -426,15 +428,13 @@ pub(crate) fn close_merge_tools_before_quit(
             })
             .log_err();
     }
-    // A merge that never reports back mustn't keep the app from quitting.
-    cx.spawn(async move |cx| {
-        cx.background_executor()
-            .timer(std::time::Duration::from_secs(5))
-            .await;
-        cx.update(|cx| cx.quit());
-    })
-    .detach();
     true
+}
+
+/// Cancels a quit that's waiting for merge tools to report back, when one
+/// needs the user again.
+pub fn cancel_merge_tool_quit(cx: &mut App) {
+    cx.default_global::<MergeToolWaits>().quit_requested = false;
 }
 
 pub fn build_window_options(display_uuid: Option<Uuid>, cx: &mut App) -> WindowOptions {

@@ -1902,7 +1902,11 @@ impl Pane {
                 continue;
             }
 
-            if let Some(true) = self.items.get(index).map(|item| item.is_dirty(cx)) {
+            if let Some(true) = self
+                .items
+                .get(index)
+                .map(|item| item.is_dirty(cx) || item.has_unsaved_edits(cx))
+            {
                 continue;
             }
 

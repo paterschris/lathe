@@ -2807,7 +2807,11 @@ impl Item for MergeEditorView {
     }
 
     fn has_conflict(&self, cx: &App) -> bool {
-        !self.finish_on_close && self.buffer.read(cx).has_conflict()
+        self.buffer.read(cx).has_conflict()
+    }
+
+    fn has_unsaved_edits(&self, cx: &App) -> bool {
+        self.finish_on_close && self.buffer.read(cx).is_dirty()
     }
 
     fn close_confirmation(&self, cx: &App) -> Option<CloseConfirmation> {
@@ -3625,6 +3629,7 @@ fn main() {
             assert_eq!(view.merge_tool_close(cx), MergeToolClose::Unresolved);
             assert!(view.close_confirmation(cx).is_some());
             assert!(view.window_close_confirmation(cx).is_some());
+            assert!(Item::has_unsaved_edits(view, cx), "kept under max_tabs");
         });
 
         // Once saved, closing has nothing to discard.

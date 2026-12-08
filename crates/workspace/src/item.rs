@@ -321,6 +321,12 @@ pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
     fn window_close_confirmation(&self, _: &App) -> Option<CloseConfirmation> {
         None
     }
+    /// Whether the item has edits that closing it saves or discards on its
+    /// own, without it being dirty. Such items aren't closed to stay under
+    /// `max_tabs`.
+    fn has_unsaved_edits(&self, _: &App) -> bool {
+        false
+    }
     fn is_awaiting_input(&self, _: &App) -> bool {
         false
     }
@@ -586,6 +592,7 @@ pub trait ItemHandle: 'static + Send {
     fn is_dirty(&self, cx: &App) -> bool;
     fn close_confirmation(&self, cx: &App) -> Option<CloseConfirmation>;
     fn window_close_confirmation(&self, cx: &App) -> Option<CloseConfirmation>;
+    fn has_unsaved_edits(&self, cx: &App) -> bool;
     fn is_awaiting_input(&self, cx: &App) -> bool;
     fn awaiting_input_tooltip(&self, cx: &App) -> &'static str;
     fn capability(&self, cx: &App) -> Capability;
@@ -1143,6 +1150,10 @@ impl<T: Item> ItemHandle for Entity<T> {
 
     fn window_close_confirmation(&self, cx: &App) -> Option<CloseConfirmation> {
         self.read(cx).window_close_confirmation(cx)
+    }
+
+    fn has_unsaved_edits(&self, cx: &App) -> bool {
+        self.read(cx).has_unsaved_edits(cx)
     }
 
     fn is_awaiting_input(&self, cx: &App) -> bool {
