@@ -2,6 +2,50 @@
 
 Most recent releases first. Beta releases (`-beta` suffix) ship as GitHub pre-releases and typically batch new features ahead of a stable cut.
 
+## v1.27.0 - 2026-12-07
+
+Everything from the 1.25, 1.26 and 1.27 betas, plus a batch that landed after 1.27.0-beta. A lot of the new stuff this time is from coledeb, Lathe's first outside contributor.
+
+### New since 1.27.0-beta
+
+- **Review what external agents write.** Claude Code, Codex, T3 Code and other ACP agents write files themselves and tell the editor afterwards, so their edits used to skip Keep/Reject review. Turn on `"agent": { "review_external_agent_edits": true }` and they show up for review like the built-in agent's. Reject a file the agent created and it's deleted. Works on files with a byte order mark or a non-UTF-8 encoding too. Off by default.
+- **`lathe --merge` without conflict markers.** Tools like chezmoi hand the merge tool a plain file, and Lathe used to report "0 conflicts" and exit. Now it compares the three versions itself, like VS Code does: one-sided changes get a checkbox, clashing ones get markers. Closing with markers left (or unsaved) exits 1. chezmoi setup is in [the docs](https://github.com/paterschris/lathe/blob/main/docs/src/git.md#using-lathe-as-your-merge-tool).
+- **Notepad++ style change history.** `"git": { "git_gutter": "all_files_with_history" }` marks files outside git and scratch tabs the way Notepad++ does. Unsaved edits are orange, saved ones turn green and stay until you close the file, and undoing past a save shows what got reverted.
+- **Windows: Open with.** The installer adds Lathe to Explorer's Open with menu for code and text files. It doesn't make itself the default for anything. There's an unchecked option for a right-click **Open with Lathe** on files and folders too.
+- Windows taskbar and Start icons were smaller than other apps'. Fixed.
+- TLS connections prefer the hybrid post-quantum key exchange (X25519MLKEM768) when the server offers it, and the old PKCS#1 v1.5 format for collab sign-in tokens is gone.
+- Usage metrics, when they're on, now include which agent family was used, outcomes and error categories, so I can actually tell what's breaking. Still no prompts, code, paths or model names. Details in [telemetry](https://github.com/paterschris/lathe/blob/main/docs/src/telemetry.md).
+
+### Editor and git
+
+- **New app icon.** A simpler mark on its own color for each channel, so Stable and Beta are easy to tell apart in the Dock and taskbar.
+- **Change marks outside git.** `"git_gutter": "all_files"` puts change marks on files outside a repository (against their last save) and on scratch tabs.
+- **Compare files the VS Code way.** Compare the active file with another file, the clipboard (`cmd-k c`) or the saved copy (`cmd-k d`), or **Select for Compare** in the project panel.
+- **Rename the current branch** from the Git Explorer. Shift-drag files onto Markdown and you get links.
+- The commit editor has a model picker for generated messages. The Git panel's file diff shows the staged or unstaged side, whichever list you clicked.
+
+### .NET and containers
+
+- **.NET debugging.** Open a C# file and start the debugger. No `debug.json`. Uses netcoredbg, downloaded the first time. Needs the .NET SDK on your `PATH`.
+- **Attach to a running container.** `projects: attach to container` lists running docker or podman containers, no `devcontainer.json` needed.
+- Dev container fixes: `runServices`, `readonly` mounts, `${localEnv:...}`, SELinux, Podman, Python debugging.
+
+### Agent
+
+- Thread-only picks: `cmd-enter` (`ctrl-enter` on Linux and Windows) or cmd/ctrl-click in the Zed Agent's model, profile or effort picker changes just this thread.
+- Thread titles sync both ways with ACP agents that support it. ACP agents can show plans and subagents.
+- Background thread alerts are native OS notifications now. `notify_when_agent_waiting` values `primary_screen` and `all_screens` both mean `always`.
+
+### Heads up
+
+Node.js and npm downloads go through Zed's new `experimental.permissions` system (allows everything by default). Lathe's `allow_binary_downloads` and `prompt_before_binary_downloads` don't cover Node.js or npm anymore. They still cover language servers, debug adapters and extensions.
+
+### Also
+
+- Two upstream Zed syncs (336 commits). Lots of performance work, less per-frame work in the editor, faster project scans, and memory leaks fixed in toasts, the Git panel, View Commit and inline assists.
+- macOS Quick Look in the project panel. Markdown Preview uses your theme. Vim's `*` and `#` work like Neovim's.
+- A long tail of fixes. Cut on the last line, blame in non-UTF-8 files, launch.json with trailing commas, Windows caption buttons and taskbar grouping, and more.
+
 ## v1.27.0-beta - 2026-12-05
 
 A new app icon, change marks for files outside git, and another upstream Zed sync (99 commits, heavy on performance and leak fixes).
