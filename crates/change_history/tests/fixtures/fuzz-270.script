@@ -1,0 +1,86 @@
+# fuzz seed 270
+I 0 diag\ndha\r\naf
+M
+D 10 1
+M
+I 4 cfie
+I 14 \r\n
+I 2 \r\n
+M
+I 13 cf
+D 8 4
+D 7 1
+D 15 1
+R 2
+R 2
+R 1
+M
+D 12 2
+M
+R 2
+M
+I 1 ff
+M
+R 2
+I 9 \r\n
+M
+D 4 3
+I 4 ffb
+M
+I 5 jd
+D 0 2
+I 7 jfah
+I 1 hjia
+F 6 3 ib
+I 23 ibia
+M
+F 6 1 ijha
+D 14 2
+F 17 0 bfg
+M
+I 27 cahf
+M
+R 3
+M
+S
+M
+D 12 1
+M
+I 3 h
+M
+I 9 \r\n
+M
+U 1
+F 4 3 gdec
+F 34 0 cccd
+M
+F 22 1 \r\n
+I 11 fca
+D 36 4
+D 7 1
+I 34 i
+R 2
+M
+I 7 cfd
+R 1
+I 5 aei
+R 1
+I 46 \n
+D 25 3
+I 12 jcdh
+M
+I 47 fcj
+D 38 3
+D 21 2
+S
+I 6 dj
+I 24 \n
+M
+D 23 4
+I 44 \n
+I 9 \r\n
+I 28 \n
+I 14 \r\n
+M
+M
+T fhjhgadje\r\nide\r\ncfjcdhdijhfjhg\ng\r\r\nhcfa\rifcdiafcj\n\n\n

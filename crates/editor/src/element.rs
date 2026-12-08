@@ -6,7 +6,7 @@ use crate::{
     EditorStyle, FILE_HEADER_HEIGHT, FocusedBlock, GutterDimensions, HalfPageDown, HalfPageUp,
     HandleInput, HoveredCursor, InlayHintRefreshReason, JumpData, LineDown, LineHighlight, LineUp,
     MAX_LINE_LEN, MINIMAP_FONT_SIZE, PageDown, PageUp, Point, RowExt, RowRangeExt, Selection,
-    SelectionDragState, SizingBehavior, SoftWrap, ToPoint,
+    SelectionDragState, SizingBehavior, SoftWrap, ToPoint, change_history_marks,
     code_context_menus::{CodeActionsMenu, MENU_ASIDE_MAX_WIDTH, MENU_ASIDE_MIN_WIDTH, MENU_GAP},
     column_pixels,
     cursor_animation::{CursorViewport, LogicalCursorPosition, animated_corners_overlap_target},
@@ -36,6 +36,7 @@ pub(crate) use header::{header_jump_data, render_buffer_header};
 mod mouse;
 
 use buffer_diff::{DiffHunkStatus, DiffHunkStatusKind};
+use change_history::ChangeState;
 use collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use feature_flags::{DiffReviewFeatureFlag, FeatureFlagAppExt as _};
 use git::{Oid, blame::BlameEntry, commit::ParsedCommitMessage};
@@ -1718,6 +1719,9 @@ impl EditorElement {
                     is_singleton || editor.allow_git_diff_scrollbar_markers;
                 // Git
                 (supports_git_diff_markers && scrollbar_settings.git_diff && snapshot.buffer_snapshot().has_diff_hunks())
+                ||
+                // Change history marks, which stand in for git diffs in buffers outside git
+                (supports_git_diff_markers && scrollbar_settings.git_diff && editor.has_change_history_marks(cx))
                 ||
                 // Buffer Search Results
                 (is_singleton && scrollbar_settings.search_results && editor.has_background_highlights(HighlightKey::BufferSearchHighlights))
@@ -5829,6 +5833,57 @@ impl EditorElement {
         });
     }
 
+    /// Paints Notepad++'s change history marks as bars in the git gutter strip,
+    /// in the same place and width as git diff hunks.
+    fn paint_gutter_change_history_hunks(
+        &self,
+        layout: &EditorLayout,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if layout.change_history_hunks.is_empty() {
+            return;
+        }
+
+        let line_height = layout.position_map.line_height;
+        let scroll_top =
+            layout.position_map.scroll_position.y * ScrollPixelOffset::from(line_height);
+        let gutter_strip_width = Self::gutter_strip_width(line_height, cx);
+
+        window.paint_layer(|window| {
+            let visible_rows = &layout.visible_display_row_range;
+            // The hunks are sorted by their first row.
+            let first_visible = layout
+                .change_history_hunks
+                .partition_point(|(rows, _)| rows.end <= visible_rows.start);
+            for (rows, state) in &layout.change_history_hunks[first_visible..] {
+                if rows.start >= visible_rows.end {
+                    break;
+                }
+                if rows.end <= visible_rows.start {
+                    continue;
+                }
+                let start_y: Pixels = (rows.start.as_f64() * ScrollPixelOffset::from(line_height)
+                    - scroll_top)
+                    .into();
+                let end_y: Pixels =
+                    (rows.end.as_f64() * ScrollPixelOffset::from(line_height) - scroll_top).into();
+                let bounds = Bounds::new(
+                    layout.gutter_hitbox.origin + point(px(0.), start_y),
+                    size(gutter_strip_width, end_y - start_y),
+                );
+                window.paint_quad(quad(
+                    bounds,
+                    Corners::default(),
+                    change_history_marks::color_for_state(*state),
+                    Edges::default(),
+                    transparent_black(),
+                    BorderStyle::default(),
+                ));
+            }
+        });
+    }
+
     const DEFAULT_STRIP_WIDTH_RATIO: f32 = 0.275;
     const DELETED_MARKER_WIDTH_RATIO: f32 = 0.35 / Self::DEFAULT_STRIP_WIDTH_RATIO;
     const MIN_DELETED_MARKER_WIDTH_RATIO: f32 = 0.2;
@@ -6001,11 +6056,14 @@ impl EditorElement {
             .unwrap_or_else(|| {
                 matches!(
                     ProjectSettings::get_global(cx).git.git_gutter,
-                    GitGutterSetting::TrackedFiles | GitGutterSetting::AllFiles
+                    GitGutterSetting::TrackedFiles
+                        | GitGutterSetting::AllFiles
+                        | GitGutterSetting::AllFilesWithHistory
                 )
             });
         if show_git_gutter {
-            self.paint_gutter_diff_hunks(layout, self.split_side, window, cx)
+            self.paint_gutter_diff_hunks(layout, self.split_side, window, cx);
+            self.paint_gutter_change_history_hunks(layout, window, cx);
         }
 
         let highlight_width = 0.275 * layout.position_map.line_height;
@@ -6741,6 +6799,9 @@ impl EditorElement {
             let scrollbar_layout = scrollbar_layout.clone();
             let background_highlights = editor.background_highlights.clone();
             let snapshot = layout.position_map.snapshot.clone();
+            let change_history_hunks = layout.change_history_hunks.clone();
+            let show_change_history_markers =
+                show_git_diff_markers && !change_history_hunks.is_empty();
             let theme = cx.theme().clone();
 
             editor.scrollbar_marker_state.dirty = false;
@@ -6783,6 +6844,23 @@ impl EditorElement {
                                         }
                                     });
 
+                                marker_quads.extend(
+                                    scrollbar_layout
+                                        .marker_quads_for_ranges(marker_row_ranges, Some(0)),
+                                );
+                            }
+
+                            // Notepad++'s change history marks sit in the same lane as
+                            // the git diff markers, which buffers using them don't have.
+                            if show_change_history_markers {
+                                let marker_row_ranges =
+                                    change_history_hunks
+                                        .iter()
+                                        .map(|(rows, state)| ColoredRange {
+                                            start: rows.start,
+                                            end: DisplayRow(rows.end.0.saturating_sub(1)),
+                                            color: change_history_marks::color_for_state(*state),
+                                        });
                                 marker_quads.extend(
                                     scrollbar_layout
                                         .marker_quads_for_ranges(marker_row_ranges, Some(0)),
@@ -10486,9 +10564,15 @@ impl Element for EditorElement {
                             horizontal_scrollbar_height.is_some();
                     });
 
+                    let change_history_hunks = self
+                        .editor
+                        .read(cx)
+                        .change_history_display_ranges(&position_map.snapshot, cx);
+
                     EditorLayout {
                         mode,
                         position_map,
+                        change_history_hunks,
                         visible_display_row_range: start_row..end_row,
                         wrap_guides,
                         indent_guides,
@@ -10719,6 +10803,9 @@ pub struct EditorLayout {
     line_elements: SmallVec<[AnyElement; 1]>,
     line_numbers: Arc<HashMap<MultiBufferRow, LineNumberLayout>>,
     display_hunks: Vec<(DisplayDiffHunk, Option<Hitbox>)>,
+    /// Notepad++ change history marks: display rows with an exclusive end, and
+    /// the state that colors them.
+    change_history_hunks: Vec<(Range<DisplayRow>, ChangeState)>,
     blamed_display_rows: Option<Vec<AnyElement>>,
     inline_diagnostics: HashMap<DisplayRow, AnyElement>,
     point_diagnostic_underline_offset: Pixels,

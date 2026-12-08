@@ -1,0 +1,18 @@
+# lone \r, CRLF and LF line splitting
+I 0 a\rb\r\nc\rd\ne
+M
+W
+X
+S
+I 2 X
+D 4 2
+M
+W
+X
+U 2
+W
+F 2 1 \r
+M
+W
+X
+T

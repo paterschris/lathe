@@ -1,0 +1,10 @@
+# one change event that replaces a range keeps it in a single undo group
+I 0 abc\ndef\nghi
+S
+F 3 1 XYZ
+M
+U
+M
+R
+M
+T

@@ -1,0 +1,9 @@
+# clearing the history rebases on the current text
+I 0 one\ntwo
+I 4 X
+M
+C
+M
+I 0 Y
+M
+T

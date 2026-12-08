@@ -1,0 +1,11 @@
+# undoing past the save point shows reverted to origin
+I 0 abc\ndef
+S
+M
+I 4 X
+M
+U
+M
+U
+M
+T

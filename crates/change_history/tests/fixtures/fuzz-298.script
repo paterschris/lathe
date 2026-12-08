@@ -1,0 +1,78 @@
+# fuzz seed 298
+I 0 fb\r\nagc\nj
+M
+I 1 igg
+U 3
+M
+I 0 bg
+M
+F 2 0 \r\n
+I 1 e
+D 1 4
+D 0 1
+R 1
+I 0 \r\n
+F 0 0 eff
+R 1
+M
+D 0 3
+U 3
+R 1
+U 1
+M
+I 0 fcfb
+I 4 \n
+U 1
+I 3 fh
+I 5 \n
+I 5 e
+F 6 0 bga
+M
+I 4 cfeg
+U 1
+I 4 cgc
+M
+D 8 1
+M
+I 9 d
+D 8 1
+M
+S
+I 9 eic
+U 2
+D 1 4
+M
+D 8 1
+I 5 jiif
+M
+F 12 1 e
+D 3 1
+M
+D 8 2
+S
+M
+F 5 3 \r\n
+I 0 hegc
+I 12 aeh
+D 10 1
+U 1
+M
+S
+D 1 4
+D 0 4
+F 2 0 bbej
+D 0 3
+D 5 2
+I 0 \n
+U 1
+I 0 cida
+D 6 2
+D 8 1
+D 1 1
+D 3 3
+D 1 3
+M
+U 1
+U 2
+M
+T cidabeah

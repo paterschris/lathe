@@ -2960,6 +2960,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "change_history"
+version = "0.1.0"
+
+[[package]]
 name = "channel"
 version = "0.1.0"
 dependencies = [
@@ -5672,6 +5676,7 @@ dependencies = [
  "base64 0.22.1",
  "breadcrumbs",
  "buffer_diff",
+ "change_history",
  "client",
  "clock",
  "collections",

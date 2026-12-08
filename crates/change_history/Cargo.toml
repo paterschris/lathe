@@ -1,0 +1,20 @@
+[package]
+name = "change_history"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+description = "Scintilla's change history, used by Notepad++'s change history margin"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/change_history.rs"
+doctest = false
+
+[[test]]
+name = "integration"
+path = "tests/integration/change_history_tests.rs"
+
+[dependencies]

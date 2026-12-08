@@ -1884,14 +1884,19 @@
     "enable_status": true,
     // Whether to enable git diff display.
     "enable_diff": true,
-    // Control whether the git gutter is shown. May take 3 values:
+    // Control whether the git gutter is shown. May take 4 values:
     // 1. Show the gutter for files tracked by git
     //      "git_gutter": "tracked_files"
     // 2. Show change marks for all files, comparing files outside a git
     //    repository and unsaved buffers against their last saved or initial
     //    contents (local projects only)
     //      "git_gutter": "all_files"
-    // 3. Hide the gutter
+    // 3. Like "all_files", but files outside a git repository and unsaved
+    //    buffers show Notepad++'s change history: marks stay after saving
+    //    (turning green) until the file is closed, and undoing past a save
+    //    shows "reverted" marks (local projects only)
+    //      "git_gutter": "all_files_with_history"
+    // 4. Hide the gutter
     //      "git_gutter": "hide"
     "git_gutter": "tracked_files",
     // Sets the debounce threshold (in milliseconds) after which changes are reflected in the git gutter.

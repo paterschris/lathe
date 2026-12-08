@@ -29,6 +29,7 @@ members = [
     "crates/buffer_diff",
     "crates/call",
     "crates/call_hierarchy",
+    "crates/change_history",
     "crates/channel",
     "crates/cli",
     "crates/client",
@@ -326,6 +327,7 @@ breadcrumbs = { path = "crates/breadcrumbs" }
 buffer_diff = { path = "crates/buffer_diff" }
 call = { path = "crates/call" }
 call_hierarchy = { path = "crates/call_hierarchy" }
+change_history = { path = "crates/change_history" }
 channel = { path = "crates/channel" }
 cli = { path = "crates/cli", default-features = false }
 client = { path = "crates/client" }

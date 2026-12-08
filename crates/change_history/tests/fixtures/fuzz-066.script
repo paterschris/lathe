@@ -1,0 +1,81 @@
+# fuzz seed 66
+I 0 a\nfia\ncaa
+M
+S
+D 7 2
+F 7 0 \r\n
+I 1 \n
+D 5 1
+I 1 \r\n
+F 11 0 \r\n
+D 4 3
+D 3 2
+M
+D 6 1
+I 6 edig
+D 5 4
+M
+D 1 2
+M
+I 4 \n
+M
+I 3 jffa
+R 1
+I 0 \r\n
+M
+D 2 2
+I 4 aj
+M
+I 6 ed
+I 2 fdf
+I 6 \r\n
+M
+D 5 2
+D 9 3
+R 1
+D 1 4
+M
+U 1
+R 3
+U 2
+I 14 \n
+M
+R 3
+I 7 hbb
+M
+I 14 ecc
+S
+D 15 4
+S
+M
+I 9 \r\n
+I 13 gbg
+I 16 \n
+I 8 aef
+I 6 hb
+F 22 3 \n
+F 13 2 \n
+M
+I 19 chdf
+M
+D 14 4
+I 11 \n
+I 15 hie
+S
+M
+I 30 ge
+S
+D 21 1
+I 16 \r\n
+D 0 4
+U 1
+M
+D 20 1
+M
+R 1
+D 21 2
+D 23 2
+S
+D 21 2
+M
+T \r\nfdf\nhbjha\nef\nh\r\nieca\ngge\n\n

@@ -665,6 +665,75 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_whole_buffer_diff_with_all_files_with_history_git_gutter(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git.get_or_insert_default().git_gutter =
+                        Some(settings::GitGutterSetting::AllFilesWithHistory);
+                });
+            });
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/test"), json!({ "text.txt": "one\ntwo\nthree\n" }))
+            .await;
+        let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/test/text.txt"), cx)
+            })
+            .await
+            .unwrap();
+        let editor = cx.new_window_entity(|window, cx| {
+            let mut editor = Editor::for_buffer(buffer, Some(project.clone()), window, cx);
+            editor.change_selections(Default::default(), window, cx, |s| {
+                s.select_ranges([MultiBufferOffset(4)..MultiBufferOffset(7)])
+            });
+            editor
+        });
+        cx.executor().run_until_parked();
+
+        let diff_view = workspace
+            .update_in(cx, |workspace, window, cx| {
+                TextDiffView::open_whole_buffer(
+                    "ONE\ntwo\nTHREE\n".to_string(),
+                    editor,
+                    workspace,
+                    window,
+                    cx,
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        cx.executor().run_until_parked();
+
+        // The source editor tracks this buffer with change history, which
+        // must not replace the view's own diff.
+        assert_state_with_diff(
+            &diff_view.read_with(cx, |diff_view, cx| {
+                diff_view.diff_editor.read(cx).rhs_editor().clone()
+            }),
+            cx,
+            &unindent(
+                "
+                - ONE
+                + ˇone
+                  two
+                - THREE
+                + three
+                ",
+            ),
+        );
+    }
+
+    #[gpui::test]
     async fn test_diffing_clipboard_against_empty_selection_uses_full_buffer_selection(
         cx: &mut TestAppContext,
     ) {

@@ -65,6 +65,7 @@ mod signature_help;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test;
 
+mod change_history_marks;
 mod clipboard;
 mod code_actions;
 mod columnar_selection;
@@ -143,6 +144,7 @@ use ::git::{Blame, status::FileStatus};
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, BuildError};
 use anyhow::{Context as _, Result, anyhow, bail};
 use blink_manager::BlinkManager;
+use change_history_marks::ChangeHistoryMarks;
 use client::{Collaborator, ParticipantIndex, parse_zed_link};
 use clock::ReplicaId;
 use code_context_menus::{
@@ -1196,6 +1198,10 @@ pub struct Editor {
     /// Keeps the change diffs for non-git buffers alive while this editor shows
     /// them. The diffs are shared with other editors via a global registry.
     local_change_diffs: HashMap<BufferId, Entity<LocalChangeDiff>>,
+    /// Keeps the change history marks for non-git buffers alive while this
+    /// editor shows them. The histories are shared with other editors via a
+    /// global registry.
+    change_history_marks: HashMap<BufferId, (Entity<ChangeHistoryMarks>, Subscription)>,
     /// The `git.git_gutter` setting this editor last reacted to.
     git_gutter_setting: GitGutterSetting,
     diff_hunk_renderer: Option<Arc<dyn DiffHunkRenderer>>,
@@ -2310,7 +2316,7 @@ impl Editor {
                         GitStoreEvent::RepositoryRemoved(_)
                             if matches!(
                                 ProjectSettings::get_global(cx).git.git_gutter,
-                                GitGutterSetting::AllFiles
+                                GitGutterSetting::AllFiles | GitGutterSetting::AllFilesWithHistory
                             ) =>
                         {
                             this.buffer.read(cx).all_buffers()
@@ -2606,6 +2612,7 @@ impl Editor {
             text_style_refinement: None,
             load_diff_task: None,
             local_change_diffs: HashMap::default(),
+            change_history_marks: HashMap::default(),
             git_gutter_setting: ProjectSettings::get_global(cx).git.git_gutter,
             diff_hunk_renderer: None,
             diff_hunk_action_target: None,
@@ -10264,6 +10271,9 @@ impl Editor {
                     self.lsp_document_symbols.remove(buffer_id);
                     self.lsp_document_links.per_buffer.remove(buffer_id);
                     self.local_change_diffs.remove(buffer_id);
+                    if self.change_history_marks.remove(buffer_id).is_some() {
+                        self.scrollbar_marker_state.dirty = true;
+                    }
                     self.display_map.update(cx, |display_map, cx| {
                         display_map.invalidate_semantic_highlights(*buffer_id);
                         display_map.clear_lsp_folding_ranges(*buffer_id, cx);
@@ -12601,7 +12611,9 @@ impl EditorSnapshot {
             let show_git_gutter = self.show_git_diff_gutter.unwrap_or_else(|| {
                 matches!(
                     ProjectSettings::get_global(cx).git.git_gutter,
-                    GitGutterSetting::TrackedFiles | GitGutterSetting::AllFiles
+                    GitGutterSetting::TrackedFiles
+                        | GitGutterSetting::AllFiles
+                        | GitGutterSetting::AllFilesWithHistory
                 )
             });
             let gutter_settings = EditorSettings::get_global(cx).gutter;

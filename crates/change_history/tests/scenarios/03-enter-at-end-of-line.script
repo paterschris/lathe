@@ -1,0 +1,7 @@
+# Enter at the end of a line marks that line, not the new empty line
+I 0 ab\ncd
+S
+M
+I 2 \n
+M
+T

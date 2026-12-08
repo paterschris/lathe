@@ -781,6 +781,11 @@ pub enum GitGutterSetting {
     /// and differences from the last save (or from the initial contents of a
     /// scratch buffer) for everything else.
     AllFiles,
+    /// Like `all_files`, but files outside a repository and scratch buffers
+    /// show Notepad++'s change history: marks stay after saving (turning
+    /// green) until the buffer is closed, and undoing past a save shows
+    /// "reverted" marks.
+    AllFilesWithHistory,
     /// Hide git gutter
     Hide,
 }
@@ -1184,6 +1189,20 @@ mod tests {
         assert_eq!(
             settings.file_scan_exclusions.unwrap().0,
             vec!["**/.git", "**/target", "**/dist"]
+        );
+    }
+
+    #[test]
+    fn test_git_gutter_setting_variants() {
+        // The settings UI title-cases these variant names for its dropdown, so
+        // "AllFilesWithHistory" reads as "All Files With History" there.
+        assert_eq!(
+            <GitGutterSetting as strum::VariantNames>::VARIANTS,
+            &["TrackedFiles", "AllFiles", "AllFilesWithHistory", "Hide"]
+        );
+        assert_eq!(
+            serde_json::to_value(GitGutterSetting::AllFilesWithHistory).unwrap(),
+            serde_json::json!("all_files_with_history")
         );
     }
 

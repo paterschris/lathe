@@ -3323,7 +3323,21 @@ Or add this to your settings.json:
 }
 ```
 
-3. Hide git gutter
+3. Like `all_files`, but files outside a git repository and unsaved buffers show Notepad++'s change history: marks stay after saving (turning green) until the file is closed, and undoing past a save shows the "reverted" marks. The history starts from the buffer's contents when it is opened, ignoring any restored unsaved edits. Remote projects only show git changes.
+
+To turn it on, open the Settings Editor ({#kb zed::OpenSettings}), search for `git_gutter`, and choose **All Files With History**.
+
+Or add this to your settings.json:
+
+```json [settings]
+{
+  "git": {
+    "git_gutter": "all_files_with_history"
+  }
+}
+```
+
+4. Hide git gutter
 
 ```json [settings]
 {

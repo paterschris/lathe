@@ -1,0 +1,80 @@
+# fuzz seed 99
+I 0 if\r\ni\nd
+M
+F 2 0 cbe
+D 2 3
+D 5 2
+I 5 \n
+D 1 1
+D 4 1
+D 2 2
+I 1 ba
+C
+I 3 gc
+F 5 0 c
+D 2 4
+M
+U 1
+D 5 1
+U 1
+U 3
+M
+I 2 id
+I 0 hj
+U 3
+I 4 bjda
+I 4 e
+I 5 ggca
+D 7 3
+F 2 3 hjjf
+M
+D 9 2
+M
+F 8 0 \r\n
+M
+S
+D 8 3
+S
+I 2 \n
+D 1 3
+D 2 1
+D 1 2
+M
+I 0 fied
+D 6 1
+F 0 2 \r\n
+D 1 2
+D 2 2
+U 2
+D 5 1
+M
+D 4 1
+U 3
+C
+M
+I 4 edfb
+M
+D 3 3
+M
+U 1
+D 6 2
+M
+D 5 3
+I 3 \r\n
+I 1 \r\n
+M
+R 1
+D 0 4
+M
+U 3
+U 2
+D 1 4
+M
+I 5 \n
+R 2
+M
+I 5 eecj
+I 8 hjgd
+U 2
+M
+T fdfbi\ng

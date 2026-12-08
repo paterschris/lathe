@@ -1,0 +1,15 @@
+# redoing past the save point re-applies the saved editions
+I 0 abc\ndef
+M
+S
+M
+I 4 X
+M
+U
+U
+M
+R
+M
+R
+M
+T

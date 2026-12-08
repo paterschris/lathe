@@ -1,0 +1,7 @@
+# deleting across lines leaves one deletion point at the start
+I 0 aa\nbb\ncc
+S
+M
+D 1 4
+M
+T

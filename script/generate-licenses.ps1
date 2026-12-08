@@ -53,4 +53,11 @@ foreach ($find in $replacements.keys) {
 }
 $content | Set-Content $outputFile
 
+# `cargo about -o` rewrites the whole file, so the Scintilla notice is appended afterwards.
+@(
+    "`n# ###### SCINTILLA LICENSE ######`n"
+    "The change history in crates/change_history is ported from Scintilla.`n"
+    Get-Content crates/change_history/LICENSE-SCINTILLA
+) | Add-Content -Path $outputFile
+
 Write-Host "generate-licenses completed. See $outputFile"

@@ -1,0 +1,81 @@
+# fuzz bytes seed 22
+I 0 c\ngjéa\ng
+M
+I 4 \r\n
+F 9 0 a
+D 1 2
+I 2 \n
+I 3 g
+M
+U 2
+M
+I 6 \r\n
+M
+D 8 2
+D 1 2
+U 2
+R 1
+U 1
+M
+D 9 2
+D 1 1
+D 2 3
+I 5 \n
+M
+S
+D 6 1
+D 3 1
+D 4 1
+F 0 2 \r\n
+M
+D 2 2
+D 0 1
+I 1 hgj
+U 1
+D 0 1
+F 0 0 fg
+F 0 1 ijd
+I 3 \r\n
+M
+I 5 abd
+M
+I 5 gci
+M
+D 6 3
+I 2 hc
+M
+I 10 \n
+F 5 3 \r\n
+M
+I 10 a
+M
+D 10 1
+U 3
+F 3 2 \r\n
+F 8 2 dg
+I 9 f
+D 4 3
+I 1 agie
+M
+F 0 3 ead
+I 13 e
+I 0 achh
+D 4 4
+D 1 3
+I 5 edc
+F 8 0 ße😀ß
+M
+I 2 é€e
+U 3
+I 11 hjd
+I 3 bj
+U 1
+R 2
+M
+I 10 j
+R 2
+R 2
+M
+I 9 a
+M
+T aejbjh\rgdafjg\nehjdg
