@@ -68,7 +68,7 @@ pub const GEMINI_TERMINAL_AUTH_METHOD_ID: &str = "spawn-gemini-cli";
 const PARAMETERIZED_MODEL_PICKER_META_KEY: &str = "parameterizedModelPicker";
 /// An agent sets this to `true` in its capabilities' `_meta` to be told which of its edits
 /// the user rejected in review, through the two notifications below.
-const EDIT_REJECTIONS_META_KEY: &str = "lathe/edit_rejections";
+pub(super) const EDIT_REJECTIONS_META_KEY: &str = "lathe/edit_rejections";
 const EDITS_REJECTED_METHOD: &str = "_lathe/edits_rejected";
 const REJECT_UNDONE_METHOD: &str = "_lathe/reject_undone";
 async fn close_session_and_drain(
@@ -1974,10 +1974,12 @@ impl AgentConnection for AcpConnection {
         {
             return None;
         }
-        Some(Rc::new(AcpEditRejections {
-            session_id: session_id.clone(),
-            connection: self.connection.clone(),
-        }) as _)
+        let connection = self.connection.clone();
+        Some(
+            Rc::new(AcpEditRejections::new(session_id.clone(), move |message| {
+                connection.send_notification(message)
+            })) as _,
+        )
     }
 
     fn set_title(
@@ -2013,12 +2015,23 @@ impl AgentConnection for AcpConnection {
     }
 }
 
-struct AcpEditRejections {
+/// Shared by the v1 and v2 connections, which send notifications the same way.
+pub(super) struct AcpEditRejections {
     session_id: acp_v2::SessionId,
-    connection: ConnectionTo<Agent>,
+    send: Box<dyn Fn(UntypedMessage) -> Result<(), agent_client_protocol::Error>>,
 }
 
 impl AcpEditRejections {
+    pub(super) fn new(
+        session_id: acp_v2::SessionId,
+        send: impl Fn(UntypedMessage) -> Result<(), agent_client_protocol::Error> + 'static,
+    ) -> Self {
+        Self {
+            session_id,
+            send: Box::new(send),
+        }
+    }
+
     fn notify(&self, method: &str, edits: &[action_log::ReviewedEdit]) -> Result<()> {
         // ACP paths are strings, so a path that isn't valid UTF-8 can't be named.
         let edits = edits
@@ -2040,9 +2053,7 @@ impl AcpEditRejections {
             serde_json::json!({ "sessionId": self.session_id.0, "edits": edits }),
         )
         .map_err(map_acp_error)?;
-        self.connection
-            .send_notification(message)
-            .map_err(map_acp_error)
+        (self.send)(message).map_err(map_acp_error)
     }
 }
 
