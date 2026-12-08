@@ -8,11 +8,14 @@ $templateFile="script/licenses/template.md.hbs"
 New-Item -Path "$outputFile" -ItemType File -Value "" -Force
 
 @(
-    "# ###### THEME LICENSES ######\n"
+    "# ###### THEME LICENSES ######`n"
     Get-Content assets/themes/LICENSES
-    "\n# ###### ICON LICENSES ######\n"
+    "`n# ###### ICON LICENSES ######`n"
     Get-Content assets/icons/LICENSES
-    "\n# ###### CODE LICENSES ######\n"
+    "`n# ###### SCINTILLA LICENSE ######`n"
+    "The change history in crates/change_history is ported from Scintilla.`n"
+    Get-Content crates/change_history/LICENSE-SCINTILLA
+    "`n# ###### CODE LICENSES ######`n"
 ) | Add-Content -Path $outputFile
 
 $needsInstall = $false
@@ -34,9 +37,17 @@ if ($needsInstall) {
 
 Write-Host "Generating cargo licenses"
 
-$failFlag = $env:ALLOW_MISSING_LICENSES ? "--fail" : ""
-$args = @('about', 'generate', $failFlag, '-c', 'script/licenses/zed-licenses.toml', $templateFile, '-o', $outputFile) | Where-Object { $_ }
-cargo @args
+$failFlag = $env:ALLOW_MISSING_LICENSES ? "" : "--fail"
+# `cargo about -o` replaces the file it writes, so it writes to a temporary file that is
+# appended after the theme, icon and Scintilla licenses.
+$codeLicensesFile = New-TemporaryFile
+try {
+    $args = @('about', 'generate', $failFlag, '-c', 'script/licenses/zed-licenses.toml', $templateFile, '-o', $codeLicensesFile.FullName) | Where-Object { $_ }
+    cargo @args
+    Get-Content $codeLicensesFile -Encoding utf8 | Add-Content -Path $outputFile
+} finally {
+    Remove-Item $codeLicensesFile
+}
 
 Write-Host "Applying replacements"
 $replacements = @{
@@ -52,12 +63,5 @@ foreach ($find in $replacements.keys) {
     $content = $content -replace $find, $replacements[$find]
 }
 $content | Set-Content $outputFile
-
-# `cargo about -o` rewrites the whole file, so the Scintilla notice is appended afterwards.
-@(
-    "`n# ###### SCINTILLA LICENSE ######`n"
-    "The change history in crates/change_history is ported from Scintilla.`n"
-    Get-Content crates/change_history/LICENSE-SCINTILLA
-) | Add-Content -Path $outputFile
 
 Write-Host "generate-licenses completed. See $outputFile"
