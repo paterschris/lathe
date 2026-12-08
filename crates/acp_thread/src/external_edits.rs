@@ -427,9 +427,14 @@ async fn wait_for_reload(
 ) -> Result<()> {
     let mut waited = Duration::ZERO;
     loop {
-        let mut on_disk = fs.load(path).await?;
+        let bytes = fs.load_bytes(path).await?;
+        let (text, is_dirty, encoding) = buffer.read_with(cx, |buffer, _| {
+            (buffer.text(), buffer.is_dirty(), buffer.encoding())
+        });
+        // Decode the way the buffer's reload does, which drops a byte order mark and
+        // reads files that aren't UTF-8.
+        let mut on_disk = encoding.decode(&bytes).0.into_owned();
         LineEnding::normalize(&mut on_disk);
-        let (text, is_dirty) = buffer.read_with(cx, |buffer, _| (buffer.text(), buffer.is_dirty()));
         if text == on_disk {
             return Ok(());
         }
@@ -461,6 +466,16 @@ pub(crate) fn text_before_edits(
     for (index, edit) in edits.iter().enumerate().rev() {
         let mut new_text = edit.new_text.clone();
         LineEnding::normalize(&mut new_text);
+        // Agents that read files as raw UTF-8 report the byte order mark at the start
+        // of a file, which the buffer doesn't hold. Anywhere else, U+FEFF is content.
+        if let Some(rest) = new_text.strip_prefix(BYTE_ORDER_MARK)
+            && text.starts_with(rest)
+        {
+            if text.contains(new_text.as_str()) {
+                bail!("the agent's change appears more than once in the file");
+            }
+            new_text = rest.to_string();
+        }
         let Some(old_text) = &edit.old_text else {
             // Creating the file must be the first edit and leave exactly its text.
             if index == 0 && new_text == text && file_existed == Some(false) {
@@ -476,7 +491,7 @@ pub(crate) fn text_before_edits(
             }
             // A deletion can only be placed when it emptied the file.
             if text.is_empty() {
-                text = old_text;
+                text = without_byte_order_mark(old_text);
                 continue;
             }
             bail!("can't tell where the agent deleted text");
@@ -489,9 +504,22 @@ pub(crate) fn text_before_edits(
         if text[start + next_char..].contains(new_text.as_str()) {
             bail!("the agent's change appears more than once in the file");
         }
+        if start == 0 {
+            old_text = without_byte_order_mark(old_text);
+        }
         text.replace_range(start..start + new_text.len(), &old_text);
     }
     Ok(Some(text))
+}
+
+const BYTE_ORDER_MARK: char = '\u{feff}';
+
+/// Drops the byte order mark from text that starts the file.
+fn without_byte_order_mark(text: String) -> String {
+    match text.strip_prefix(BYTE_ORDER_MARK) {
+        Some(rest) => rest.to_string(),
+        None => text,
+    }
 }
 
 #[cfg(test)]
@@ -532,6 +560,43 @@ mod tests {
         assert_eq!(
             text_before_edits("a\nB\nc\n", &[edit(Some("a\r\nb"), "a\r\nB")], Some(true)).unwrap(),
             Some("a\nb\nc\n".into())
+        );
+        // A byte order mark the agent read from the file isn't in the buffer.
+        assert_eq!(
+            text_before_edits(
+                "A\nb\n",
+                &[edit(Some("\u{feff}a"), "\u{feff}A")],
+                Some(true)
+            )
+            .unwrap(),
+            Some("a\nb\n".into())
+        );
+        assert_eq!(
+            text_before_edits("new\n", &[edit(None, "\u{feff}new\n")], Some(false)).unwrap(),
+            None
+        );
+        // U+FEFF anywhere but the start of the file is content, and stays.
+        assert_eq!(
+            text_before_edits("prefix B\n", &[edit(Some("\u{feff}b"), "B")], Some(true)).unwrap(),
+            Some("prefix \u{feff}b\n".into())
+        );
+        assert_eq!(
+            text_before_edits(
+                "prefix \u{feff}B\n",
+                &[edit(Some("\u{feff}b"), "\u{feff}B")],
+                Some(true)
+            )
+            .unwrap(),
+            Some("prefix \u{feff}b\n".into())
+        );
+        // Text at the start that also appears later with a real U+FEFF is ambiguous.
+        assert!(
+            text_before_edits(
+                "A\nx \u{feff}A\n",
+                &[edit(Some("\u{feff}a"), "\u{feff}A")],
+                Some(true)
+            )
+            .is_err()
         );
         // A created file, also when the agent edited it again before it was reviewed.
         assert_eq!(
