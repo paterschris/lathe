@@ -67,7 +67,8 @@ pub struct ReviewedEdit {
     pub path: PathBuf,
     /// `None` when the agent created the file.
     pub old_text: Option<String>,
-    pub new_text: String,
+    /// `None` when the agent deleted the file.
+    pub new_text: Option<String>,
     /// The edit's first row in the file after the reject, or after undoing it.
     pub row: u32,
 }
@@ -938,7 +939,7 @@ impl ActionLog {
                     let buffer_id = buffer.read(cx).remote_id();
                     rejected.push((
                         Some(existing_file_content.to_string()),
-                        agent_content.clone(),
+                        Some(agent_content.clone()),
                         0,
                     ));
 
@@ -979,32 +980,15 @@ impl ActionLog {
                         initial_version == current_version && current_content == tracked_content;
 
                     if is_ai_only_content {
-                        let task = buffer
-                            .read(cx)
-                            .entry_id(cx)
-                            .and_then(|entry_id| {
-                                self.project
-                                    .update(cx, |project, cx| project.delete_entry(entry_id, cx))
-                            })
-                            .unwrap_or_else(|| Task::ready(Ok(())));
-                        // Only a file that is really gone counts as rejected.
-                        let deleted = path.clone().map(|path| ReviewedEdit {
-                            path,
-                            old_text: None,
-                            new_text: current_content,
-                            row: 0,
+                        let delete = buffer.read(cx).entry_id(cx).and_then(|entry_id| {
+                            self.project
+                                .update(cx, |project, cx| project.delete_entry(entry_id, cx))
                         });
-
-                        cx.spawn(async move |this, cx| {
-                            task.await?;
-                            if let Some(deleted) = deleted {
-                                this.update(cx, |_, cx| {
-                                    cx.emit(ActionLogEvent::EditsRejected(vec![deleted]))
-                                })
-                                .ok();
-                            }
-                            Ok(())
-                        })
+                        // With no file on disk to delete, the agent's text stays in the buffer.
+                        if delete.is_some() {
+                            rejected.push((None, Some(current_content), 0));
+                        }
+                        delete.unwrap_or_else(|| Task::ready(Ok(())))
                     } else {
                         // Not sure how to disentangle edits made by the user
                         // from edits made by the AI at this point.
@@ -1022,11 +1006,7 @@ impl ActionLog {
                 task
             }
             TrackedBufferStatus::Deleted => {
-                rejected.push((
-                    Some(tracked_buffer.diff_base.to_string()),
-                    buffer.read(cx).text(),
-                    0,
-                ));
+                rejected.push((Some(tracked_buffer.diff_base.to_string()), None, 0));
                 buffer.update(cx, |buffer, cx| {
                     buffer.set_text(tracked_buffer.diff_base.to_string(), cx)
                 });
@@ -1110,7 +1090,7 @@ impl ActionLog {
                     {
                         rejected.push((
                             Some(old_text),
-                            agent_text.clone(),
+                            Some(agent_text.clone()),
                             start.to_point(buffer).row,
                         ));
                     }
@@ -1132,10 +1112,8 @@ impl ActionLog {
         if let Some(telemetry) = telemetry {
             telemetry_report_rejected_edits(&telemetry, metrics);
         }
-        if let Some(path) = path
-            && !rejected.is_empty()
-        {
-            cx.emit(ActionLogEvent::EditsRejected(
+        let rejected = path
+            .map(|path| {
                 rejected
                     .into_iter()
                     .map(|(old_text, new_text, row)| ReviewedEdit {
@@ -1144,9 +1122,18 @@ impl ActionLog {
                         new_text,
                         row,
                     })
-                    .collect(),
-            ));
-        }
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        // Report the reject only once it's on disk, where an agent may read the file.
+        let task = cx.spawn(async move |this, cx| {
+            task.await?;
+            if !rejected.is_empty() {
+                this.update(cx, |_, cx| cx.emit(ActionLogEvent::EditsRejected(rejected)))
+                    .ok();
+            }
+            Ok(())
+        });
         (task, undo_info)
     }
 
@@ -1239,7 +1226,6 @@ impl ActionLog {
         };
 
         let mut save_tasks = Vec::with_capacity(undo.buffers.len());
-        let mut restored = Vec::new();
 
         for per_buffer_undo in undo.buffers {
             // Skip if the buffer entity has been deallocated
@@ -1247,6 +1233,7 @@ impl ActionLog {
                 continue;
             };
             let path = buffer_abs_path(&self.project, &buffer, cx);
+            let mut restored = Vec::new();
 
             buffer.update(cx, |buffer, cx| {
                 let mut valid_edits = Vec::new();
@@ -1264,7 +1251,7 @@ impl ActionLog {
                                     old_text: Some(
                                         buffer.text_for_range(anchor_range.clone()).collect(),
                                     ),
-                                    new_text: text_to_restore.clone(),
+                                    new_text: Some(text_to_restore.clone()),
                                     row: 0,
                                 },
                             ));
@@ -1288,16 +1275,23 @@ impl ActionLog {
             let save = self
                 .project
                 .update(cx, |project, cx| project.save_buffer(buffer, cx));
-            save_tasks.push(save);
+            save_tasks.push(async move { save.await.log_err().map(|()| restored) });
         }
 
-        if !restored.is_empty() {
-            cx.emit(ActionLogEvent::RejectUndone(restored));
-        }
         cx.notify();
 
-        cx.background_spawn(async move {
-            futures::future::join_all(save_tasks).await;
+        // Report the undo only for files it saved, where an agent may read them.
+        cx.spawn(async move |this, cx| {
+            let restored = futures::future::join_all(save_tasks)
+                .await
+                .into_iter()
+                .flatten()
+                .flatten()
+                .collect::<Vec<_>>();
+            if !restored.is_empty() {
+                this.update(cx, |_, cx| cx.emit(ActionLogEvent::RejectUndone(restored)))
+                    .ok();
+            }
         })
     }
 
@@ -2447,6 +2441,17 @@ mod tests {
         let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
         let action_log = cx.new(|_| ActionLog::new(project.clone()));
         let events = record_events(&action_log, cx);
+        // An agent told about a reject, or its undo, may read the file right away.
+        let disk_on_event = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let fs = fs.clone();
+            let disk_on_event = disk_on_event.clone();
+            cx.subscribe(&action_log, move |_, _: &ActionLogEvent, _| {
+                let text = String::from_utf8(fs.read_file_sync(path!("/dir/file")).unwrap());
+                disk_on_event.borrow_mut().push(text.unwrap());
+            })
+            .detach();
+        });
         let file_path = project
             .read_with(cx, |project, cx| project.find_project_path("dir/file", cx))
             .unwrap();
@@ -2493,6 +2498,11 @@ mod tests {
             )]
         );
 
+        project
+            .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+            .await
+            .unwrap();
+
         action_log.update(cx, |log, cx| {
             let range_1 = buffer.read(cx).anchor_before(Point::new(0, 0))
                 ..buffer.read(cx).anchor_before(Point::new(1, 0));
@@ -2522,13 +2532,13 @@ mod tests {
                 ReviewedEdit {
                     path: path!("/dir/file").into(),
                     old_text: Some("def\n".into()),
-                    new_text: "dE\nXYZf\n".into(),
+                    new_text: Some("dE\nXYZf\n".into()),
                     row: 1,
                 },
                 ReviewedEdit {
                     path: path!("/dir/file").into(),
                     old_text: Some("mno".into()),
-                    new_text: "mnO".into(),
+                    new_text: Some("mnO".into()),
                     row: 4,
                 },
             ])]
@@ -2550,16 +2560,20 @@ mod tests {
                 ReviewedEdit {
                     path: path!("/dir/file").into(),
                     old_text: Some("def\n".into()),
-                    new_text: "dE\nXYZf\n".into(),
+                    new_text: Some("dE\nXYZf\n".into()),
                     row: 1,
                 },
                 ReviewedEdit {
                     path: path!("/dir/file").into(),
                     old_text: Some("mno".into()),
-                    new_text: "mnO".into(),
+                    new_text: Some("mnO".into()),
                     row: 5,
                 },
             ])]
+        );
+        assert_eq!(
+            *disk_on_event.borrow(),
+            vec!["abc\ndef\nghi\njkl\nmno", "abc\ndE\nXYZf\nghi\njkl\nmnO"]
         );
     }
 
@@ -2639,7 +2653,7 @@ mod tests {
             vec![ActionLogEvent::EditsRejected(vec![ReviewedEdit {
                 path: path!("/dir/file").into(),
                 old_text: Some("content".into()),
-                new_text: "".into(),
+                new_text: None,
                 row: 0,
             }])]
         );
@@ -2705,7 +2719,7 @@ mod tests {
             vec![ActionLogEvent::EditsRejected(vec![ReviewedEdit {
                 path: path!("/dir/new_file").into(),
                 old_text: None,
-                new_text: "content".into(),
+                new_text: Some("content".into()),
                 row: 0,
             }])]
         );
@@ -3440,7 +3454,7 @@ mod tests {
         let edit = ReviewedEdit {
             path: path!("/dir/file1").into(),
             old_text: Some("def\n".into()),
-            new_text: "AGENT_EDIT\n".into(),
+            new_text: Some("AGENT_EDIT\n".into()),
             row: 1,
         };
         assert_eq!(

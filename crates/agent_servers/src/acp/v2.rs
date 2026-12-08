@@ -3330,7 +3330,7 @@ mod tests {
         let edit = action_log::ReviewedEdit {
             path: "/a/file.txt".into(),
             old_text: Some("two\n".into()),
-            new_text: "TWO\n".into(),
+            new_text: Some("TWO\n".into()),
             row: 1,
         };
         for asks in [false, true] {
@@ -3358,8 +3358,12 @@ mod tests {
                 continue;
             };
             assert!(asks, "agents that don't ask aren't told");
-            rejections.edits_rejected(std::slice::from_ref(&edit)).expect("send");
-            rejections.reject_undone(std::slice::from_ref(&edit)).expect("send");
+            rejections
+                .edits_rejected(std::slice::from_ref(&edit))
+                .expect("send");
+            rejections
+                .reject_undone(std::slice::from_ref(&edit))
+                .expect("send");
             for method in ["_lathe/edits_rejected", "_lathe/reject_undone"] {
                 let notification = bounded(harness.lathe_notifications.recv(), cx)
                     .await

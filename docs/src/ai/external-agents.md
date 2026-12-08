@@ -221,10 +221,23 @@ undo that reject. Both have the same params:
 }
 ```
 
-Each edit is one rejected hunk: `oldText` is the text the file has again (`null`
-when rejecting deleted a file the agent created), `newText` is the agent's text,
-and `line` is the hunk's 0-based first line. Rejecting a thread's edits when you
-rewind it to an earlier message sends `_lathe/edits_rejected` too.
+Each edit is one hunk of the agent's:
+
+- `oldText` is the hunk's text before the agent's edit. It's `null` when the
+  agent created the file, so rejecting deleted it.
+- `newText` is the hunk's text when the user rejected it: the agent's text, plus
+  any changes the user made inside the hunk first. It's `null` when the agent
+  deleted the file, so rejecting brought it back.
+- `line` is the hunk's 0-based first line in the file after the change the
+  notification reports. The same hunk can have a different `line` in each
+  notification.
+
+After `_lathe/edits_rejected` the file on disk has `oldText`; after
+`_lathe/reject_undone` it has `newText` again. Lathe sends each notification
+only once the change is saved, and leaves out files it couldn't save.
+
+Rejecting a thread's edits when you rewind it to an earlier message sends
+`_lathe/edits_rejected` too.
 
 Edits that external agents write to disk themselves only reach review when
 `review_external_agent_edits` is on in the [agent settings](../reference/all-settings.md#agent).
