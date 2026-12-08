@@ -326,10 +326,7 @@ fn merge_request(
     })
 }
 
-fn parse_args(
-    arguments: impl IntoIterator<Item = impl Into<std::ffi::OsString> + Clone>,
-) -> Result<Args, clap::Error> {
-    let args = Args::try_parse_from(arguments)?;
+fn check_args(args: Args) -> Result<Args, clap::Error> {
     // Checked here because clap's `requires` doesn't catch the flag without
     // `--merge`.
     if args.finish_on_close && args.merge.is_empty() {
@@ -553,13 +550,13 @@ mod tests {
 
     #[test]
     fn test_finish_on_close_flag() {
-        let args =
-            parse_args(["lathe", "--finish-on-close", "--merge", "r", "l", "b", "m"]).unwrap();
+        let parse = |arguments: &[&str]| Args::try_parse_from(arguments).and_then(check_args);
+        let args = parse(&["lathe", "--finish-on-close", "--merge", "r", "l", "b", "m"]).unwrap();
         assert!(args.finish_on_close);
-        let args = parse_args(["lathe", "--merge", "r", "l", "b", "m"]).unwrap();
+        let args = parse(&["lathe", "--merge", "r", "l", "b", "m"]).unwrap();
         assert!(!args.finish_on_close);
         assert!(
-            parse_args(["lathe", "--finish-on-close", "file.txt"]).is_err(),
+            parse(&["lathe", "--finish-on-close", "file.txt"]).is_err(),
             "the flag only goes with --merge"
         );
 
@@ -773,7 +770,7 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
-    let args = parse_args(std::env::args_os()).unwrap_or_else(|error| error.exit());
+    let args = check_args(Args::parse()).unwrap_or_else(|error| error.exit());
 
     // `zed --askpass` Makes zed operate in nc/netcat mode for use with askpass
     if let Some(socket) = &args.askpass {
