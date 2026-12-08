@@ -2,7 +2,7 @@
 
 Most recent releases first. Beta releases (`-beta` suffix) ship as GitHub pre-releases and typically batch new features ahead of a stable cut.
 
-## v1.27.0 - 2026-12-07
+## v1.28.0 - 2026-12-07
 
 Everything from the 1.25, 1.26 and 1.27 betas, plus a batch that landed after 1.27.0-beta. A lot of the new stuff this time is from coledeb, Lathe's first outside contributor.
 
