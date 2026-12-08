@@ -157,8 +157,8 @@ fn node_download_refused_error(options: &NodeBinaryOptions) -> anyhow::Error {
     if options.allow_path_lookup {
         anyhow!(
             "no Node.js was found on your PATH, and `allow_binary_downloads` is `false` in \
-            settings so a managed copy was not downloaded. Install Node.js on your PATH or set \
-            `node.path`."
+            settings, so Lathe's own copy of Node.js was not downloaded or used without approval. \
+            Install Node.js on your PATH or set `node.path`."
         )
     } else {
         anyhow!(
@@ -167,6 +167,76 @@ fn node_download_refused_error(options: &NodeBinaryOptions) -> anyhow::Error {
             or change one of those settings."
         )
     }
+}
+
+/// With downloads off, a managed copy installed earlier is only trusted once the user approves
+/// it, like a language server downloaded before downloads were turned off. Returns the copy if it
+/// is valid, and whether it was approved, so a broken copy is reinstalled without asking twice.
+async fn approved_installed_copy(
+    context: &NpmContext,
+    authorize_command: &AuthorizeResourceCommand,
+) -> Result<(Option<ManagedNodeRuntime>, bool)> {
+    // Nobody can be asked, so the deferred download could only refuse.
+    if context.download_consent.is_none() {
+        return Err(node_download_refused_error(&context.options));
+    }
+    let instance = ManagedNodeRuntime {
+        installation_path: ManagedNodeRuntime::installation_path()?,
+    };
+    if !instance.is_installed().await {
+        return Ok((None, false));
+    }
+    let approved = download_allowed(
+        &context.options,
+        context.download_consent.as_ref(),
+        ManagedNodeRuntime::download_request(),
+    )
+    .await;
+    if !approved {
+        return Err(node_download_refused_error(&context.options));
+    }
+    let valid = instance.is_valid(authorize_command).await?;
+    Ok((valid.then_some(instance), true))
+}
+
+async fn ensure_node_download_allowed(
+    options: &NodeBinaryOptions,
+    consent: Option<&DownloadConsent>,
+    already_approved: bool,
+) -> Result<()> {
+    if already_approved
+        || download_allowed(options, consent, ManagedNodeRuntime::download_request()).await
+    {
+        return Ok(());
+    }
+    Err(node_download_refused_error(options))
+}
+
+async fn install_managed_runtime(
+    runtime: NodeRuntime,
+    options: NodeBinaryOptions,
+    download_consent: Option<DownloadConsent>,
+    http: Arc<dyn HttpClient>,
+    authorize_command: AuthorizeResourceCommand,
+    installed_copy_approved: bool,
+) -> Result<Npm> {
+    ensure_node_download_allowed(&options, download_consent.as_ref(), installed_copy_approved)
+        .await?;
+    let instance = ManagedNodeRuntime::install_if_needed(&http, &authorize_command).await?;
+    authorize_command(instance.version_command()).await?;
+    instance
+        .run_npm_subcommand(None, http.proxy(), "--version", &[])
+        .await?;
+    {
+        let mut state = runtime.state.lock().await;
+        state.instance = Some(Box::new(instance));
+        state.last_options = Some(options.clone());
+    }
+    Ok(Npm {
+        runtime,
+        options,
+        download_consent,
+    })
 }
 
 /// Splits an npm package spec such as `@scope/name@1.2.3` into its name and selector. Specs that
@@ -181,41 +251,126 @@ fn split_package_spec(spec: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// npm subcommands that fetch packages, including their aliases, so an alias cannot be used to
-/// skip consent.
-fn is_install_subcommand(subcommand: &str) -> bool {
-    matches!(
-        subcommand,
-        "install"
-            | "i"
-            | "in"
-            | "ins"
-            | "inst"
-            | "insta"
-            | "instal"
-            | "isnt"
-            | "isnta"
-            | "isntal"
-            | "isntall"
-            | "add"
-            | "ci"
-            | "clean-install"
-            | "ic"
-            | "install-clean"
-            | "isntall-clean"
-            | "update"
-            | "up"
-            | "upgrade"
-            | "udpate"
-            | "install-test"
-            | "it"
-            | "install-ci-test"
-            | "cit"
-            | "clean-install-test"
-            | "sit"
-            | "exec"
-            | "x"
-    )
+/// npm subcommands that fetch packages, so an alias cannot be used to skip consent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FetchingSubcommand {
+    /// Installs the packages it names, or the project's dependencies when it names none.
+    Install,
+    /// Runs a package, fetching it first when it is not installed.
+    Exec,
+    /// Runs a `create-` initializer package, fetching it first when it is not installed.
+    Init,
+}
+
+fn fetching_subcommand(subcommand: &str) -> Option<FetchingSubcommand> {
+    match subcommand {
+        "install" | "i" | "in" | "ins" | "inst" | "insta" | "instal" | "isnt" | "isnta"
+        | "isntal" | "isntall" | "add" | "ci" | "clean-install" | "ic" | "install-clean"
+        | "isntall-clean" | "update" | "up" | "upgrade" | "udpate" | "install-test" | "it"
+        | "install-ci-test" | "cit" | "clean-install-test" | "sit" => {
+            Some(FetchingSubcommand::Install)
+        }
+        "exec" | "x" => Some(FetchingSubcommand::Exec),
+        "init" | "create" | "innit" => Some(FetchingSubcommand::Init),
+        _ => None,
+    }
+}
+
+/// npm options that take a separate value, so the value is not mistaken for a package.
+const NPM_OPTIONS_WITH_VALUES: &[&str] = &[
+    "--registry",
+    "--prefix",
+    "--cache",
+    "--userconfig",
+    "--globalconfig",
+    "--workspace",
+    "-w",
+    "--tag",
+    "--omit",
+    "--include",
+    "--install-strategy",
+    "--call",
+    "-c",
+    "--loglevel",
+    "--before",
+    "--proxy",
+    "--https-proxy",
+    "--cafile",
+    "--fetch-retries",
+    "--fetch-timeout",
+    "--fetch-retry-mintimeout",
+    "--fetch-retry-maxtimeout",
+];
+
+/// Splits npm arguments into `--package` values and positional arguments, skipping other
+/// options and their values. Everything after `--` is positional.
+fn parse_npm_arguments(args: &[String]) -> (Vec<&str>, Vec<&str>) {
+    let mut package_options = Vec::new();
+    let mut positional = Vec::new();
+    let mut arguments = args.iter().map(String::as_str);
+    while let Some(argument) = arguments.next() {
+        if argument == "--" {
+            positional.extend(arguments.by_ref());
+        } else if let Some(value) = argument.strip_prefix("--package=") {
+            package_options.push(value);
+        } else if argument == "--package" || argument == "-p" {
+            package_options.extend(arguments.next());
+        } else if NPM_OPTIONS_WITH_VALUES.contains(&argument) {
+            arguments.next();
+        } else if !argument.starts_with('-') {
+            positional.push(argument);
+        }
+    }
+    (package_options, positional)
+}
+
+/// The package specs an npm command will fetch, or `None` when the subcommand fetches nothing.
+/// An empty list means it restores dependencies already declared on disk.
+fn fetched_package_specs(subcommand: &str, args: &[String]) -> Option<Vec<String>> {
+    let (package_options, positional) = parse_npm_arguments(args);
+    let specs = match fetching_subcommand(subcommand)? {
+        // `--package` is not an install option, but counting it can only ask about more.
+        FetchingSubcommand::Install => package_options
+            .into_iter()
+            .chain(positional)
+            .map(str::to_string)
+            .collect(),
+        // With `--package`, the positional command is a binary inside those packages.
+        FetchingSubcommand::Exec if !package_options.is_empty() => {
+            package_options.into_iter().map(str::to_string).collect()
+        }
+        FetchingSubcommand::Exec => positional
+            .first()
+            .map(|spec| spec.to_string())
+            .into_iter()
+            .collect(),
+        FetchingSubcommand::Init => positional
+            .first()
+            .map(|spec| initializer_package(spec))
+            .into_iter()
+            .collect(),
+    };
+    Some(specs)
+}
+
+/// The package `npm init <initializer>` fetches and runs, following npm's mapping: `foo` to
+/// `create-foo`, `@scope` to `@scope/create`, and `@scope/foo` to `@scope/create-foo`.
+fn initializer_package(spec: &str) -> String {
+    if names_own_source(spec) {
+        return spec.to_string();
+    }
+    let (name, version) = split_package_spec(spec);
+    let package = match name.strip_prefix('@') {
+        Some(scoped) => match scoped.split_once('/') {
+            Some((scope, rest)) => format!("@{scope}/create-{rest}"),
+            None => format!("@{scoped}/create"),
+        },
+        None => format!("create-{name}"),
+    };
+    match version {
+        Some(version) => format!("{package}@{version}"),
+        None => package,
+    }
 }
 
 pub struct Npm {
@@ -309,32 +464,33 @@ impl ManagedResource for Npm {
             None,
             watch::channel(Some(context.options.clone())).1,
         );
-        let instance: Option<Box<dyn NodeRuntimeTrait>> =
-            if let Some((node, npm)) = &context.options.use_paths {
-                Some(Box::new(
-                    SystemNodeRuntime::new(node.clone(), npm.clone()).await?,
-                ))
-            } else if context.options.allow_path_lookup
-                && let Ok(instance) = SystemNodeRuntime::detect().await
-            {
-                Some(Box::new(instance))
-            } else if context.options.allow_binary_download {
-                let instance = ManagedNodeRuntime {
-                    installation_path: ManagedNodeRuntime::installation_path()?,
-                };
-                if instance.is_valid(&authorize_command).await? {
-                    Some(Box::new(instance))
-                } else {
-                    None
-                }
-            } else if context.download_consent.is_none() {
-                // Nobody can be asked, so the deferred action below could only refuse.
-                return Err(node_download_refused_error(&context.options));
-            } else {
-                // Even a copy downloaded earlier is not used without consent, matching language
-                // servers: with downloads off, only binaries on PATH or configured are trusted.
-                None
+        let mut installed_copy_approved = false;
+        let instance: Option<Box<dyn NodeRuntimeTrait>> = if let Some((node, npm)) =
+            &context.options.use_paths
+        {
+            Some(Box::new(
+                SystemNodeRuntime::new(node.clone(), npm.clone()).await?,
+            ))
+        } else if context.options.allow_path_lookup
+            && let Ok(instance) = SystemNodeRuntime::detect().await
+        {
+            Some(Box::new(instance))
+        } else if context.options.allow_binary_download {
+            let instance = ManagedNodeRuntime {
+                installation_path: ManagedNodeRuntime::installation_path()?,
             };
+            if instance.is_valid(&authorize_command).await? {
+                Some(Box::new(instance))
+            } else {
+                None
+            }
+        } else {
+            // A copy downloaded earlier needs no download, so it must not depend on the
+            // store's management permission, which governs downloads and updates.
+            let (instance, approved) = approved_installed_copy(context, &authorize_command).await?;
+            installed_copy_approved = approved;
+            instance.map(|instance| Box::new(instance) as Box<dyn NodeRuntimeTrait>)
+        };
 
         if let Some(instance) = instance {
             {
@@ -358,31 +514,15 @@ impl ManagedResource for Npm {
             // checked first, and a download it forbids is refused without prompting.
             Ok(ResourceAcquisition::RequiresAction(Box::new(move || {
                 async move {
-                    let request = NodeDownloadRequest {
-                        name: "Node.js".to_string(),
-                        version: Some(ManagedNodeRuntime::VERSION.to_string()),
-                        is_npm_package: false,
-                        source: format!("https://nodejs.org/dist/{}/", ManagedNodeRuntime::VERSION),
-                    };
-                    if !download_allowed(&options, download_consent.as_ref(), request).await {
-                        return Err(node_download_refused_error(&options));
-                    }
-                    let instance =
-                        ManagedNodeRuntime::install_if_needed(&http, &authorize_command).await?;
-                    authorize_command(instance.version_command()).await?;
-                    instance
-                        .run_npm_subcommand(None, http.proxy(), "--version", &[])
-                        .await?;
-                    {
-                        let mut state = runtime.state.lock().await;
-                        state.instance = Some(Box::new(instance));
-                        state.last_options = Some(options.clone());
-                    }
-                    Ok(Self {
+                    install_managed_runtime(
                         runtime,
                         options,
                         download_consent,
-                    })
+                        http,
+                        authorize_command,
+                        installed_copy_approved,
+                    )
+                    .await
                 }
                 .boxed_local()
             })))
@@ -484,11 +624,9 @@ impl ManagedResourceCommand<Npm> for RunNpmSubcommand {
     }
 
     async fn run(self, npm: &Npm, executor: &gpui::BackgroundExecutor) -> Self::Output {
-        if is_install_subcommand(&self.subcommand) {
-            let packages = self
-                .args
+        if let Some(specs) = fetched_package_specs(&self.subcommand, &self.args) {
+            let packages = specs
                 .iter()
-                .filter(|argument| !argument.starts_with('-'))
                 .map(|spec| split_package_spec(spec))
                 .collect::<Vec<_>>();
             if !packages.is_empty() {
@@ -989,6 +1127,21 @@ impl ManagedNodeRuntime {
         let version = Self::VERSION;
         let folder_name = format!("node-{version}-{os}-{arch}");
         Ok(paths::node_dir().join(folder_name))
+    }
+
+    fn download_request() -> NodeDownloadRequest {
+        NodeDownloadRequest {
+            name: "Node.js".to_string(),
+            version: Some(Self::VERSION.to_string()),
+            is_npm_package: false,
+            source: format!("https://nodejs.org/dist/{}/", Self::VERSION),
+        }
+    }
+
+    async fn is_installed(&self) -> bool {
+        fs::metadata(self.installation_path.join(Self::NODE_PATH))
+            .await
+            .is_ok()
     }
 
     fn version_command(&self) -> ResourceCommand {
@@ -2193,6 +2346,8 @@ mod tests {
         for (subcommand, args) in [
             ("install", &["@example/agent@1.2.3", "--save-exact"][..]),
             ("i", &["left-pad@latest"][..]),
+            ("exec", &["--package=left-pad@1.3.0", "--", "left-pad"][..]),
+            ("init", &["vite@5.0.0", "my-app"][..]),
         ] {
             let error = ManagedResourceStore::execute::<Npm, _>(
                 &store,
@@ -2266,6 +2421,35 @@ mod tests {
             "a previously downloaded Node.js must not be used without consent"
         );
 
+        // Once approved, the installed copy starts even where the store forbids management,
+        // because using it downloads nothing.
+        cx.update(|cx| {
+            let requests = requests.clone();
+            cx.set_global(GlobalDownloadConsent(Arc::new(move |request| {
+                requests.lock().expect("requests lock").push(request);
+                Box::pin(async { true })
+            })));
+        });
+        let never_manage = cx.new(|_| {
+            ManagedResourceStore::new(
+                serde_json::from_value(serde_json::json!({"management": "never"}))
+                    .expect("management policy"),
+                |request, _| {
+                    assert!(
+                        !matches!(
+                            request,
+                            managed_resources::ResourcePermissionRequest::Manage { .. }
+                        ),
+                        "an installed copy must not need management permission"
+                    );
+                    gpui::Task::ready(ResourcePermission::Allowed)
+                },
+            )
+        });
+        ManagedResourceStore::acquire::<Npm>(&never_manage, "node".into(), bill.clone(), &mut app)
+            .await
+            .expect("approved installed Node.js starts without management permission");
+
         // With nobody to ask, even a bare install fetches nothing.
         configure(cx, configured_node);
         cx.update(|cx| cx.remove_global::<GlobalDownloadConsent>());
@@ -2299,11 +2483,19 @@ mod tests {
             [
                 ("@example/agent", Some("1.2.3"), true, NPM_REGISTRY_SOURCE),
                 ("left-pad", None, true, NPM_REGISTRY_SOURCE),
+                ("left-pad", Some("1.3.0"), true, NPM_REGISTRY_SOURCE),
+                ("create-vite", Some("5.0.0"), true, NPM_REGISTRY_SOURCE),
                 (
                     "@github/copilot-language-server",
                     None,
                     true,
                     NPM_REGISTRY_SOURCE
+                ),
+                (
+                    "Node.js",
+                    Some(ManagedNodeRuntime::VERSION),
+                    false,
+                    node_source.as_str()
                 ),
                 (
                     "Node.js",
@@ -2431,24 +2623,96 @@ mod tests {
     }
 
     #[test]
-    fn install_aliases_are_recognized() {
-        use super::is_install_subcommand;
+    fn fetching_subcommands_are_recognized() {
+        use super::{FetchingSubcommand, fetching_subcommand};
 
-        for subcommand in [
-            "install",
-            "i",
-            "add",
-            "ci",
-            "clean-install",
-            "update",
-            "exec",
-            "x",
-        ] {
-            assert!(is_install_subcommand(subcommand), "{subcommand}");
+        for subcommand in ["install", "i", "add", "ci", "clean-install", "update"] {
+            assert_eq!(
+                fetching_subcommand(subcommand),
+                Some(FetchingSubcommand::Install),
+                "{subcommand}"
+            );
+        }
+        for subcommand in ["exec", "x"] {
+            assert_eq!(
+                fetching_subcommand(subcommand),
+                Some(FetchingSubcommand::Exec)
+            );
+        }
+        for subcommand in ["init", "create", "innit"] {
+            assert_eq!(
+                fetching_subcommand(subcommand),
+                Some(FetchingSubcommand::Init)
+            );
         }
         for subcommand in ["run-script", "run", "view", "info", "--version", "ls"] {
-            assert!(!is_install_subcommand(subcommand), "{subcommand}");
+            assert_eq!(fetching_subcommand(subcommand), None, "{subcommand}");
         }
+    }
+
+    #[test]
+    fn fetched_packages_follow_npm_argument_rules() {
+        use super::fetched_package_specs;
+
+        let specs = |subcommand: &str, args: &[&str]| {
+            let args = args
+                .iter()
+                .map(|argument| (*argument).to_string())
+                .collect::<Vec<_>>();
+            fetched_package_specs(subcommand, &args)
+        };
+        assert_eq!(
+            specs(
+                "install",
+                &[
+                    "--save-exact",
+                    "typescript@5.4.0",
+                    "--registry",
+                    "https://registry.example",
+                    "vtsls"
+                ]
+            ),
+            Some(vec!["typescript@5.4.0".into(), "vtsls".into()])
+        );
+        assert_eq!(specs("install", &[]), Some(Vec::new()));
+
+        // `--package` names what is fetched; the command after it is a binary inside it.
+        assert_eq!(
+            specs(
+                "exec",
+                &["--package=@scope/tool@1.0.0", "--", "tool", "--flag"]
+            ),
+            Some(vec!["@scope/tool@1.0.0".into()])
+        );
+        assert_eq!(
+            specs("exec", &["--package", "first", "-p", "second", "command"]),
+            Some(vec!["first".into(), "second".into()])
+        );
+        assert_eq!(
+            specs("x", &["--yes", "--", "cowsay@1.5.0", "hello"]),
+            Some(vec!["cowsay@1.5.0".into()])
+        );
+        assert_eq!(specs("exec", &["-c", "eslint ."]), Some(Vec::new()));
+
+        // `npm init <initializer>` fetches and runs a `create-` package.
+        assert_eq!(
+            specs(
+                "init",
+                &["vite@5.0.0", "my-app", "--", "--template", "react"]
+            ),
+            Some(vec!["create-vite@5.0.0".into()])
+        );
+        assert_eq!(
+            specs("create", &["@scope"]),
+            Some(vec!["@scope/create".into()])
+        );
+        assert_eq!(
+            specs("init", &["@scope/app@2.0.0"]),
+            Some(vec!["@scope/create-app@2.0.0".into()])
+        );
+        assert_eq!(specs("init", &["-y"]), Some(Vec::new()));
+
+        assert_eq!(specs("run-script", &["compile"]), None);
     }
 
     #[test]
