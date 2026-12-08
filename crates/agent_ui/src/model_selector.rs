@@ -52,7 +52,9 @@ pub struct ModelPickerDelegate {
     filtered_entries: Vec<ModelPickerEntry>,
     models: Option<AgentModelList>,
     selected_index: usize,
-    selected_description: Option<(usize, SharedString, bool)>,
+    /// The hovered model's description, and whether it's the default model when the agent
+    /// keeps one.
+    selected_description: Option<(usize, SharedString, Option<bool>)>,
     selected_model: Option<AgentModelInfo>,
     favorites: HashSet<AgentModelId>,
     _refresh_models_task: Task<()>,
@@ -339,12 +341,9 @@ impl PickerDelegate for ModelPickerDelegate {
             }
             ModelPickerEntry::Model(model_info, is_favorite) => {
                 let is_selected = Some(model_info) == self.selected_model.as_ref();
-                let is_default = self
-                    .default_model_store
-                    .as_ref()
-                    .and_then(|(agent_server, _)| agent_server.default_model(cx))
-                    .as_ref()
-                    == Some(&model_info.id);
+                let is_default = self.default_model_store.as_ref().map(|(agent_server, _)| {
+                    agent_server.default_model(cx).as_ref() == Some(&model_info.id)
+                });
 
                 let is_favorite = *is_favorite;
                 let handle_action_click = {
@@ -412,7 +411,9 @@ impl PickerDelegate for ModelPickerDelegate {
                         v_flex()
                             .gap_1()
                             .child(Label::new(description.clone()))
-                            .child(HoldForDefault::new(is_default))
+                            .when_some(is_default, |this, is_default| {
+                                this.child(HoldForDefault::new(is_default))
+                            })
                             .into_any_element()
                     }),
                 )

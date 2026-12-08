@@ -90,6 +90,8 @@ pub struct ConfigOptionsView {
     overflow_menu: PopoverMenuHandle<ContextMenu>,
     agent_server: Rc<dyn AgentServer>,
     fs: Arc<dyn Fs>,
+    /// False when the agent picks its own defaults, so picks only apply to this session.
+    saves_defaults: bool,
     _refresh_task: Task<()>,
 }
 
@@ -98,11 +100,18 @@ impl ConfigOptionsView {
         config_options: Rc<dyn AgentSessionConfigOptions>,
         agent_server: Rc<dyn AgentServer>,
         fs: Arc<dyn Fs>,
+        saves_defaults: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (selectors, has_overflow) =
-            Self::build_selectors(&config_options, &agent_server, &fs, window, cx);
+        let (selectors, has_overflow) = Self::build_selectors(
+            &config_options,
+            &agent_server,
+            &fs,
+            saves_defaults,
+            window,
+            cx,
+        );
 
         let rx = config_options.watch(cx);
         let refresh_task = cx.spawn_in(window, async move |this, cx| {
@@ -123,6 +132,7 @@ impl ConfigOptionsView {
             overflow_menu: PopoverMenuHandle::default(),
             agent_server,
             fs,
+            saves_defaults,
             _refresh_task: refresh_task,
         }
     }
@@ -184,6 +194,7 @@ impl ConfigOptionsView {
             self.agent_server.clone(),
             option.config_id,
             self.fs.clone(),
+            self.saves_defaults,
             window,
             cx,
         );
@@ -226,6 +237,7 @@ impl ConfigOptionsView {
             config_id,
             next_value,
             self.fs.clone(),
+            self.saves_defaults,
             window,
             cx,
         )
@@ -316,6 +328,7 @@ impl ConfigOptionsView {
             &self.config_options,
             &self.agent_server,
             &self.fs,
+            self.saves_defaults,
             window,
             cx,
         );
@@ -326,6 +339,7 @@ impl ConfigOptionsView {
         config_options: &Rc<dyn AgentSessionConfigOptions>,
         agent_server: &Rc<dyn AgentServer>,
         fs: &Arc<dyn Fs>,
+        saves_defaults: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Vec<Entity<ConfigOptionSelector>>, bool) {
@@ -340,7 +354,15 @@ impl ConfigOptionsView {
                 let agent_server = agent_server.clone();
                 let fs = fs.clone();
                 cx.new(|cx| {
-                    ConfigOptionSelector::new(config_options, option, agent_server, fs, window, cx)
+                    ConfigOptionSelector::new(
+                        config_options,
+                        option,
+                        agent_server,
+                        fs,
+                        saves_defaults,
+                        window,
+                        cx,
+                    )
                 })
             })
             .collect();
@@ -365,6 +387,7 @@ impl ConfigOptionsView {
                 let config_options = self.config_options.clone();
                 let agent_server = self.agent_server.clone();
                 let fs = self.fs.clone();
+                let saves_defaults = self.saves_defaults;
                 let config_id = option.config_id.clone();
 
                 match &option.kind {
@@ -377,6 +400,7 @@ impl ConfigOptionsView {
                                     agent_server.clone(),
                                     config_id.clone(),
                                     fs.clone(),
+                                    saves_defaults,
                                     window,
                                     cx,
                                 );
@@ -408,6 +432,7 @@ impl ConfigOptionsView {
                                 &option,
                                 agent_server.clone(),
                                 fs.clone(),
+                                saves_defaults,
                                 true,
                                 window,
                                 cx,
@@ -476,6 +501,7 @@ struct ConfigOptionSelector {
     is_response_control: bool,
     agent_server: Rc<dyn AgentServer>,
     fs: Arc<dyn Fs>,
+    saves_defaults: bool,
     picker_handle: Option<PopoverMenuHandle<Picker<ConfigOptionPickerDelegate>>>,
     picker: Option<Entity<Picker<ConfigOptionPickerDelegate>>>,
 }
@@ -486,6 +512,7 @@ impl ConfigOptionSelector {
         option: acp::SessionConfigOption,
         agent_server: Rc<dyn AgentServer>,
         fs: Arc<dyn Fs>,
+        saves_defaults: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -505,6 +532,7 @@ impl ConfigOptionSelector {
                     &option,
                     agent_server.clone(),
                     fs.clone(),
+                    saves_defaults,
                     false,
                     window,
                     cx,
@@ -520,6 +548,7 @@ impl ConfigOptionSelector {
             is_response_control,
             agent_server,
             fs,
+            saves_defaults,
             picker_handle,
             picker,
         }
@@ -748,6 +777,7 @@ impl Render for ConfigOptionSelector {
                         this.agent_server.clone(),
                         this.config_id.clone(),
                         this.fs.clone(),
+                        this.saves_defaults,
                         window,
                         cx,
                     );
@@ -773,6 +803,7 @@ fn build_config_option_picker(
     option: &acp::SessionConfigOption,
     agent_server: Rc<dyn AgentServer>,
     fs: Arc<dyn Fs>,
+    saves_defaults: bool,
     embedded: bool,
     window: &mut Window,
     cx: &mut App,
@@ -784,6 +815,7 @@ fn build_config_option_picker(
             option.config_id.clone(),
             agent_server,
             fs,
+            saves_defaults,
             window,
             cx,
         );
@@ -825,6 +857,7 @@ struct ConfigOptionPickerDelegate {
     config_id: acp::SessionConfigId,
     agent_server: Rc<dyn AgentServer>,
     fs: Arc<dyn Fs>,
+    saves_defaults: bool,
     filtered_entries: Vec<ConfigOptionPickerEntry>,
     all_options: Vec<ConfigOptionValue>,
     option_description: Option<SharedString>,
@@ -840,6 +873,7 @@ impl ConfigOptionPickerDelegate {
         config_id: acp::SessionConfigId,
         agent_server: Rc<dyn AgentServer>,
         fs: Arc<dyn Fs>,
+        saves_defaults: bool,
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Self {
@@ -876,6 +910,7 @@ impl ConfigOptionPickerDelegate {
             config_id,
             agent_server,
             fs,
+            saves_defaults,
             filtered_entries,
             all_options,
             option_description: None,
@@ -1013,6 +1048,7 @@ impl PickerDelegate for ConfigOptionPickerDelegate {
                 self.config_id.clone(),
                 acp::SessionConfigOptionValue::id(option.value.clone()),
                 self.fs.clone(),
+                self.saves_defaults,
                 window,
                 cx,
             )
@@ -1207,6 +1243,7 @@ fn set_config_option_and_default(
     config_id: acp::SessionConfigId,
     value: acp::SessionConfigOptionValue,
     fs: Arc<dyn Fs>,
+    saves_defaults: bool,
     window: &Window,
     cx: &mut App,
 ) -> Task<anyhow::Result<()>> {
@@ -1230,6 +1267,9 @@ fn set_config_option_and_default(
                 return Err(error);
             }
         };
+        if !saves_defaults {
+            return Ok(());
+        }
         // Saving the request would make rejected or normalized choices future defaults.
         if let Some(value) = options
             .iter()
@@ -1249,6 +1289,7 @@ fn toggle_boolean_config_option(
     agent_server: Rc<dyn AgentServer>,
     config_id: acp::SessionConfigId,
     fs: Arc<dyn Fs>,
+    saves_defaults: bool,
     window: &Window,
     cx: &mut App,
 ) {
@@ -1269,6 +1310,7 @@ fn toggle_boolean_config_option(
         config_id,
         acp::SessionConfigOptionValue::boolean(!boolean.current_value),
         fs,
+        saves_defaults,
         window,
         cx,
     )
@@ -1459,8 +1501,9 @@ mod tests {
         let (composer, cx) = cx.add_window_view({
             let config_options = config_options.clone();
             move |window, cx| {
-                let options = cx
-                    .new(|cx| ConfigOptionsView::new(config_options, agent_server, fs, window, cx));
+                let options = cx.new(|cx| {
+                    ConfigOptionsView::new(config_options, agent_server, fs, true, window, cx)
+                });
                 cx.observe(&options, |_, _, cx| cx.notify()).detach();
                 TestConfigComposer { options }
             }
@@ -1524,7 +1567,9 @@ mod tests {
         let (view, cx) = cx.add_window_view({
             let config_options = config_options.clone();
             let agent_server = agent_server.clone();
-            move |window, cx| ConfigOptionsView::new(config_options, agent_server, fs, window, cx)
+            move |window, cx| {
+                ConfigOptionsView::new(config_options, agent_server, fs, true, window, cx)
+            }
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("ICON-Filter").is_none());
@@ -1767,6 +1812,7 @@ mod tests {
                         config_options.clone(),
                         agent_server.clone(),
                         fs,
+                        true,
                         window,
                         cx,
                     )
@@ -1861,7 +1907,14 @@ mod tests {
 
         cx.update(|window, cx| {
             let view = cx.new(|cx| {
-                ConfigOptionsView::new(config_options.clone(), agent_server.clone(), fs, window, cx)
+                ConfigOptionsView::new(
+                    config_options.clone(),
+                    agent_server.clone(),
+                    fs,
+                    true,
+                    window,
+                    cx,
+                )
             });
 
             assert!(view.update(cx, |view, cx| {
@@ -1892,6 +1945,66 @@ mod tests {
     }
 
     #[gpui::test]
+    fn picks_save_no_defaults_for_agents_that_pick_their_own(cx: &mut TestAppContext) {
+        cx.update(init_test_ui);
+        let agent_server = Rc::new(TestAgentServer::default());
+        let config_options = Rc::new(TestSessionConfigOptions::new(vec![
+            acp::SessionConfigOption::select(
+                "mode",
+                "Mode",
+                "auto",
+                vec![
+                    acp::SessionConfigSelectOption::new("auto", "Auto"),
+                    acp::SessionConfigSelectOption::new("manual", "Manual"),
+                ],
+            )
+            .category(acp::SessionConfigOptionCategory::Mode),
+            acp::SessionConfigOption::boolean("fast", "Fast", false)
+                .category(acp::SessionConfigOptionCategory::Speed),
+        ]));
+        let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
+        let cx = cx.add_empty_window();
+
+        cx.update(|window, cx| {
+            let view = cx.new(|cx| {
+                ConfigOptionsView::new(
+                    config_options.clone(),
+                    agent_server.clone(),
+                    fs,
+                    false,
+                    window,
+                    cx,
+                )
+            });
+            view.update(cx, |view, cx| {
+                assert!(view.cycle_category_option(
+                    acp::SessionConfigOptionCategory::Mode,
+                    false,
+                    window,
+                    cx,
+                ));
+                view.toggle_fast_mode(window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            config_options.set_values.borrow().as_slice(),
+            &[
+                (
+                    "mode".to_string(),
+                    acp::SessionConfigOptionValue::id("manual")
+                ),
+                (
+                    "fast".to_string(),
+                    acp::SessionConfigOptionValue::boolean(true)
+                ),
+            ]
+        );
+        assert!(agent_server.saved_defaults.lock().is_empty());
+    }
+
+    #[gpui::test]
     fn cycling_category_falls_back_to_boolean_if_it_has_no_selector(cx: &mut TestAppContext) {
         let agent_server = Rc::new(TestAgentServer::default());
         let config_options = Rc::new(TestSessionConfigOptions::new(vec![
@@ -1903,7 +2016,14 @@ mod tests {
 
         cx.update(|window, cx| {
             let view = cx.new(|cx| {
-                ConfigOptionsView::new(config_options.clone(), agent_server.clone(), fs, window, cx)
+                ConfigOptionsView::new(
+                    config_options.clone(),
+                    agent_server.clone(),
+                    fs,
+                    true,
+                    window,
+                    cx,
+                )
             });
 
             assert!(view.update(cx, |view, cx| {
@@ -1954,7 +2074,14 @@ mod tests {
 
         cx.update(|window, cx| {
             let view = cx.new(|cx| {
-                ConfigOptionsView::new(config_options.clone(), agent_server.clone(), fs, window, cx)
+                ConfigOptionsView::new(
+                    config_options.clone(),
+                    agent_server.clone(),
+                    fs,
+                    true,
+                    window,
+                    cx,
+                )
             });
             view.update(cx, |view, cx| view.toggle_fast_mode(window, cx));
         });
@@ -1989,7 +2116,9 @@ mod tests {
             move |window, cx| {
                 let config_options: Rc<dyn AgentSessionConfigOptions> = config_options;
                 let agent_server: Rc<dyn AgentServer> = agent_server;
-                cx.new(|cx| ConfigOptionsView::new(config_options, agent_server, fs, window, cx))
+                cx.new(|cx| {
+                    ConfigOptionsView::new(config_options, agent_server, fs, true, window, cx)
+                })
             }
         });
 
@@ -2025,7 +2154,7 @@ mod tests {
         let view = cx.update(|window, cx| {
             let config_options: Rc<dyn AgentSessionConfigOptions> = config_options.clone();
             let agent_server: Rc<dyn AgentServer> = agent_server.clone();
-            cx.new(|cx| ConfigOptionsView::new(config_options, agent_server, fs, window, cx))
+            cx.new(|cx| ConfigOptionsView::new(config_options, agent_server, fs, true, window, cx))
         });
         cx.update(|window, cx| {
             view.update(cx, |view, cx| {
@@ -2116,6 +2245,7 @@ mod tests {
                     config_options.clone(),
                     agent_server.clone(),
                     fs.clone(),
+                    true,
                     window,
                     cx,
                 )
@@ -2147,6 +2277,7 @@ mod tests {
                     "fast".into(),
                     acp::SessionConfigOptionValue::boolean(false),
                     fs,
+                    true,
                     window,
                     cx,
                 )

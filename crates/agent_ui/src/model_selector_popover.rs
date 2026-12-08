@@ -17,8 +17,7 @@ pub struct ModelSelectorPopover {
 impl ModelSelectorPopover {
     pub(crate) fn new(
         selector: Rc<dyn AgentModelSelector>,
-        agent_server: Rc<dyn agent_servers::AgentServer>,
-        fs: Arc<dyn Fs>,
+        default_model_store: Option<(Rc<dyn agent_servers::AgentServer>, Arc<dyn Fs>)>,
         menu_handle: PopoverMenuHandle<ModelSelector>,
         focus_handle: FocusHandle,
         window: &mut Window,
@@ -28,7 +27,7 @@ impl ModelSelectorPopover {
             selector: cx.new(move |cx| {
                 acp_model_selector(
                     selector,
-                    Some((agent_server, fs)),
+                    default_model_store,
                     focus_handle.clone(),
                     window,
                     cx,

@@ -199,9 +199,13 @@ it returns from `initialize`:
 }
 ```
 
-| Key                     | What Lathe does                                                                                                      |
-| ----------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `lathe/edit_rejections` | Tells the agent which of its edits the user rejected in review, so it doesn't build on code that is no longer there. |
+Over the ACP v2 beta, `initialize` returns them in `capabilities` instead of
+`agentCapabilities`, so the same `_meta` goes there.
+
+| Key                         | What Lathe does                                                                                                                             |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lathe/edit_rejections`     | Tells the agent which of its edits the user rejected in review, so it doesn't build on code that is no longer there.                        |
+| `lathe/skip_saved_defaults` | Starts new sessions with the agent's own mode and options. The user's picks apply only to the current session and aren't saved as defaults. |
 
 With `lathe/edit_rejections`, Lathe sends a `_lathe/edits_rejected` notification
 whenever the user rejects the agent's edits, and `_lathe/reject_undone` when they
@@ -243,6 +247,12 @@ Rejecting a thread's edits when you rewind it to an earlier message sends
 
 Edits that external agents write to disk themselves only reach review when
 `review_external_agent_edits` is on in the [agent settings](../reference/all-settings.md#agent).
+
+With `lathe/skip_saved_defaults`, Lathe starts new sessions on the agent's own
+defaults instead of applying the mode and options the user last picked
+(`default_mode` and `default_config_options` in its `agent_servers` settings). It's
+meant for agents that choose their own defaults, for example per project. Lathe
+then ignores those settings for that agent, including ones the user wrote by hand.
 
 ## Extension-Provided Agents {#extension-agents}
 

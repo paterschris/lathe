@@ -869,6 +869,9 @@ impl AcpV2Connection {
     }
 
     fn initial_config_options(&self, cx: &App) -> Vec<acp::InitialSessionConfigOption> {
+        if self.skips_saved_defaults() {
+            return Vec::new();
+        }
         let Some(settings_store) = cx.try_global::<SettingsStore>() else {
             return Vec::new();
         };
@@ -901,6 +904,9 @@ impl AcpV2Connection {
         thread: &Entity<AcpThread>,
         cx: &mut AsyncApp,
     ) -> Result<()> {
+        if self.skips_saved_defaults() {
+            return Ok(());
+        }
         let config_options = cx
             .update(|cx| self.session_config_options(thread.read(cx).session_id(), cx))
             .context("New session was released before applying defaults")?;
@@ -1848,6 +1854,10 @@ impl AgentConnection for AcpV2Connection {
             session_id.clone(),
             move |message| connection.send_notification(message),
         )) as _)
+    }
+
+    fn skips_saved_defaults(&self) -> bool {
+        self.asks_for_lathe_extension(super::v1::SKIP_SAVED_DEFAULTS_META_KEY)
     }
 
     fn session_config_options(
@@ -3452,6 +3462,47 @@ mod tests {
         assert!(
             harness.config_requests.is_empty(),
             "defaults the agent applied are not sent again"
+        );
+
+        let harness = SessionHarness::new(
+            acp::AgentCapabilities::new()
+                .session(
+                    acp::SessionCapabilities::new().options(acp::SessionOptionsCapabilities::new()),
+                )
+                .meta(acp::Meta::from_iter([(
+                    super::super::v1::SKIP_SAVED_DEFAULTS_META_KEY.into(),
+                    true.into(),
+                )])),
+            vec![],
+            vec![],
+            cx,
+        )
+        .await;
+        set_beta_with_defaults(true, cx);
+        let mut creation = harness.create(cx);
+        let (request, _) = harness.new_request(&mut creation, cx).await;
+        assert!(
+            request.config_options.is_empty(),
+            "an agent that skips saved defaults gets none"
+        );
+        harness
+            .new_responses
+            .try_send(Ok(initial_response().config_options(vec![
+                acp::SessionConfigOption::select(
+                    "model",
+                    "Model",
+                    "small",
+                    vec![
+                        acp::SessionConfigSelectOption::new("small", "Small"),
+                        acp::SessionConfigSelectOption::new("large", "Large"),
+                    ],
+                ),
+            ])))
+            .expect("new response");
+        bounded(creation, cx).await.expect("initialized");
+        assert!(
+            harness.config_requests.is_empty(),
+            "nor are they applied after creation"
         );
     }
 

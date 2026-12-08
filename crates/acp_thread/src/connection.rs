@@ -329,6 +329,12 @@ pub trait AgentConnection {
         None
     }
 
+    /// Whether the agent picks its own session defaults, so the mode and options the user
+    /// picks shouldn't be saved as defaults for new sessions.
+    fn skips_saved_defaults(&self) -> bool {
+        false
+    }
+
     /// Returns the title the agent persisted, since it may normalize the supplied title.
     fn set_title(
         &self,
