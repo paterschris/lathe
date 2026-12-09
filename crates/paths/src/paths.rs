@@ -370,12 +370,16 @@ const UNSUFFIXED_LOG_FILE_CHANNEL: &str = "stable";
 /// Panics if the log file names were already fixed for another channel, by an
 /// earlier call or by a log file path lookup made before any call.
 pub fn set_log_file_channel(channel: &str) {
+    fix_log_file_channel(&LOG_FILE_CHANNEL, channel);
+}
+
+fn fix_log_file_channel(channel_lock: &OnceLock<String>, channel: &str) {
     let sanitized = sanitize_path_component(channel);
     // `set` and the lookup's `get_or_init` race on the same `OnceLock`, so a
     // lookup on another thread either sees this channel or makes `set` fail
     // here; it can never cache a name that disagrees with later lookups.
-    if let Err(sanitized) = LOG_FILE_CHANNEL.set(sanitized) {
-        let current = LOG_FILE_CHANNEL.get().map_or("", String::as_str);
+    if let Err(sanitized) = channel_lock.set(sanitized) {
+        let current = channel_lock.get().map_or("", String::as_str);
         if current != sanitized {
             panic!(
                 "set_log_file_channel({sanitized:?}) called after the log file names were \
@@ -387,7 +391,11 @@ pub fn set_log_file_channel(channel: &str) {
 
 /// `stem` with the channel suffix from [`set_log_file_channel`], if any.
 fn log_file_stem(stem: &str) -> String {
-    log_file_stem_for_channel(stem, LOG_FILE_CHANNEL.get_or_init(String::new))
+    log_file_stem_with_lock(&LOG_FILE_CHANNEL, stem)
+}
+
+fn log_file_stem_with_lock(channel_lock: &OnceLock<String>, stem: &str) -> String {
+    log_file_stem_for_channel(stem, channel_lock.get_or_init(String::new))
 }
 
 fn log_file_stem_for_channel(stem: &str, channel: &str) -> String {
@@ -784,6 +792,66 @@ mod tests {
             log_file_stem_for_channel("telemetry", "nightly"),
             "telemetry-nightly"
         );
+    }
+
+    #[test]
+    fn test_log_file_channel_set_before_lookup_suffixes_every_log_file() {
+        let channel_lock = OnceLock::new();
+        fix_log_file_channel(&channel_lock, "beta");
+        assert_eq!(
+            log_file_stem_with_lock(&channel_lock, APP_NAME),
+            "Lathe-beta"
+        );
+        assert_eq!(
+            log_file_stem_with_lock(&channel_lock, "telemetry"),
+            "telemetry-beta"
+        );
+
+        let stable_lock = OnceLock::new();
+        fix_log_file_channel(&stable_lock, "stable");
+        assert_eq!(log_file_stem_with_lock(&stable_lock, APP_NAME), "Lathe");
+        assert_eq!(
+            log_file_stem_with_lock(&stable_lock, "telemetry"),
+            "telemetry"
+        );
+    }
+
+    #[test]
+    fn test_log_file_channel_is_sanitized() {
+        let channel_lock = OnceLock::new();
+        fix_log_file_channel(&channel_lock, "../beta");
+        assert_eq!(
+            log_file_stem_with_lock(&channel_lock, APP_NAME),
+            "Lathe----beta"
+        );
+    }
+
+    #[test]
+    fn test_setting_the_same_log_file_channel_again_is_allowed() {
+        let channel_lock = OnceLock::new();
+        fix_log_file_channel(&channel_lock, "beta");
+        log_file_stem_with_lock(&channel_lock, APP_NAME);
+        fix_log_file_channel(&channel_lock, "beta");
+        assert_eq!(
+            log_file_stem_with_lock(&channel_lock, APP_NAME),
+            "Lathe-beta"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "fixed for channel \"\"")]
+    fn test_setting_log_file_channel_after_a_lookup_panics() {
+        let channel_lock = OnceLock::new();
+        assert_eq!(log_file_stem_with_lock(&channel_lock, APP_NAME), "Lathe");
+        fix_log_file_channel(&channel_lock, "beta");
+    }
+
+    #[test]
+    #[should_panic(expected = "fixed for channel \"beta\"")]
+    fn test_changing_log_file_channel_panics() {
+        let channel_lock = OnceLock::new();
+        fix_log_file_channel(&channel_lock, "beta");
+        fix_log_file_channel(&channel_lock, "nightly");
     }
 
     #[test]
