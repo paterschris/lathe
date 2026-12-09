@@ -4458,6 +4458,53 @@ impl Workspace {
                 }
             }
 
+            let confirmations = this.read_with(cx, |workspace, cx| {
+                let mut confirmations = Vec::new();
+                for pane in &workspace.panes {
+                    for item in pane.read(cx).items() {
+                        if let Some(confirmation) = item.window_close_confirmation(cx) {
+                            confirmations.push((pane.clone(), item.boxed_clone(), confirmation));
+                        }
+                    }
+                }
+                confirmations
+            })?;
+            // In a window with several workspaces, show the one the prompts
+            // are about.
+            let is_shown = cx.update(|window, cx| {
+                window
+                    .root::<MultiWorkspace>()
+                    .flatten()
+                    .is_none_or(|multi_workspace| {
+                        multi_workspace.read(cx).workspace().entity_id() == this.entity_id()
+                    })
+            })?;
+            if !is_shown && !confirmations.is_empty() {
+                this.update(cx, |_, cx| cx.emit(Event::Activate))?;
+            }
+            for (pane, item, confirmation) in confirmations {
+                // With several windows asking on quit, showing the item makes
+                // clear which one the prompt is about.
+                let answer = pane.update_in(cx, |pane, window, cx| {
+                    // It may have closed while an earlier prompt was open.
+                    let index = pane.index_for_item(item.as_ref())?;
+                    pane.activate_item(index, true, true, window, cx);
+                    Some(window.prompt(
+                        PromptLevel::Warning,
+                        confirmation.message,
+                        Some(confirmation.detail),
+                        &[confirmation.confirm_label, "Cancel"],
+                        cx,
+                    ))
+                })?;
+                let Some(answer) = answer else {
+                    continue;
+                };
+                if answer.await != Ok(0) {
+                    return anyhow::Ok(false);
+                }
+            }
+
             // Hot-exit silently writes dirty buffers to the DB; only allow it
             // if the workspace will be reachable again, either via session
             // restore or by reopening its folder paths. Otherwise prompt, so

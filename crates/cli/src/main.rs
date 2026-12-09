@@ -24,6 +24,7 @@ use std::{
     process::ExitStatus,
     sync::Arc,
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 use tempfile::{NamedTempFile, TempDir};
 use util::paths::{PathWithPosition, parse_path_with_position};
@@ -178,6 +179,12 @@ struct Args {
         verbatim_doc_comment
     )]
     merge: Vec<String>,
+    /// With `--merge`, closing the merge editor's tab or window finishes the
+    /// merge when nothing is left to resolve, saving the result like Done.
+    /// With conflicts left, it leaves the file unresolved, asking first if
+    /// that would discard changes.
+    #[arg(long)]
+    finish_on_close: bool,
     /// Generate shell completions for Zed
     #[arg(long, value_names = ["SHELL"])]
     completions: Option<Shell>,
@@ -275,6 +282,7 @@ fn resolve_repository(repository: &str) -> Result<Option<PathBuf>> {
 /// made absolute here because the app's working directory isn't the CLI's.
 fn merge_request(
     arguments: &[String],
+    finish_on_close: bool,
     open_behavior: cli::OpenBehavior,
     env: Option<collections::HashMap<String, String>>,
 ) -> Result<CliRequest> {
@@ -312,9 +320,22 @@ fn merge_request(
         local,
         base,
         merged,
+        finish_on_close,
         open_behavior,
         env,
     })
+}
+
+fn check_args(args: Args) -> Result<Args, clap::Error> {
+    // Checked here because clap's `requires` doesn't catch the flag without
+    // `--merge`.
+    if args.finish_on_close && args.merge.is_empty() {
+        return Err(Args::command().error(
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "--finish-on-close only works with --merge",
+        ));
+    }
+    Ok(args)
 }
 
 /// Returns whether a `--diff` argument refers to an existing path, allowing a
@@ -502,7 +523,7 @@ mod tests {
             base,
             merged,
             ..
-        } = merge_request(&arguments, cli::OpenBehavior::Default, None).unwrap()
+        } = merge_request(&arguments, false, cli::OpenBehavior::Default, None).unwrap()
         else {
             panic!("expected a merge request");
         };
@@ -514,17 +535,50 @@ mod tests {
         // Git passes a BASE path even when there's no common ancestor.
         let no_base = [path("remote"), path("local"), path("missing"), path("merged")];
         let CliRequest::Merge { base, .. } =
-            merge_request(&no_base, cli::OpenBehavior::Default, None).unwrap()
+            merge_request(&no_base, false, cli::OpenBehavior::Default, None).unwrap()
         else {
             panic!("expected a merge request");
         };
         assert_eq!(base, None);
 
         let missing_merged = [path("remote"), path("local"), path("base"), path("missing")];
-        let error = merge_request(&missing_merged, cli::OpenBehavior::Default, None)
+        let error = merge_request(&missing_merged, false, cli::OpenBehavior::Default, None)
             .unwrap_err()
             .to_string();
         assert!(error.contains("MERGED"), "{error}");
+    }
+
+    #[test]
+    fn test_finish_on_close_flag() {
+        let parse = |arguments: &[&str]| Args::try_parse_from(arguments).and_then(check_args);
+        let args = parse(&["lathe", "--finish-on-close", "--merge", "r", "l", "b", "m"]).unwrap();
+        assert!(args.finish_on_close);
+        let args = parse(&["lathe", "--merge", "r", "l", "b", "m"]).unwrap();
+        assert!(!args.finish_on_close);
+        assert!(
+            parse(&["lathe", "--finish-on-close", "file.txt"]).is_err(),
+            "the flag only goes with --merge"
+        );
+
+        // A request from a CLI that predates the flag leaves it off.
+        let request: CliRequest = serde_json::from_value(json!({
+            "Merge": {
+                "remote": "r",
+                "local": "l",
+                "base": null,
+                "merged": "m",
+                "open_behavior": "default",
+                "env": null,
+            }
+        }))
+        .unwrap();
+        let CliRequest::Merge {
+            finish_on_close, ..
+        } = request
+        else {
+            panic!("expected a merge request");
+        };
+        assert!(!finish_on_close);
     }
 
     fn cwd() -> PathBuf {
@@ -716,7 +770,7 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
-    let args = Args::parse();
+    let args = check_args(Args::parse()).unwrap_or_else(|error| error.exit());
 
     // `zed --askpass` Makes zed operate in nc/netcat mode for use with askpass
     if let Some(socket) = &args.askpass {
@@ -858,9 +912,15 @@ fn run() -> Result<()> {
     } else if args.merge.is_empty() {
         None
     } else {
-        Some(merge_request(&args.merge, open_behavior, env.clone())?)
+        Some(merge_request(
+            &args.merge,
+            args.finish_on_close,
+            open_behavior,
+            env.clone(),
+        )?)
     };
 
+    let waits_for_merge = !args.merge.is_empty();
     let exit_status = Arc::new(Mutex::new(None));
     let mut paths = vec![];
     let mut urls = vec![];
@@ -1017,6 +1077,13 @@ fn run() -> Result<()> {
 
     if args.foreground {
         app.run_foreground(url, user_data_dir.as_deref())?;
+        // The thread receiving the exit status may still be reading it. It
+        // isn't joined outright, since it never returns if Lathe exited
+        // before connecting.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !sender.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
     } else {
         app.launch(url, user_data_dir.as_deref())?;
         sender.join().unwrap()?;
@@ -1030,6 +1097,12 @@ fn run() -> Result<()> {
 
     if let Some(exit_status) = exit_status.lock().take() {
         std::process::exit(exit_status);
+    }
+    // Lathe quit or crashed before saying how the merge ended. Succeeding here
+    // would tell git the file is resolved.
+    if waits_for_merge {
+        eprintln!("Lathe quit before the merge was finished, so the file was left unresolved");
+        std::process::exit(1);
     }
     Ok(())
 }
