@@ -5530,12 +5530,17 @@ async fn test_lathe_extension_v0_2_diagnostics(cx: &mut TestAppContext) {
             .map(|name| name.to_string())
             .collect::<std::collections::BTreeSet<_>>()
     };
-    let paused = store
+    let is_paused = |cx: &mut TestAppContext| {
+        store.read_with(cx, |store, _| {
+            store.are_lathe_events_paused("test-lathe-extension-v2")
+        })
+    };
+    store
         .update(cx, |store, cx| {
             store.dispatch_lathe_diagnostics_changed(servers(&["codacy"]), cx)
         })
         .await;
-    assert!(paused.is_empty());
+    assert!(!is_paused(cx));
     let view_texts = || {
         let views = ui.views.lock();
         let view = views
@@ -5633,8 +5638,9 @@ async fn test_lathe_extension_v0_2_diagnostics(cx: &mut TestAppContext) {
     cx.executor().advance_clock(crate::LATHE_EVENT_TIMEOUT * 3);
     release_command.send(()).ok();
     slow_command.await.expect("the slow command finishes");
-    assert!(first_change.await.is_empty());
-    assert!(merged_change.await.is_empty());
+    first_change.await;
+    merged_change.await;
+    assert!(!is_paused(cx));
     assert!(
         is_same(instance(cx), &instance_before),
         "waiting behind the command didn't time the extension out"
@@ -5659,8 +5665,9 @@ async fn test_lathe_extension_v0_2_diagnostics(cx: &mut TestAppContext) {
         store.dispatch_lathe_diagnostics_changed(servers(&["codacy"]), cx)
     });
     cx.executor().advance_clock(crate::LATHE_EVENT_TIMEOUT);
-    assert!(hung.await.is_empty(), "one timeout doesn't pause events");
-    assert!(merged.await.is_empty());
+    hung.await;
+    merged.await;
+    assert!(!is_paused(cx), "one timeout doesn't pause events");
     for _ in 0..20 {
         store.read_with(cx, |store, _| store.wasm_host.increment_epoch_for_test());
         std::thread::sleep(Duration::from_millis(5));
@@ -5682,10 +5689,10 @@ async fn test_lathe_extension_v0_2_diagnostics(cx: &mut TestAppContext) {
         "the extension was reloaded"
     );
     ui.views.lock().clear();
-    let paused = store
+    store
         .update(cx, |store, cx| store.redeliver_lathe_diagnostics(cx))
         .await;
-    assert!(paused.is_empty());
+    assert!(!is_paused(cx));
     assert!(!store.read_with(cx, |store, _| store.has_lathe_diagnostics_to_redeliver()));
     assert_eq!(
         view_texts(),
@@ -5711,6 +5718,71 @@ async fn test_lathe_extension_v0_2_diagnostics(cx: &mut TestAppContext) {
     assert!(
         format!("{error:#}").contains("diagnostics:read"),
         "{error:#}"
+    );
+}
+
+/// Extensions built with `lathe_extension_api` 0.2.0-alpha.1 don't export
+/// `diagnostics-handler`. They must keep loading and working, and never be
+/// sent diagnostics changes, even with `diagnostics:read` granted.
+#[gpui::test]
+async fn test_lathe_extension_v0_2_alpha1_still_loads(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.executor().allow_parking();
+    let (store, _extensions_dir) =
+        install_lathe_test_extension("test-lathe-extension-v2-alpha1", cx).await;
+    let ui = Arc::new(FakeLatheUi::default());
+    store.read_with(cx, |store, _| store.wasm_host.set_lathe_ui(ui.clone()));
+
+    let loaded = |cx: &mut TestAppContext| {
+        store.read_with(cx, |store, _| {
+            store
+                .wasm_extensions
+                .iter()
+                .find(|(manifest, _)| manifest.id.as_ref() == "test-lathe-extension-v2-alpha1")
+                .map(|(_, extension)| {
+                    (
+                        extension.lathe_commands.clone(),
+                        extension.lathe_listens_for_diagnostics,
+                        extension
+                            .lathe_capabilities
+                            .contains(&crate::wasm_host::lathe::LatheCapability::DiagnosticsRead),
+                    )
+                })
+                .expect("the alpha.1 extension loads")
+        })
+    };
+    let (commands, listens, can_read) = loaded(cx);
+    assert!(can_read, "dev extensions get what they declare");
+    assert!(!listens, "alpha.1 has no diagnostics handler");
+    assert!(!store.read_with(cx, |store, _| store.wants_lathe_diagnostics()));
+
+    store
+        .update(cx, |store, cx| {
+            store.dispatch_lathe_diagnostics_changed(
+                std::iter::once("codacy".to_string()).collect(),
+                cx,
+            )
+        })
+        .await;
+    assert!(
+        Arc::ptr_eq(&loaded(cx).0, &commands),
+        "a diagnostics change neither reaches nor reloads it"
+    );
+
+    store
+        .update(cx, |store, cx| {
+            store.run_lathe_command(
+                "test-lathe-extension-v2-alpha1",
+                "say-hello".into(),
+                None,
+                cx,
+            )
+        })
+        .await
+        .expect("running an alpha.1 command");
+    assert_eq!(
+        ui.status_text("test-lathe-extension-v2-alpha1"),
+        Some(("hello from alpha.1".to_string(), None))
     );
 }
 

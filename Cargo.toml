@@ -280,6 +280,7 @@ members = [
     "extensions/test-extension",
     "extensions/test-lathe-extension",
     "extensions/test-lathe-extension-v2",
+    "extensions/test-lathe-extension-v2-alpha1",
 
     #
     # Tooling

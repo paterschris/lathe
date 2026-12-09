@@ -1,7 +1,9 @@
 //! Diagnostics for the Lathe extension API: reading what language servers
 //! reported, and telling extensions when it changes.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -42,12 +44,9 @@ pub fn init(cx: &mut App) {
             if !store.read(cx).has_lathe_diagnostics_to_redeliver() {
                 return;
             }
-            let task = store.update(cx, |store, cx| store.redeliver_lathe_diagnostics(cx));
-            cx.spawn(async move |cx| {
-                let paused = task.await;
-                cx.update(|cx| crate::lathe_ui::show_paused_extensions(paused, cx));
-            })
-            .detach();
+            store
+                .update(cx, |store, cx| store.redeliver_lathe_diagnostics(cx))
+                .detach();
         })
         .detach();
     }
@@ -63,25 +62,42 @@ pub fn init(cx: &mut App) {
         // A stopping server's status is gone by the time the event that
         // clears its diagnostics arrives, so remember names until the server
         // is removed, which comes after.
-        let mut server_names = HashMap::<LanguageServerId, LanguageServerName>::default();
+        let server_names = Rc::new(RefCell::new(
+            HashMap::<LanguageServerId, LanguageServerName>::default(),
+        ));
+        // Diagnostics also disappear without a `DiagnosticsUpdated` when a
+        // server is removed, a folder is closed or the project is.
+        cx.on_release({
+            let server_names = server_names.clone();
+            move |_, cx| note_changes(server_names.borrow().values(), cx)
+        })
+        .detach();
         cx.subscribe_self(move |project, event, cx| match event {
             project::Event::LanguageServerAdded(server_id, name, _) => {
-                server_names.insert(*server_id, name.clone());
+                server_names.borrow_mut().insert(*server_id, name.clone());
             }
             project::Event::LanguageServerRemoved(server_id) => {
-                server_names.remove(server_id);
+                let name = server_names.borrow_mut().remove(server_id);
+                note_changes(name.iter(), cx);
+            }
+            project::Event::WorktreeRemoved(_) => {
+                note_changes(server_names.borrow().values(), cx);
             }
             project::Event::DiagnosticsUpdated {
                 language_server_id, ..
             } => {
-                let name = server_names.get(language_server_id).cloned().or_else(|| {
-                    project
-                        .lsp_store()
-                        .read(cx)
-                        .language_server_statuses()
-                        .find(|(id, _)| id == language_server_id)
-                        .map(|(_, status)| status.name.clone())
-                });
+                let name = server_names
+                    .borrow()
+                    .get(language_server_id)
+                    .cloned()
+                    .or_else(|| {
+                        project
+                            .lsp_store()
+                            .read(cx)
+                            .language_server_statuses()
+                            .find(|(id, _)| id == language_server_id)
+                            .map(|(_, status)| status.name.clone())
+                    });
                 if let Some(name) = name {
                     note_change(name.to_string(), cx);
                 }
@@ -91,6 +107,12 @@ pub fn init(cx: &mut App) {
         .detach();
     })
     .detach();
+}
+
+fn note_changes<'a>(servers: impl Iterator<Item = &'a LanguageServerName>, cx: &mut App) {
+    for server in servers {
+        note_change(server.to_string(), cx);
+    }
 }
 
 fn note_change(server: String, cx: &mut App) {
@@ -129,14 +151,11 @@ fn deliver_changes(cx: &mut App) {
     let Some(store) = ExtensionStore::try_global(cx) else {
         return;
     };
-    let task = store.update(cx, |store, cx| {
-        store.dispatch_lathe_diagnostics_changed(servers, cx)
-    });
-    cx.spawn(async move |cx| {
-        let paused = task.await;
-        cx.update(|cx| crate::lathe_ui::show_paused_extensions(paused, cx));
-    })
-    .detach();
+    store
+        .update(cx, |store, cx| {
+            store.dispatch_lathe_diagnostics_changed(servers, cx)
+        })
+        .detach();
 }
 
 /// How long a language server gets to answer `workspace/executeCommand`.

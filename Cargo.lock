@@ -10274,6 +10274,15 @@ dependencies = [
 
 [[package]]
 name = "lathe_extension_api"
+version = "0.2.0-alpha.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "931c413551e9be2f73e251c84388a0da4afd6e8489d27a5552bd67506944521f"
+dependencies = [
+ "wit-bindgen 0.41.0",
+]
+
+[[package]]
+name = "lathe_extension_api"
 version = "0.2.0-alpha.2"
 dependencies = [
  "wit-bindgen 0.41.0",
@@ -10299,6 +10308,14 @@ name = "lathe_test_extension_v2"
 version = "0.1.0"
 dependencies = [
  "lathe_extension_api 0.2.0-alpha.2",
+ "zed_extension_api 0.7.0",
+]
+
+[[package]]
+name = "lathe_test_extension_v2_alpha1"
+version = "0.1.0"
+dependencies = [
+ "lathe_extension_api 0.2.0-alpha.1",
  "zed_extension_api 0.7.0",
 ]
 
