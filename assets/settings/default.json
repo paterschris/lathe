@@ -2857,7 +2857,11 @@
     "x_ai": {
       "api_url": "https://api.x.ai/v1",
     },
-    "zed.dev": {},
+    "zed.dev": {
+      // Whether Zed's hosted models appear in the model picker. Turning this
+      // off keeps you signed in, so edit predictions and collaboration still work.
+      "show_models": true,
+    },
   },
   "session": {
     // Whether or not to restore unsaved buffers on restart.

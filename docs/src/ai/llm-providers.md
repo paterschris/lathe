@@ -26,6 +26,24 @@ usually own their own model access, auth, and configuration.
 Use the setup pages for provider-specific details. See [Agents](./agents.md) for
 the difference between the Zed Agent, External Agents, and Terminal Threads.
 
+## Hide Zed-Hosted Models {#hide-zed-hosted-models}
+
+If you only use your own providers, you can hide Zed-hosted models from the model picker while staying signed in, so edit predictions and collaboration keep working.
+
+The Settings Editor has no control for this yet. Open your settings file with {#kb zed::OpenSettingsFile} (or run {#action zed::OpenSettingsFile} from the command palette) and add:
+
+```json [settings]
+{
+  "language_models": {
+    "zed.dev": {
+      "show_models": false
+    }
+  }
+}
+```
+
+The model picker and new threads pick up the change right away. Threads that are already open on a Zed-hosted model keep using it until you switch to another model. If a Zed-hosted model was your default, pick another one in the model picker. Zed still appears under the AI settings with your sign-in and plan details. Set `show_models` back to `true` to see the models again. For what the hosted models include, see [Zed-Hosted Models](../account/zed-hosted-models.md).
+
 ## Edit Prediction {#edit-prediction}
 
 [Edit Prediction](./edit-prediction.md) has its own provider setup under `edit_predictions`. LLM providers on this page apply to model-backed Zed AI features such as Zed Agent, Inline Assistant, Git commit generation, and thread summaries.
