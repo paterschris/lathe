@@ -190,9 +190,11 @@ fn managed_npm_obtains_and_installs_packages() -> Result<()> {
             let mut context = NpmContext {
                 http: Arc::new(http_client::BlockedHttpClient),
                 options: NodeBinaryOptions {
+                    allow_binary_download: true,
                     use_paths: Some((directory.join("node"), npm_path.clone())),
                     ..Default::default()
                 },
+                download_consent: None,
             };
             let ResourceAcquisition::Ready { resource, .. } =
                 Npm::obtain(&key, &context, authorize_command.clone()).await?
@@ -398,6 +400,7 @@ fn managed_npm_downloads_only_when_allowed() -> Result<()> {
             let mut context = NpmContext {
                 http,
                 options: NodeBinaryOptions::default(),
+                download_consent: None,
             };
             assert!(
                 Npm::obtain(&key, &context, authorize_command.clone())
