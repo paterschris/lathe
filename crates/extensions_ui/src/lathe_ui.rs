@@ -53,6 +53,7 @@ pub fn init(cx: &mut App) {
     });
     store.read(cx).wasm_host.set_lathe_ui(delegate);
     crate::lathe_decorations::init(cx);
+    crate::lathe_diagnostics::init(cx);
 
     // Drop status text of extensions that were unloaded.
     cx.observe(&store, move |store, cx| {
@@ -309,6 +310,9 @@ fn capability_description(capability: LatheCapability) -> &'static str {
         LatheCapability::TasksSpawn => "run commands in a terminal on your machine",
         LatheCapability::UiViews => "show its own views inside Lathe",
         LatheCapability::UiDecorations => "highlight and annotate text in the editor",
+        LatheCapability::DiagnosticsRead => {
+            "read the errors and warnings language servers report in your projects"
+        }
     }
 }
 
@@ -710,6 +714,24 @@ impl LatheUiDelegate for LatheUi {
             }
             cx.notify();
         });
+    }
+
+    fn execute_language_server_command(
+        &self,
+        server: String,
+        command: String,
+        arguments: Vec<serde_json::Value>,
+        cx: &mut AsyncApp,
+    ) -> Task<Result<u32>> {
+        cx.update(|cx| crate::lathe_diagnostics::execute_command(server, command, arguments, cx))
+    }
+
+    fn list_diagnostics(
+        &self,
+        servers: Vec<String>,
+        cx: &mut AsyncApp,
+    ) -> Result<Vec<extension_host::wasm_host::lathe::LatheFileDiagnostics>> {
+        Ok(cx.update(|cx| crate::lathe_diagnostics::list(&servers, cx)))
     }
 
     fn open_location(&self, location: LatheLocation, cx: &mut AsyncApp) -> Result<()> {

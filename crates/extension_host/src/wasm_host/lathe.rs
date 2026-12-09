@@ -62,6 +62,18 @@ pub mod v0_2_0 {
             "lathe:extension/extension-settings@0.1.0": super::lathe::extension::extension_settings,
         },
     });
+
+    /// Exports that are looked up separately, so a 0.2 extension built before
+    /// one of them existed still loads.
+    pub mod optional {
+        wasmtime::component::bindgen!({
+            exports: {
+                default: async,
+            },
+            path: "../lathe_extension_api/wit/since_v0.2.0",
+            world: "lathe:extension/optional-exports@0.2.0",
+        });
+    }
 }
 
 /// The Lathe exports of a loaded extension, by the API version it was built with.
@@ -102,6 +114,8 @@ pub enum LatheCapability {
     UiViews,
     /// Highlight text in the editor (API 0.2).
     UiDecorations,
+    /// Read the diagnostics language servers report (API 0.2).
+    DiagnosticsRead,
 }
 
 impl LatheCapability {
@@ -117,6 +131,7 @@ impl LatheCapability {
             "tasks:spawn" => Ok(Self::TasksSpawn),
             "ui:views" => Ok(Self::UiViews),
             "ui:decorations" => Ok(Self::UiDecorations),
+            "diagnostics:read" => Ok(Self::DiagnosticsRead),
             other => bail!("unknown Lathe capability {other:?}"),
         }
     }
@@ -133,6 +148,7 @@ impl LatheCapability {
             Self::TasksSpawn => "tasks:spawn",
             Self::UiViews => "ui:views",
             Self::UiDecorations => "ui:decorations",
+            Self::DiagnosticsRead => "diagnostics:read",
         }
     }
 
@@ -149,6 +165,7 @@ impl LatheCapability {
             Self::TasksSpawn => "Runs commands",
             Self::UiViews => "Shows views",
             Self::UiDecorations => "Highlights text",
+            Self::DiagnosticsRead => "Reads problems",
         }
     }
 
@@ -318,6 +335,58 @@ pub trait LatheUiDelegate: Send + Sync + 'static {
         items: Vec<PickItem>,
         cx: &mut AsyncApp,
     ) -> Result<futures::channel::oneshot::Receiver<Option<String>>>;
+    /// Sends `workspace/executeCommand` to every running instance of the
+    /// named language server and resolves to how many accepted it.
+    fn execute_language_server_command(
+        &self,
+        _server: String,
+        _command: String,
+        _arguments: Vec<serde_json::Value>,
+        _cx: &mut AsyncApp,
+    ) -> gpui::Task<Result<u32>> {
+        gpui::Task::ready(Err(anyhow!("language servers are not available here")))
+    }
+    /// Diagnostics from the named language servers (all when empty), in
+    /// every local project.
+    fn list_diagnostics(
+        &self,
+        _servers: Vec<String>,
+        _cx: &mut AsyncApp,
+    ) -> Result<Vec<LatheFileDiagnostics>> {
+        bail!("diagnostics are not available here")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LatheDiagnosticSeverity {
+    Error,
+    Warning,
+    Information,
+    Hint,
+}
+
+/// One diagnostic, with 1-based lines and UTF-16 columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LatheDiagnostic {
+    pub line: u32,
+    pub column: u32,
+    pub end_line: u32,
+    pub end_column: u32,
+    pub severity: LatheDiagnosticSeverity,
+    pub message: String,
+    pub source: Option<String>,
+    pub code: Option<String>,
+    pub code_url: Option<String>,
+}
+
+/// One language server's diagnostics for one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LatheFileDiagnostics {
+    pub path: String,
+    pub abs_path: String,
+    pub project: String,
+    pub server: String,
+    pub diagnostics: Vec<LatheDiagnostic>,
 }
 
 /// What a command sees of the buffer it was run from.
@@ -567,6 +636,8 @@ pub(super) async fn instantiate(
         let extension =
             since_v0_8_0::Extension::new(&mut *store, &instance).map_err(anyhow::Error::from)?;
         store.data_mut().lathe.bindings = Some(load_bindings(store, &instance, lathe_api_version)?);
+        store.data_mut().lathe.diagnostics_listener =
+            load_optional_exports(store, &instance, lathe_api_version);
         super::wit::Extension::V0_8_0(extension)
     } else if *zed_api_version >= since_v0_6_0::MIN_VERSION {
         let instance = linker_v0_6_0(executor)
@@ -577,6 +648,8 @@ pub(super) async fn instantiate(
         let extension =
             since_v0_6_0::Extension::new(&mut *store, &instance).map_err(anyhow::Error::from)?;
         store.data_mut().lathe.bindings = Some(load_bindings(store, &instance, lathe_api_version)?);
+        store.data_mut().lathe.diagnostics_listener =
+            load_optional_exports(store, &instance, lathe_api_version);
         super::wit::Extension::V0_6_0(extension)
     } else {
         bail!(
@@ -601,6 +674,19 @@ fn load_bindings(
     bindings.map_err(anyhow::Error::from).with_context(|| {
         format!("extension declares Lathe API {lathe_api_version} but does not implement it")
     })
+}
+
+/// Loads the exports a 0.2 extension may leave out. Extensions built with
+/// `lathe_extension_api` 0.2.0-alpha.1 don't have them.
+fn load_optional_exports(
+    store: &mut Store<WasmState>,
+    instance: &wasmtime::component::Instance,
+    lathe_api_version: &Version,
+) -> Option<v0_2_0::optional::OptionalExports> {
+    if lathe_api_version.minor < API_VERSION_V0_2.minor {
+        return None;
+    }
+    v0_2_0::optional::OptionalExports::new(&mut *store, instance).ok()
 }
 
 /// The 0.2 world includes every 0.1 import, so one linker serves extensions
@@ -634,6 +720,8 @@ fn linker_v0_6_0(executor: &BackgroundExecutor) -> &'static Linker<WasmState> {
 #[derive(Default)]
 pub struct LatheState {
     pub(super) bindings: Option<LatheBindings>,
+    /// Set when a 0.2 extension implements `diagnostics-handler`.
+    pub(super) diagnostics_listener: Option<v0_2_0::optional::OptionalExports>,
     /// Ids of the views this extension has created, to cap how many it keeps.
     pub(super) view_ids: collections::HashSet<Arc<str>>,
     /// Commands may only be registered while the extension initializes.
@@ -1004,6 +1092,124 @@ pub(super) async fn dispatch_surface_event(
     result
         .map_err(anyhow::Error::from)?
         .map_err(|error| anyhow!(error))
+}
+
+/// Tells the extension which language servers' diagnostics changed. Does
+/// nothing for extensions that don't implement `diagnostics-handler`.
+pub(super) async fn dispatch_diagnostics_changed(
+    store: &mut Store<WasmState>,
+    servers: Vec<String>,
+) -> Result<()> {
+    let Some(listener) = store.data_mut().lathe.diagnostics_listener.take() else {
+        return Ok(());
+    };
+    let result = listener
+        .lathe_extension0_2_0_diagnostics_handler()
+        .call_on_diagnostics_changed(&mut *store, &servers)
+        .await;
+    store.data_mut().lathe.diagnostics_listener = Some(listener);
+    result
+        .map_err(anyhow::Error::from)?
+        .map_err(|error| anyhow!(error))
+}
+
+fn to_wit_file_diagnostics(
+    file: LatheFileDiagnostics,
+) -> v0_2_0::lathe::extension0_2_0::diagnostics::FileDiagnostics {
+    use v0_2_0::lathe::extension0_2_0::diagnostics as wit_diagnostics;
+    wit_diagnostics::FileDiagnostics {
+        path: file.path,
+        abs_path: file.abs_path,
+        project: file.project,
+        server: file.server,
+        diagnostics: file
+            .diagnostics
+            .into_iter()
+            .map(|diagnostic| wit_diagnostics::Diagnostic {
+                line: diagnostic.line,
+                column: diagnostic.column,
+                end_line: diagnostic.end_line,
+                end_column: diagnostic.end_column,
+                severity: match diagnostic.severity {
+                    LatheDiagnosticSeverity::Error => wit_diagnostics::Severity::Error,
+                    LatheDiagnosticSeverity::Warning => wit_diagnostics::Severity::Warning,
+                    LatheDiagnosticSeverity::Information => wit_diagnostics::Severity::Information,
+                    LatheDiagnosticSeverity::Hint => wit_diagnostics::Severity::Hint,
+                },
+                message: diagnostic.message,
+                source: diagnostic.source,
+                code: diagnostic.code,
+                code_url: diagnostic.code_url,
+            })
+            .collect(),
+    }
+}
+
+/// Parses the JSON array `execute-command` takes as its arguments.
+pub(super) fn parse_command_arguments(arguments: &str) -> Result<Vec<serde_json::Value>> {
+    if arguments.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    match serde_json::from_str(arguments).context("command arguments must be valid JSON")? {
+        serde_json::Value::Array(arguments) => Ok(arguments),
+        _ => bail!("command arguments must be a JSON array"),
+    }
+}
+
+impl v0_2_0::lathe::extension0_2_0::language_servers::Host for WasmState {
+    async fn execute_command(
+        &mut self,
+        server: String,
+        command: String,
+        arguments: String,
+    ) -> wasmtime::Result<Result<u32, String>> {
+        let declared = self
+            .manifest
+            .language_servers
+            .keys()
+            .any(|name| name.0.as_ref() == server);
+        if !declared {
+            return Ok(Err(format!(
+                "{server:?} is not one of this extension's language servers"
+            )));
+        }
+        let arguments = match parse_command_arguments(&arguments) {
+            Ok(arguments) => arguments,
+            Err(error) => return Ok(Err(format!("{error:#}"))),
+        };
+        let Some(ui) = self.host.lathe_ui() else {
+            return Ok(Err("language servers are not available here".to_string()));
+        };
+        let accepted = self
+            .on_main_thread(async move |cx| {
+                ui.execute_language_server_command(server, command, arguments, cx)
+                    .await
+            })
+            .await;
+        Ok(accepted.map_err(|error| format!("{error:#}")))
+    }
+}
+
+impl v0_2_0::lathe::extension0_2_0::diagnostics::Host for WasmState {
+    async fn list_diagnostics(
+        &mut self,
+        servers: Vec<String>,
+    ) -> wasmtime::Result<
+        Result<Vec<v0_2_0::lathe::extension0_2_0::diagnostics::FileDiagnostics>, String>,
+    > {
+        if let Err(error) = self.lathe.require(LatheCapability::DiagnosticsRead) {
+            return Ok(Err(error.to_string()));
+        }
+        let Some(ui) = self.host.lathe_ui() else {
+            return Ok(Err("diagnostics are not available here".to_string()));
+        };
+        let files = self
+            .on_main_thread(async move |cx| ui.list_diagnostics(servers, cx))
+            .await;
+        Ok(files
+            .map(|files| files.into_iter().map(to_wit_file_diagnostics).collect())
+            .map_err(|error| error.to_string()))
+    }
 }
 
 fn to_tone(tone: v0_2_0::lathe::extension0_2_0::views::Tone) -> super::lathe_views::Tone {
@@ -1784,6 +1990,17 @@ mod tests {
         assert_eq!(truncate_chars("héllo", 10), "héllo");
         assert_eq!(truncate_chars("héllo", 2), "hé…");
         assert_eq!(truncate_chars("", 0), "");
+    }
+
+    #[test]
+    fn test_parse_command_arguments() {
+        assert_eq!(parse_command_arguments("").unwrap(), Vec::<serde_json::Value>::new());
+        assert_eq!(
+            parse_command_arguments(r#"[1, "two"]"#).unwrap(),
+            vec![serde_json::json!(1), serde_json::json!("two")]
+        );
+        assert!(parse_command_arguments(r#"{"not": "an array"}"#).is_err());
+        assert!(parse_command_arguments("[1,").is_err());
     }
 
     #[test]

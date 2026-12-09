@@ -4997,6 +4997,8 @@ struct FakeLatheUi {
     views: Mutex<HashMap<(Arc<str>, Arc<str>), crate::wasm_host::lathe_views::LatheView>>,
     status_items: Mutex<HashMap<Arc<str>, crate::wasm_host::lathe::LatheStatusItem>>,
     opened: Mutex<Vec<crate::wasm_host::lathe::LatheLocation>>,
+    diagnostics: Mutex<Vec<crate::wasm_host::lathe::LatheFileDiagnostics>>,
+    server_commands: Mutex<Vec<(String, String, Vec<serde_json::Value>)>>,
 }
 
 impl FakeLatheUi {
@@ -5107,6 +5109,33 @@ impl crate::wasm_host::lathe::LatheUiDelegate for FakeLatheUi {
         let (sender, receiver) = futures::channel::oneshot::channel();
         sender.send(self.pick_answer.lock().clone()).ok();
         Ok(receiver)
+    }
+
+    fn execute_language_server_command(
+        &self,
+        server: String,
+        command: String,
+        arguments: Vec<serde_json::Value>,
+        _cx: &mut gpui::AsyncApp,
+    ) -> gpui::Task<anyhow::Result<u32>> {
+        self.server_commands
+            .lock()
+            .push((server, command, arguments));
+        gpui::Task::ready(Ok(2))
+    }
+
+    fn list_diagnostics(
+        &self,
+        servers: Vec<String>,
+        _cx: &mut gpui::AsyncApp,
+    ) -> anyhow::Result<Vec<crate::wasm_host::lathe::LatheFileDiagnostics>> {
+        Ok(self
+            .diagnostics
+            .lock()
+            .iter()
+            .filter(|file| servers.is_empty() || servers.contains(&file.server))
+            .cloned()
+            .collect())
     }
 }
 
@@ -5448,6 +5477,109 @@ async fn test_store_notifies_when_extensions_load(cx: &mut TestAppContext) {
         "observers learn that extensions loaded, so a preview restored at \
          startup stops waiting"
     );
+}
+
+#[gpui::test]
+async fn test_lathe_extension_v0_2_diagnostics(cx: &mut TestAppContext) {
+    use crate::wasm_host::lathe::{
+        LatheDiagnostic, LatheDiagnosticSeverity, LatheFileDiagnostics,
+    };
+    use crate::wasm_host::lathe_views::NodeKind;
+
+    init_test(cx);
+    cx.executor().allow_parking();
+    let (store, _extensions_dir) =
+        install_lathe_test_extension("test-lathe-extension-v2", cx).await;
+    let ui = Arc::new(FakeLatheUi::default());
+    store.read_with(cx, |store, _| store.wasm_host.set_lathe_ui(ui.clone()));
+
+    let file = |server: &str, path: &str, message: &str| LatheFileDiagnostics {
+        path: path.to_string(),
+        abs_path: format!("/project/{path}"),
+        project: "project".to_string(),
+        server: server.to_string(),
+        diagnostics: vec![LatheDiagnostic {
+            line: 2,
+            column: 5,
+            end_line: 2,
+            end_column: 9,
+            severity: LatheDiagnosticSeverity::Error,
+            message: message.to_string(),
+            source: Some("ESLint".to_string()),
+            code: Some("no-unused-vars".to_string()),
+            code_url: None,
+        }],
+    };
+    *ui.diagnostics.lock() = vec![
+        file("codacy", "src/app.js", "unused"),
+        file("rust-analyzer", "src/main.rs", "mismatched types"),
+    ];
+
+    assert!(store.read_with(cx, |store, _| store.wants_lathe_diagnostics()));
+    store
+        .update(cx, |store, cx| {
+            store.dispatch_lathe_diagnostics_changed(vec!["codacy".to_string()], cx)
+        })
+        .await;
+
+    let texts = {
+        let views = ui.views.lock();
+        let view = views
+            .get(&(
+                Arc::<str>::from("test-lathe-extension-v2"),
+                Arc::<str>::from("diagnostics"),
+            ))
+            .expect("the handler draws a diagnostics view");
+        (0..view.len() as u32)
+            .filter_map(|index| match &view.node(index).kind {
+                NodeKind::Text { text, .. } => Some(text.to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        texts,
+        vec![
+            "changed codacy".to_string(),
+            "codacy src/app.js 2:5 Severity::Error unused".to_string(),
+        ]
+    );
+
+    // An extension may command its own language servers, and only those.
+    let run = |command: &'static str, cx: &mut TestAppContext| {
+        store.update(cx, |store, cx| {
+            store.run_lathe_command("test-lathe-extension-v2", command.into(), None, cx)
+        })
+    };
+    run("command-own-server", cx)
+        .await
+        .expect("commanding the extension's own server");
+    assert_eq!(
+        ui.server_commands.lock().clone(),
+        vec![(
+            "test-lathe-server".to_string(),
+            "test.run".to_string(),
+            vec![serde_json::json!("a"), serde_json::json!(1)]
+        )]
+    );
+    let error = run("command-other-server", cx)
+        .await
+        .expect_err("commanding another extension's server");
+    assert!(
+        format!("{error:#}").contains("not one of this extension's language servers"),
+        "{error:#}"
+    );
+    assert_eq!(ui.server_commands.lock().len(), 1);
+
+    // Without the capability, the extension neither hears changes nor reads.
+    store
+        .update(cx, |store, cx| {
+            store.revoke_lathe_capabilities("test-lathe-extension-v2".into(), cx)
+        })
+        .await
+        .expect("revoking capabilities");
+    settle_reload(&store, cx).await;
+    assert!(!store.read_with(cx, |store, _| store.wants_lathe_diagnostics()));
 }
 
 #[gpui::test]

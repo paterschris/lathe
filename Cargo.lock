@@ -6375,6 +6375,7 @@ dependencies = [
  "http_client",
  "language",
  "log",
+ "lsp",
  "markdown",
  "menu",
  "parking_lot",
@@ -10273,7 +10274,7 @@ dependencies = [
 
 [[package]]
 name = "lathe_extension_api"
-version = "0.2.0-alpha.1"
+version = "0.2.0-alpha.2"
 dependencies = [
  "wit-bindgen 0.41.0",
 ]
@@ -10297,7 +10298,7 @@ dependencies = [
 name = "lathe_test_extension_v2"
 version = "0.1.0"
 dependencies = [
- "lathe_extension_api 0.2.0-alpha.1",
+ "lathe_extension_api 0.2.0-alpha.2",
  "zed_extension_api 0.7.0",
 ]
 

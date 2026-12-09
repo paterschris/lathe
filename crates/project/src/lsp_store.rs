@@ -9840,6 +9840,31 @@ impl LspStore {
         }
     }
 
+    /// Every diagnostic language servers reported for files in local
+    /// worktrees, including files that aren't open, as
+    /// `(worktree, path, server, entries)`. Empty for remote projects.
+    pub fn local_diagnostics(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            WorktreeId,
+            &Arc<RelPath>,
+            LanguageServerId,
+            &[DiagnosticEntry<Unclipped<PointUtf16>>],
+        ),
+    > + '_ {
+        self.as_local()
+            .into_iter()
+            .flat_map(|local| local.diagnostics.iter())
+            .flat_map(|(worktree_id, diagnostics_by_path)| {
+                diagnostics_by_path.iter().flat_map(move |(path, by_server)| {
+                    by_server.iter().map(move |(server_id, entries)| {
+                        (*worktree_id, path, *server_id, entries.as_slice())
+                    })
+                })
+            })
+    }
+
     pub fn diagnostic_summaries<'a>(
         &'a self,
         include_ignored: bool,

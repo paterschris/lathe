@@ -339,6 +339,75 @@ interface decorations {
     set-decorations: func(version: u64, layer: string, decorations: list<decoration>) -> result<_, string>;
 }
 
+/// Problems language servers report: errors, warnings and hints, for every
+/// file in the folders open in Lathe, including files without a tab. Needs
+/// the `diagnostics:read` capability.
+interface diagnostics {
+    enum severity {
+        error,
+        warning,
+        information,
+        hint,
+    }
+
+    record diagnostic {
+        /// 1-based line where the problem starts.
+        line: u32,
+        /// 1-based column where it starts, in UTF-16 code units, the way
+        /// language servers count. Equal to the byte column on ASCII lines.
+        column: u32,
+        end-line: u32,
+        end-column: u32,
+        severity: severity,
+        message: string,
+        /// What the server says found it, e.g. "ESLint".
+        source: option<string>,
+        /// The rule or error code.
+        code: option<string>,
+        /// A link that explains `code`.
+        code-url: option<string>,
+    }
+
+    record file-diagnostics {
+        /// The file's path within its project folder.
+        path: string,
+        /// The file's absolute path.
+        abs-path: string,
+        /// The name of the project folder the file is in.
+        project: string,
+        /// The name of the language server that reported these, e.g.
+        /// "rust-analyzer".
+        server: string,
+        diagnostics: list<diagnostic>,
+    }
+
+    /// The current diagnostics from the language servers named in `servers`,
+    /// or from every server when it is empty. Only folders on this machine
+    /// are included. Files with no diagnostics are left out.
+    list-diagnostics: func(servers: list<string>) -> result<list<file-diagnostics>, string>;
+}
+
+/// The extension's own language servers: the ones declared under
+/// `[language-servers.*]` in its `extension.toml`. Needs no capability, since
+/// the extension already decides what those servers run.
+interface language-servers {
+    /// Sends `workspace/executeCommand` with `command` to every running
+    /// instance of `server`, which must be one of this extension's language
+    /// servers. `arguments` is a JSON array, or an empty string for none.
+    /// Returns how many instances accepted the command. Fails when none is
+    /// running, or when all of them reject it.
+    execute-command: func(server: string, command: string, arguments: string) -> result<u32, string>;
+}
+
+/// Implemented by the extension to hear when diagnostics change. Sent to
+/// extensions with `diagnostics:read`, after changes pause for a moment, so a
+/// burst of updates arrives as one call. Extensions built before this
+/// interface existed don't implement it and still load.
+interface diagnostics-handler {
+    /// `servers` names the language servers whose diagnostics changed.
+    on-diagnostics-changed: func(servers: list<string>) -> result<_, string>;
+}
+
 /// Implemented by the extension to hear about files coming and going, at two
 /// levels. Sent to extensions that declared `events:open`.
 ///
@@ -389,11 +458,26 @@ interface view-handler {
     provide-rows: func(view-id: string, list-id: string, start: u32, count: u32) -> result<list<list-item-node>, string>;
 }
 
+/// What Lathe requires of every 0.2 extension.
 world extension {
     include lathe:extension/extension@0.1.0;
     import views;
     import surfaces;
     import decorations;
+    import diagnostics;
+    import language-servers;
     export view-handler;
     export file-handler;
+}
+
+/// Exports Lathe looks for but doesn't require, so that extensions built
+/// before they existed keep loading.
+world optional-exports {
+    export diagnostics-handler;
+}
+
+/// The world `lathe_extension_api` builds extensions against.
+world guest {
+    include extension;
+    include optional-exports;
 }

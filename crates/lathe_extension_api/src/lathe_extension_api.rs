@@ -32,6 +32,7 @@ type ViewEventHandler = Rc<dyn Fn(&str, &str, &ViewEvent) -> Result<()>>;
 type SurfaceEventHandler = Rc<dyn Fn(&SurfaceEvent) -> Result<()>>;
 type FileEventHandler = Rc<dyn Fn(FileEvent, &FileRef) -> Result<()>>;
 type RowsHandler = Rc<dyn Fn(&str, &str, u32, u32) -> Result<Vec<ListItemNode>>>;
+type DiagnosticsHandler = Rc<dyn Fn(&[String]) -> Result<()>>;
 
 /// Tells Lathe which version of this API the extension was built against.
 #[cfg(target_arch = "wasm32")]
@@ -46,6 +47,39 @@ thread_local! {
     static SURFACE_EVENT_HANDLER: RefCell<Option<SurfaceEventHandler>> = const { RefCell::new(None) };
     static ROWS_HANDLER: RefCell<Option<RowsHandler>> = const { RefCell::new(None) };
     static FILE_EVENT_HANDLER: RefCell<Option<FileEventHandler>> = const { RefCell::new(None) };
+    static DIAGNOSTICS_HANDLER: RefCell<Option<DiagnosticsHandler>> = const { RefCell::new(None) };
+}
+
+pub use wit::lathe::extension0_2_0::diagnostics::{Diagnostic, FileDiagnostics, Severity};
+
+/// The current diagnostics (errors, warnings and hints) from the language
+/// servers named in `servers`, or from every server when it is empty, for
+/// every file in the folders open in Lathe. Needs `diagnostics:read`.
+pub fn list_diagnostics(servers: &[&str]) -> Result<Vec<FileDiagnostics>> {
+    let servers = servers
+        .iter()
+        .map(|server| server.to_string())
+        .collect::<Vec<_>>();
+    wit::lathe::extension0_2_0::diagnostics::list_diagnostics(&servers)
+}
+
+/// Sends `workspace/executeCommand` with `command` to every running instance
+/// of `server`, one of the language servers this extension declares in its
+/// `extension.toml`. `arguments_json` is a JSON array, or `""` for none.
+/// Returns how many instances accepted it. Needs no capability.
+pub fn execute_language_server_command(
+    server: &str,
+    command: &str,
+    arguments_json: &str,
+) -> Result<u32> {
+    wit::lathe::extension0_2_0::language_servers::execute_command(server, command, arguments_json)
+}
+
+/// Sets the handler that runs when diagnostics change, with the names of the
+/// language servers whose diagnostics changed. Lathe waits for changes to
+/// pause before calling it. Needs `diagnostics:read`. A later call replaces it.
+pub fn on_diagnostics_changed(handler: impl Fn(&[String]) -> Result<()> + 'static) {
+    DIAGNOSTICS_HANDLER.with(|slot| *slot.borrow_mut() = Some(Rc::new(handler)));
 }
 
 pub use wit::exports::lathe::extension0_2_0::file_handler::{FileEvent, FileRef};
@@ -593,7 +627,7 @@ fn byte_range(range: std::ops::Range<usize>) -> wit::lathe::extension0_1_0::buff
 mod wit {
     wit_bindgen::generate!({
         path: "./wit/since_v0.2.0",
-        world: "lathe:extension/extension@0.2.0",
+        world: "lathe:extension/guest@0.2.0",
         // The 0.2 world includes the frozen 0.1 world from `deps/`; generate
         // bindings for those interfaces too.
         generate_all,
@@ -632,6 +666,16 @@ impl wit::exports::lathe::extension0_2_0::view_handler::Guest for Component {
     fn on_surface_event(event: SurfaceEvent) -> Result<()> {
         match SURFACE_EVENT_HANDLER.with(|slot| slot.borrow().clone()) {
             Some(handler) => handler(&event),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl wit::exports::lathe::extension0_2_0::diagnostics_handler::Guest for Component {
+    fn on_diagnostics_changed(servers: Vec<String>) -> Result<()> {
+        match DIAGNOSTICS_HANDLER.with(|slot| slot.borrow().clone()) {
+            Some(handler) => handler(&servers),
             None => Ok(()),
         }
     }
