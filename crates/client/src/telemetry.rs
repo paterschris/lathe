@@ -316,7 +316,7 @@ impl Telemetry {
     }
 
     pub fn log_file_path() -> PathBuf {
-        paths::logs_dir().join("telemetry.log")
+        paths::telemetry_log_file().clone()
     }
 
     pub async fn subscribe_with_history(

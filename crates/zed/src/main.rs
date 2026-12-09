@@ -306,6 +306,9 @@ fn main() {
     // packages the other build's running language servers and agent servers are
     // executing from.
     paths::set_node_dir_namespace(release_channel::RELEASE_CHANNEL.dev_name());
+    // Likewise for log files: two builds writing one log overwrite each
+    // other's lines, and each launch rotates it under the other.
+    paths::set_log_file_channel(release_channel::RELEASE_CHANNEL.dev_name());
     lathe_data_import::import_from_zed(
         release_channel::RELEASE_CHANNEL.dev_name(),
         args.user_data_dir.is_some(),

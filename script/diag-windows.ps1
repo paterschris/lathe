@@ -155,9 +155,15 @@ foreach ($dir in $logCandidates) {
                 Write-Output ("    {0:yyyy-MM-dd HH:mm:ss}  {1,10:N0}  {2}" -f $_.LastWriteTime, $_.Length, $_.Name)
             }
         if (-not $primaryLog) {
-            $primaryLog = Join-Path $dir 'Lathe.log'
-            if (-not (Test-Path $primaryLog)) { $primaryLog = Join-Path $dir 'Zed.log' }
-            if (-not (Test-Path $primaryLog)) { $primaryLog = $null }
+            # Non-Stable channels log to Lathe-<channel>.log; take whichever
+            # build wrote most recently.
+            $primaryLog = Get-ChildItem $dir -Filter 'Lathe*.log' -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending |
+                Select-Object -First 1 -ExpandProperty FullName
+            if (-not $primaryLog) {
+                $primaryLog = Join-Path $dir 'Zed.log'
+                if (-not (Test-Path $primaryLog)) { $primaryLog = $null }
+            }
         }
     }
 }

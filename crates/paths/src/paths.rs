@@ -340,16 +340,81 @@ pub fn remote_server_state_dir() -> &'static PathBuf {
     REMOTE_SERVER_STATE.get_or_init(|| data_dir().join("server_state"))
 }
 
-/// Returns the path to the `Zed.log` file.
-pub fn log_file() -> &'static PathBuf {
-    static LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
-    LOG_FILE.get_or_init(|| logs_dir().join(format!("{}.log", APP_NAME)))
+/// The release channel the log file names are suffixed with, set only by
+/// [`set_log_file_channel`].
+static LOG_FILE_CHANNEL: OnceLock<String> = OnceLock::new();
+
+/// Set once any log file path has been handed out, so a late
+/// [`set_log_file_channel`] can't leave paths that disagree.
+static LOG_FILE_NAMES_USED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The channel whose log files keep their unsuffixed names.
+const UNSUFFIXED_LOG_FILE_CHANNEL: &str = "stable";
+
+/// Gives the log files of the running build names of their own when it isn't
+/// a Stable build: `Lathe-beta.log` and `telemetry-beta.log` rather than
+/// `Lathe.log` and `telemetry.log`.
+///
+/// Builds of every channel share [`logs_dir`]. Two running builds writing one
+/// log file overwrite each other's lines, and each launch rotates the log and
+/// truncates the telemetry log out from under the other build.
+///
+/// Only the first call takes effect. Characters that are not safe in a file
+/// name are replaced.
+///
+/// # Panics
+///
+/// Panics if called after a log file path has been requested.
+pub fn set_log_file_channel(channel: &str) {
+    if LOG_FILE_NAMES_USED.load(std::sync::atomic::Ordering::SeqCst) {
+        panic!("set_log_file_channel called after a log file path was requested");
+    }
+    LOG_FILE_CHANNEL.get_or_init(|| {
+        channel
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                    character
+                } else {
+                    '-'
+                }
+            })
+            .collect()
+    });
 }
 
-/// Returns the path to the `Zed.log.old` file.
+/// `stem` with the channel suffix from [`set_log_file_channel`], if any.
+fn log_file_stem(stem: &str) -> String {
+    LOG_FILE_NAMES_USED.store(true, std::sync::atomic::Ordering::SeqCst);
+    log_file_stem_for_channel(stem, LOG_FILE_CHANNEL.get().map(String::as_str))
+}
+
+fn log_file_stem_for_channel(stem: &str, channel: Option<&str>) -> String {
+    match channel {
+        None | Some("") | Some(UNSUFFIXED_LOG_FILE_CHANNEL) => stem.to_string(),
+        Some(channel) => format!("{stem}-{channel}"),
+    }
+}
+
+/// Returns the path to the log file, `Lathe.log` for Stable builds.
+pub fn log_file() -> &'static PathBuf {
+    static LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
+    LOG_FILE.get_or_init(|| logs_dir().join(format!("{}.log", log_file_stem(APP_NAME))))
+}
+
+/// Returns the path the previous log is rotated to, `Lathe.log.old` for
+/// Stable builds.
 pub fn old_log_file() -> &'static PathBuf {
     static OLD_LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
-    OLD_LOG_FILE.get_or_init(|| logs_dir().join(format!("{}.log.old", APP_NAME)))
+    OLD_LOG_FILE.get_or_init(|| logs_dir().join(format!("{}.log.old", log_file_stem(APP_NAME))))
+}
+
+/// Returns the path to the telemetry log, `telemetry.log` for Stable builds.
+pub fn telemetry_log_file() -> &'static PathBuf {
+    static TELEMETRY_LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
+    TELEMETRY_LOG_FILE
+        .get_or_init(|| logs_dir().join(format!("{}.log", log_file_stem("telemetry"))))
 }
 
 /// Returns the path to the database directory.
@@ -708,5 +773,16 @@ mod tests {
     fn test_account_indexes_stay_out_of_config_dir_in_tests() {
         assert_ne!(account_indexes_dir(), config_dir());
         assert!(account_indexes_dir().starts_with(env::temp_dir()));
+    }
+
+    #[test]
+    fn test_log_file_names_are_suffixed_except_on_stable() {
+        assert_eq!(log_file_stem_for_channel("Lathe", None), "Lathe");
+        assert_eq!(log_file_stem_for_channel("Lathe", Some("stable")), "Lathe");
+        assert_eq!(log_file_stem_for_channel("Lathe", Some("beta")), "Lathe-beta");
+        assert_eq!(
+            log_file_stem_for_channel("telemetry", Some("nightly")),
+            "telemetry-nightly"
+        );
     }
 }
