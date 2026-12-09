@@ -41,7 +41,7 @@ use language::{
 };
 use lsp::{
     CompletionContext, CompletionResponse, CompletionTriggerKind, DEFAULT_LSP_REQUEST_TIMEOUT,
-    LanguageServerId, LanguageServerName,
+    LanguageServerId, LanguageServerName, LanguageServerSelector,
 };
 #[cfg(not(windows))]
 use project::{
@@ -1577,7 +1577,7 @@ async fn test_remote_shut_down_language_servers_leaves_host_servers_running(
         .update(cx, |project, cx| {
             project.lsp_store().update(cx, |lsp_store, cx| {
                 lsp_store.shut_down_language_servers(
-                    HashSet::from_iter([lsp::LanguageServerSelector::Name(LanguageServerName(
+                    HashSet::from_iter([LanguageServerSelector::Name(LanguageServerName(
                         SharedString::from("rust-analyzer"),
                     ))]),
                     cx,

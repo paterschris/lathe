@@ -16,9 +16,9 @@ use collections::{BTreeMap, HashMap, HashSet};
 use extension::{
     BuildTaskTemplate, CodeLabel, Command, Completion, ContextServerConfiguration,
     DebugAdapterBinary, DebugRequest, DebugScenario, DebugTaskDefinition, Extension,
-    ExtensionHostProxy, KeyValueStoreDelegate, LibManifestEntry, ProjectDelegate, SlashCommand,
-    SlashCommandArgumentCompletion, SlashCommandOutput, StartDebuggingRequestArgumentsRequest,
-    Symbol, WorktreeDelegate,
+    ExtensionHostProxy, ExtensionLanguageServerProxy as _, KeyValueStoreDelegate, LibManifestEntry,
+    ProjectDelegate, SlashCommand, SlashCommandArgumentCompletion, SlashCommandOutput,
+    StartDebuggingRequestArgumentsRequest, Symbol, WorktreeDelegate,
 };
 use fs::{FakeFs, Fs, RealFs, RemoveOptions};
 use futures::{AsyncReadExt, FutureExt, StreamExt, io::BufReader};
@@ -28,7 +28,8 @@ use gpui::{
 };
 use http_client::{FakeHttpClient, Response};
 use language::{
-    BinaryStatus, LanguageConfig, LanguageMatcher, LanguageName, LanguageRegistry, QueryFiles,
+    BinaryStatus, FakeLspAdapter, Language, LanguageConfig, LanguageMatcher, LanguageName,
+    LanguageRegistry, QueryFiles,
 };
 use language_extension::LspAccess;
 use lsp::LanguageServerName;
@@ -1314,9 +1315,101 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
     )
     .await;
     cx.executor().run_until_parked();
+    // Loading the extension does real file system and wasm work, so a server
+    // can start after the executor parks. Wait before concluding it didn't.
+    let restarted_server = futures::select! {
+        server = fake_servers.next().fuse() => server.is_some(),
+        _ = executor.timer(std::time::Duration::from_secs(2)).fuse() => false,
+    };
     assert!(
-        fake_servers.try_recv().is_err(),
+        !restarted_server,
         "reloading the extension restarted a server the user stopped"
+    );
+}
+
+#[gpui::test]
+async fn test_removing_language_server_via_workspaces_lets_it_start_again(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        util::path!("/project"),
+        json!({ "main.rs": "fn main() {}" }),
+    )
+    .await;
+    let project = Project::test(fs, [Path::new(util::path!("/project"))], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(Arc::new(Language::new(
+        LanguageConfig {
+            name: "Rust".into(),
+            matcher: Arc::new(LanguageMatcher {
+                path_suffixes: vec!["rs".into()],
+                ..LanguageMatcher::default()
+            }),
+            ..LanguageConfig::default()
+        },
+        None,
+    )));
+    let mut fake_servers = language_registry.register_fake_lsp(
+        "Rust",
+        FakeLspAdapter {
+            name: "extension-server",
+            ..FakeLspAdapter::default()
+        },
+    );
+
+    let proxy = Arc::new(ExtensionHostProxy::new());
+    let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
+    language_extension::init(
+        LspAccess::ViaWorkspaces(Arc::new(move |_| Ok(vec![lsp_store.clone()]))),
+        proxy.clone(),
+        language_registry.clone(),
+    );
+
+    let (_buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(util::path!("/project/main.rs"), cx)
+        })
+        .await
+        .unwrap();
+    fake_servers
+        .next()
+        .await
+        .expect("the server should start for the open buffer");
+    cx.executor().run_until_parked();
+
+    // Unloading the extension removes its adapter and shuts its server down
+    // in every workspace's LSP store.
+    cx.update(|cx| {
+        proxy.remove_language_server(
+            &LanguageName::new_static("Rust"),
+            &LanguageServerName::new_static("extension-server"),
+            cx,
+        )
+    })
+    .await
+    .unwrap();
+    cx.executor().run_until_parked();
+    assert_eq!(
+        project.read_with(cx, |project, cx| project
+            .language_server_statuses(cx)
+            .count()),
+        0,
+        "removing the language server should stop it"
+    );
+
+    // The reloaded extension registers its adapter again, and the server
+    // starts for the open buffer on its own.
+    language_registry.register_fake_lsp_adapter(
+        "Rust",
+        FakeLspAdapter {
+            name: "extension-server",
+            ..FakeLspAdapter::default()
+        },
+    );
+    cx.executor().run_until_parked();
+    assert!(
+        fake_servers.try_recv().is_ok(),
+        "the server should start again once its adapter is back"
     );
 }
 
