@@ -361,16 +361,21 @@ struct MergeToolWaits {
     /// opening, so neither holds up a quit.
     open_views: HashSet<EntityId>,
     quit: MergeToolQuit,
+    /// Counts resumed quits, so a resume that a newer quit has replaced
+    /// leaves that quit alone.
+    quit_generation: u64,
 }
 
 #[derive(Default, PartialEq)]
 enum MergeToolQuit {
     #[default]
     None,
-    /// Waiting for every merge in `open_views` to report back.
-    Waiting,
-    /// They have, and the windows are being prepared to quit again.
-    Resuming,
+    /// Waiting for these merges, whose tabs the quit closed, to report
+    /// back. A merge that opens meanwhile is closed when the quit resumes.
+    Waiting(HashSet<EntityId>),
+    /// They have, and the windows are being prepared to quit again by the
+    /// resume with this generation.
+    Resuming(u64),
 }
 
 impl gpui::Global for MergeToolWaits {}
@@ -408,13 +413,17 @@ pub fn end_merge_tool_wait(view_id: Option<EntityId>, cx: &mut App) {
     waits.count = waits.count.saturating_sub(1);
     if let Some(view_id) = view_id {
         waits.open_views.remove(&view_id);
-    }
-    if waits.quit == MergeToolQuit::Waiting {
-        if waits.open_views.is_empty() {
-            waits.quit = MergeToolQuit::Resuming;
-            resume_quit(cx);
+        if let MergeToolQuit::Waiting(waiting_on) = &mut waits.quit
+            && waiting_on.remove(&view_id)
+        {
+            if waiting_on.is_empty() {
+                waits.quit_generation += 1;
+                let generation = waits.quit_generation;
+                waits.quit = MergeToolQuit::Resuming(generation);
+                resume_quit(generation, cx);
+            }
+            return;
         }
-        return;
     }
     if waits.count == 0 && std::mem::take(&mut waits.quit_deferred) && cx.windows().is_empty() {
         cx.quit();
@@ -425,7 +434,7 @@ pub fn end_merge_tool_wait(view_id: Option<EntityId>, cx: &mut App) {
 /// changed buffers after the quit saved them for hot exit, and other windows
 /// may have been edited meanwhile, so the windows are prepared again rather
 /// than quitting with what was saved.
-fn resume_quit(cx: &mut App) {
+fn resume_quit(generation: u64, cx: &mut App) {
     cx.spawn(async move |cx| {
         let workspace_windows = cx.update(|cx| {
             cx.windows()
@@ -433,19 +442,17 @@ fn resume_quit(cx: &mut App) {
                 .filter_map(|window| window.downcast::<MultiWorkspace>())
                 .collect::<Vec<_>>()
         });
-        if !workspace::prepare_windows_to_quit(&workspace_windows, cx).await {
-            cx.update(cancel_merge_tool_quit);
-            return;
-        }
+        let prepared = workspace::prepare_windows_to_quit(&workspace_windows, cx).await;
         cx.update(|cx| {
             // A merge may have needed the user again meanwhile, which
-            // cancels the quit.
+            // cancels the quit, and a newer quit may have started since.
             let waits = cx.default_global::<MergeToolWaits>();
-            if std::mem::take(&mut waits.quit) != MergeToolQuit::Resuming {
+            if waits.quit != MergeToolQuit::Resuming(generation) {
                 return;
             }
+            waits.quit = MergeToolQuit::None;
             // A merge that opened meanwhile is closed and waited on too.
-            if !close_merge_tools_before_quit(cx) {
+            if prepared && !close_merge_tools_before_quit(cx) {
                 cx.quit();
             }
         });
@@ -466,8 +473,8 @@ pub(crate) fn close_merge_tools_before_quit(cx: &mut App) -> bool {
     if waits.open_views.is_empty() || waits.quit != MergeToolQuit::None {
         return false;
     }
-    waits.quit = MergeToolQuit::Waiting;
     let open_views = waits.open_views.clone();
+    waits.quit = MergeToolQuit::Waiting(open_views.clone());
     // All windows as they are now, since a merge may have opened one while
     // the quit was being prepared.
     let workspace_windows = cx

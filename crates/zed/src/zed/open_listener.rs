@@ -2346,7 +2346,8 @@ mod tests {
     /// A quit waits for every merge whose view opened and hasn't reported
     /// back, including one whose tab was already closed and is still saving,
     /// but not for a tab whose caller went away, and a merge that needs the
-    /// user again cancels it.
+    /// user again cancels it. A merge that opens meanwhile is closed when the
+    /// quit resumes.
     #[gpui::test]
     fn test_quit_waits_for_open_merges(cx: &mut TestAppContext) {
         let saving = EntityId::from(1u64);
@@ -2386,6 +2387,48 @@ mod tests {
         });
         cx.run_until_parked();
         cx.update(|cx| assert!(!crate::zed::merge_tool_quit_pending(cx)));
+
+        // A merge that opens while the quit waits isn't waited on until the
+        // quit resumes, which closes it and waits for it in turn.
+        let opened_later = EntityId::from(3u64);
+        cx.update(|cx| {
+            crate::zed::begin_merge_tool_wait(cx);
+            crate::zed::merge_tool_view_opened(saving, cx);
+            assert!(crate::zed::close_merge_tools_before_quit(cx));
+            crate::zed::begin_merge_tool_wait(cx);
+            crate::zed::merge_tool_view_opened(opened_later, cx);
+            crate::zed::end_merge_tool_wait(Some(saving), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(
+                crate::zed::merge_tool_quit_pending(cx),
+                "the resumed quit should wait for the merge that opened"
+            );
+            crate::zed::end_merge_tool_wait(Some(opened_later), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| assert!(!crate::zed::merge_tool_quit_pending(cx)));
+
+        // A resume that a newer quit replaced leaves that quit alone.
+        cx.update(|cx| {
+            crate::zed::begin_merge_tool_wait(cx);
+            crate::zed::merge_tool_view_opened(saving, cx);
+            assert!(crate::zed::close_merge_tools_before_quit(cx));
+            crate::zed::end_merge_tool_wait(Some(saving), cx);
+            crate::zed::cancel_merge_tool_quit(cx);
+            crate::zed::begin_merge_tool_wait(cx);
+            crate::zed::merge_tool_view_opened(opened_later, cx);
+            assert!(crate::zed::close_merge_tools_before_quit(cx));
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(
+                crate::zed::merge_tool_quit_pending(cx),
+                "the older resume shouldn't end the newer quit"
+            );
+            crate::zed::cancel_merge_tool_quit(cx);
+        });
     }
 
     struct DiscardResponseSink;
