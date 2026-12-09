@@ -17,6 +17,7 @@ use crate::merge_regions::{
     byte_range_for_rows, conflict_marker_text, line_starts, merge_regions, text_for_rows,
 };
 use std::{ops::Range, sync::Arc, time::Duration};
+use theme::Theme;
 use ui::{Checkbox, ContextMenu, Divider, PopoverMenu, ToggleState, Tooltip, prelude::*};
 use util::ResultExt as _;
 use workspace::{
@@ -56,9 +57,10 @@ pub struct MergeEditorView {
     project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
     file_label: SharedString,
-    /// Index of the conflict currently highlighted by Prev/Next navigation.
-    /// Clamped on every render so resolving a conflict (which shrinks the
-    /// list) doesn't leave this dangling past the end.
+    /// Index of the stop currently highlighted by Prev/Next navigation. Read
+    /// through `selected_stop_index`, since the stops can briefly shrink while
+    /// the conflict set catches up with an edit, and the selection should
+    /// still be where it was once it has.
     selected_index: usize,
     view_mode: MergeViewMode,
     layout: SplitLayout,
@@ -93,6 +95,13 @@ pub struct MergeEditorView {
     /// scroll position to the others, their echoed ScrollPositionChanged
     /// events must not trigger another round of propagation.
     syncing_split_scroll: bool,
+    /// Seeding wrote conflict markers, which the conflict set parses in the
+    /// background, so the first stop is only known once that lands.
+    scroll_when_conflicts_parse: bool,
+    /// Every conflict a seeded file has had, except those resolved by
+    /// checkbox, which their choice stands in for. One resolved in the result
+    /// instead stays a stop, like one resolved by checkbox.
+    seen_conflicts: Vec<SeenConflict>,
     _load_stages: Option<Task<()>>,
     /// Branch names for the ours and theirs panes, from the operation in
     /// progress.
@@ -204,6 +213,16 @@ enum CheckboxTarget {
     Choice(Range<Anchor>),
 }
 
+/// A place Prev/Next stop at: a conflict in the file, or, for a merge tool's
+/// file that came without markers, a checkbox choice or a conflict resolved
+/// in the result.
+#[derive(Clone)]
+struct Stop {
+    range: Range<Anchor>,
+    /// The conflict's index in the conflict set, or `None` for the others.
+    conflict: Option<usize>,
+}
+
 /// The result's text for a conflict given which sides are checked, or `None`
 /// for neither, meaning the conflict goes back to its markers.
 fn choice_text(ours: &str, theirs: &str, take_ours: bool, take_theirs: bool) -> Option<String> {
@@ -213,6 +232,26 @@ fn choice_text(ours: &str, theirs: &str, take_ours: bool, take_theirs: bool) -> 
         (false, true) => Some(theirs.to_string()),
         (true, true) => Some(format!("{ours}{theirs}")),
     }
+}
+
+/// A conflict a seeded file has had, with the text of each side, so it can
+/// be recognized after it moves.
+struct SeenConflict {
+    range: Range<Anchor>,
+    ours: String,
+    theirs: String,
+}
+
+fn overlaps(region: &Range<usize>, other: &Range<usize>) -> bool {
+    region.start < other.end && other.start < region.end
+}
+
+/// Whether `other` overlaps `region`, or is empty and sits in it or at either
+/// end, since a region's anchors collapse to one end of an edit that replaced
+/// all of it.
+fn covers(region: &Range<usize>, other: &Range<usize>) -> bool {
+    (region.start < other.end && other.start < region.end)
+        || (other.is_empty() && region.start <= other.start && other.start <= region.end)
 }
 
 /// Anchors around text just written at `start..end`. Text typed at either
@@ -431,14 +470,21 @@ fn side_text(
 }
 
 /// Each side pane's text and how it differs from the result, in base, ours,
-/// theirs order.
+/// theirs order. With `base_relative`, the colored changes are instead what
+/// each side changed from the base, for a merge tool's result that holds text
+/// neither side has, such as a template's code where the sides have its
+/// rendered output.
 fn compute_side_contents(
     stages: Option<&StageTexts>,
     snapshot: &BufferSnapshot,
     conflicts: &[ConflictRegion],
     ignore_whitespace: bool,
+    base_relative: bool,
 ) -> [SideContent; 3] {
     let result_text = snapshot.text();
+    let base_text = stages
+        .filter(|_| base_relative)
+        .and_then(|stages| stages.base.as_deref());
     [SidePaneKind::Base, SidePaneKind::Ours, SidePaneKind::Theirs].map(|kind| {
         let text = side_text(stages, kind, snapshot, conflicts);
         let hunks = line_hunks(&result_text, &text, ignore_whitespace);
@@ -446,13 +492,24 @@ fn compute_side_contents(
             .iter()
             .map(|conflict| side_conflict_rows(kind, &hunks, conflict, snapshot))
             .collect();
-        let (changes, word_ranges) = side_changes(
-            &result_text,
-            &text,
-            &hunks,
-            &conflict_rows,
-            ignore_whitespace,
-        );
+        let (changes, word_ranges) = match base_text {
+            // The base pane, compared with itself, has nothing to color.
+            Some(base_text) if text == base_text => Default::default(),
+            Some(base_text) => side_changes(
+                base_text,
+                &text,
+                &line_hunks(base_text, &text, ignore_whitespace),
+                &conflict_rows,
+                ignore_whitespace,
+            ),
+            None => side_changes(
+                &result_text,
+                &text,
+                &hunks,
+                &conflict_rows,
+                ignore_whitespace,
+            ),
+        };
         SideContent {
             text,
             hunks,
@@ -851,7 +908,7 @@ impl MergeEditorView {
             .unwrap_or_else(|| "untitled".into());
 
         let subscriptions = vec![
-            cx.subscribe(&conflict_set, Self::on_conflict_set_update),
+            cx.subscribe_in(&conflict_set, window, Self::on_conflict_set_update),
             // Only text edits change the split panes. Observing the buffer also
             // fired on reparses and other non-edit notifies, each of which
             // re-diffed every pane.
@@ -906,6 +963,8 @@ impl MergeEditorView {
             show_base: false,
             ignore_whitespace: false,
             syncing_split_scroll: false,
+            scroll_when_conflicts_parse: false,
+            seen_conflicts: Vec::new(),
             _load_stages: load_stages,
             side_names: ConflictSideNames::default(),
             marker_names,
@@ -1054,21 +1113,229 @@ impl MergeEditorView {
         .detach();
     }
 
+    /// Where Prev/Next stop, in file order: every conflict, and for a merge
+    /// tool's file that came without markers, every checkbox choice too, so
+    /// one-sided changes can be stepped through like conflicts. Card view
+    /// shows only conflicts, so there it stops only at those.
+    fn stops(&self, cx: &App) -> Vec<Stop> {
+        let mut stops: Vec<Stop> = self
+            .conflict_set
+            .read(cx)
+            .snapshot
+            .conflicts
+            .iter()
+            .enumerate()
+            .map(|(index, conflict)| Stop {
+                range: conflict.range.clone(),
+                conflict: Some(index),
+            })
+            .collect();
+        if self.seeded && self.view_mode == MergeViewMode::Split {
+            let snapshot = self.buffer.read(cx).snapshot();
+            let offsets = |range: &Range<Anchor>| {
+                range.start.to_offset(&snapshot)..range.end.to_offset(&snapshot)
+            };
+            let choices: Vec<Range<usize>> = self
+                .choices
+                .iter()
+                .map(|choice| offsets(&choice.range))
+                .collect();
+            let conflicts: Vec<Range<usize>> =
+                stops.iter().map(|stop| offsets(&stop.range)).collect();
+            let mut remembered = vec![false; conflicts.len()];
+            let mut resolved = Vec::new();
+            for seen in &self.seen_conflicts {
+                let range = offsets(&seen.range);
+                if let Some(index) = conflicts.iter().position(|conflict| *conflict == range) {
+                    remembered[index] = true;
+                } else if !choices.iter().any(|choice| overlaps(choice, &range)) {
+                    resolved.push(Stop {
+                        range: seen.range.clone(),
+                        conflict: None,
+                    });
+                }
+            }
+            // A conflict just resolved by checkbox is forgotten, but stays in
+            // the conflict set until it's parsed again, over the same text as
+            // its new choice, or as the conflict remembered again when that
+            // choice went away.
+            let seen: Vec<Range<usize>> = self
+                .seen_conflicts
+                .iter()
+                .map(|seen| offsets(&seen.range))
+                .collect();
+            let mut remembered = remembered.into_iter();
+            stops.retain(|stop| {
+                remembered.next().unwrap_or(false) || {
+                    let conflict = offsets(&stop.range);
+                    !choices
+                        .iter()
+                        .chain(&seen)
+                        .any(|region| covers(region, &conflict))
+                }
+            });
+            stops.extend(resolved);
+            stops.extend(self.choices.iter().map(|choice| Stop {
+                range: choice.range.clone(),
+                conflict: None,
+            }));
+            stops.sort_by_key(|stop| {
+                (
+                    stop.range.start.to_offset(&snapshot),
+                    stop.range.end.to_offset(&snapshot),
+                )
+            });
+        }
+        stops
+    }
+
+    /// Adds the conflicts in the file to `seen_conflicts`. One replaces what's
+    /// remembered at the same spot, or else a conflict no longer in the file:
+    /// one its markers were written over, or one with the same sides, as when
+    /// it was cut and pasted elsewhere or undo put it back.
+    fn remember_conflicts(&mut self, cx: &App) {
+        let snapshot = self.buffer.read(cx).snapshot();
+        let offsets = |range: &Range<Anchor>| {
+            range.start.to_offset(&snapshot)..range.end.to_offset(&snapshot)
+        };
+        let text =
+            |range: &Range<Anchor>| -> String { snapshot.text_for_range(range.clone()).collect() };
+        let conflicts: Vec<SeenConflict> = self
+            .conflict_set
+            .read(cx)
+            .snapshot
+            .conflicts
+            .iter()
+            .map(|conflict| SeenConflict {
+                range: conflict.range.clone(),
+                ours: text(&conflict.ours),
+                theirs: text(&conflict.theirs),
+            })
+            .collect();
+        let in_file: Vec<Range<usize>> = conflicts
+            .iter()
+            .map(|conflict| offsets(&conflict.range))
+            .collect();
+        for conflict in conflicts {
+            let range = offsets(&conflict.range);
+            let same_spot = self
+                .seen_conflicts
+                .iter()
+                .position(|seen| offsets(&seen.range) == range);
+            let replaced = same_spot.or_else(|| {
+                let gone = || {
+                    self.seen_conflicts
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, seen)| !in_file.contains(&offsets(&seen.range)))
+                };
+                // Markers put back where they were, such as by unchecking a
+                // conflict, may not land exactly on the entry kept for them,
+                // so overlap counts before sides do.
+                gone()
+                    .find(|(_, seen)| overlaps(&range, &offsets(&seen.range)))
+                    .or_else(|| {
+                        gone()
+                            .filter(|(_, seen)| {
+                                seen.ours == conflict.ours && seen.theirs == conflict.theirs
+                            })
+                            .min_by_key(|(_, seen)| {
+                                offsets(&seen.range).start.abs_diff(range.start)
+                            })
+                    })
+                    .map(|(index, _)| index)
+            });
+            match replaced {
+                Some(index) => self.seen_conflicts[index] = conflict,
+                None => self.seen_conflicts.push(conflict),
+            }
+        }
+    }
+
+    /// Remembers the conflict a checkbox choice stood in for, now that the
+    /// choice is gone and the conflict is where the choice was: back in markers, or
+    /// resolved in the result by an edit that made the choice stale.
+    fn remember_choice_conflict(&mut self, choice: &ConflictChoice, snapshot: &BufferSnapshot) {
+        if choice.persistent {
+            return;
+        }
+        // An empty choice's anchors face out so that typing there makes it
+        // stale. A remembered conflict must not grow like that, or markers
+        // typed or pasted next to it would join it.
+        let start = choice.range.start.to_offset(snapshot);
+        let end = choice.range.end.to_offset(snapshot);
+        let range = if start == end {
+            let anchor = snapshot.anchor_before(start);
+            anchor..anchor
+        } else {
+            region_anchors(snapshot, start, end)
+        };
+        self.seen_conflicts.push(SeenConflict {
+            range,
+            ours: choice.ours.clone(),
+            theirs: choice.theirs.clone(),
+        });
+    }
+
+    /// Forgets the conflicts in `range`, which a checkbox choice is about to
+    /// replace and then stands in for.
+    fn forget_conflicts_in(&mut self, range: &Range<usize>, snapshot: &BufferSnapshot) {
+        self.seen_conflicts.retain(|seen| {
+            let seen = seen.range.start.to_offset(snapshot)..seen.range.end.to_offset(snapshot);
+            !overlaps(range, &seen)
+        });
+    }
+
+    /// Selects the stop at `range`, or if there's none there, as after
+    /// switching to card view from a change, the next one after it.
+    fn select_stop_near(&mut self, range: Option<Range<Anchor>>, cx: &App) {
+        let Some(range) = range else {
+            return;
+        };
+        let snapshot = self.buffer.read(cx).snapshot();
+        let start = range.start.to_offset(&snapshot);
+        let stops = self.stops(cx);
+        self.selected_index = stops
+            .iter()
+            .position(|stop| stop.range == range)
+            .or_else(|| {
+                stops
+                    .iter()
+                    .position(|stop| stop.range.end.to_offset(&snapshot) >= start)
+            })
+            .unwrap_or(stops.len().saturating_sub(1));
+    }
+
+    fn selected_stop_index(&self, total: usize) -> usize {
+        self.selected_index.min(total.saturating_sub(1))
+    }
+
     fn select_prev_conflict(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let total = self.conflict_set.read(cx).snapshot.conflicts.len();
+        let total = self.stops(cx).len();
         if total == 0 {
             return;
         }
-        self.selected_index = self.selected_index.saturating_sub(1);
+        self.selected_index = self.selected_stop_index(total).saturating_sub(1);
         self.on_selected_conflict_changed(window, cx);
     }
 
     fn select_next_conflict(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let total = self.conflict_set.read(cx).snapshot.conflicts.len();
+        let total = self.stops(cx).len();
         if total == 0 {
             return;
         }
-        self.selected_index = (self.selected_index + 1).min(total - 1);
+        self.selected_index = (self.selected_stop_index(total) + 1).min(total - 1);
+        self.on_selected_conflict_changed(window, cx);
+    }
+
+    /// Selects the next stop, or the first after the last, for clicking the
+    /// counter repeatedly to go through the file.
+    fn select_next_stop_wrapping(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let total = self.stops(cx).len();
+        if total == 0 {
+            return;
+        }
+        self.selected_index = (self.selected_stop_index(total) + 1) % total;
         self.on_selected_conflict_changed(window, cx);
     }
 
@@ -1082,21 +1349,24 @@ impl MergeEditorView {
 
     fn on_conflict_set_update(
         &mut self,
-        _: Entity<ConflictSet>,
+        _: &Entity<ConflictSet>,
         _: &ConflictSetUpdate,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let total = self.conflict_set.read(cx).snapshot.conflicts.len();
-        if total == 0 {
-            self.selected_index = 0;
-        } else {
+        if !self.conflict_set.read(cx).snapshot.conflicts.is_empty() {
             self.marker_names = Self::marker_names(&self.conflict_set, cx);
-            if self.selected_index >= total {
-                self.selected_index = total - 1;
-            }
         }
+        if self.seeded {
+            self.remember_conflicts(cx);
+        }
+        let total = self.stops(cx).len();
+        self.selected_index = self.selected_index.min(total.saturating_sub(1));
         self.refresh_split_content(cx);
         self.refresh_split_highlights(cx);
+        if std::mem::take(&mut self.scroll_when_conflicts_parse) {
+            self.scroll_split_to_selected(window, cx);
+        }
         cx.notify();
     }
 
@@ -1188,6 +1458,7 @@ impl MergeEditorView {
                             .is_some_and(|base| current == lead(base));
                     if untouched {
                         edits.push((range, choice.original));
+                        self.scroll_when_conflicts_parse = true;
                         continue;
                     }
                     choice.original = current.to_string();
@@ -1235,7 +1506,22 @@ impl MergeEditorView {
             self.choices.push(choice);
         }
         self.seeded = true;
-        self.refresh_change_highlights(cx);
+        // The side panes now color what each side changed from the base,
+        // right away rather than after the debounce of a refresh.
+        if self.split.is_some() {
+            let snapshot = self.buffer.read(cx).snapshot();
+            let conflicts = self.conflict_set.read(cx).snapshot.conflicts.clone();
+            let contents = compute_side_contents(
+                self.stages.as_deref(),
+                &snapshot,
+                &conflicts,
+                self.ignore_whitespace,
+                true,
+            );
+            self.apply_split_contents(contents, cx);
+        } else {
+            self.refresh_change_highlights(cx);
+        }
         cx.notify();
     }
 
@@ -1278,6 +1564,13 @@ impl MergeEditorView {
     }
 
     fn toggle_view_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Card view stops only at conflicts, while split view of a merge
+        // tool's file without markers stops at changes too, so the same index
+        // can be a different place in the other view.
+        let stops = self.stops(cx);
+        let selected = stops
+            .get(self.selected_stop_index(stops.len()))
+            .map(|stop| stop.range.clone());
         match self.view_mode {
             MergeViewMode::Cards => {
                 if self.split.is_none() {
@@ -1290,16 +1583,19 @@ impl MergeEditorView {
                         &snapshot,
                         &conflicts,
                         self.ignore_whitespace,
+                        self.seeded,
                     );
                     self.apply_split_contents(contents, cx);
                 }
                 self.view_mode = MergeViewMode::Split;
+                self.select_stop_near(selected, cx);
                 window.focus(&self.focus_handle(cx), cx);
                 self.refresh_split_highlights(cx);
                 self.scroll_split_to_selected(window, cx);
             }
             MergeViewMode::Split => {
                 self.view_mode = MergeViewMode::Cards;
+                self.select_stop_near(selected, cx);
                 window.focus(&self.focus_handle, cx);
             }
         }
@@ -1316,6 +1612,7 @@ impl MergeEditorView {
                 &snapshot,
                 &conflicts,
                 self.ignore_whitespace,
+                self.seeded,
             );
             self.apply_split_contents(contents, cx);
         }
@@ -1395,6 +1692,7 @@ impl MergeEditorView {
             &snapshot,
             &conflicts,
             self.ignore_whitespace,
+            self.seeded,
         );
         let base = build_side_pane(SidePaneKind::Base, base, language.clone(), window, cx);
         let ours = build_side_pane(SidePaneKind::Ours, ours, language.clone(), window, cx);
@@ -1451,6 +1749,7 @@ impl MergeEditorView {
         let conflicts = self.conflict_set.read(cx).snapshot.conflicts.clone();
         let stages = self.stages.clone();
         let ignore_whitespace = self.ignore_whitespace;
+        let base_relative = self.seeded;
         self._refresh_side_contents = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SPLIT_REFRESH_DEBOUNCE).await;
             let (contents, card_bases) = cx
@@ -1460,6 +1759,7 @@ impl MergeEditorView {
                         &snapshot,
                         &conflicts,
                         ignore_whitespace,
+                        base_relative,
                     );
                     let card_bases = if has_index_base {
                         let base = &contents[0];
@@ -1664,24 +1964,64 @@ impl MergeEditorView {
         };
         let snapshot = self.buffer.read(cx).snapshot();
         let conflicts = self.conflict_set.read(cx).snapshot.conflicts.clone();
-        let selected = self.selected_index;
+        let stops = self.stops(cx);
+        let selected = stops.get(self.selected_stop_index(stops.len()));
+        let selected_conflict = selected.and_then(|stop| stop.conflict);
 
-        let result_rows = conflicts
-            .get(selected)
-            .map(|conflict| anchor_rows(&snapshot, &conflict.range));
+        let result_rows = selected.map(|stop| anchor_rows(&snapshot, &stop.range));
         let mut targets = vec![(split.result.clone(), None, result_rows, Vec::new())];
         for pane in split.side_panes() {
             let rows: Vec<Range<u32>> = conflicts
                 .iter()
                 .map(|conflict| side_conflict_rows(pane.kind, &pane.hunks, conflict, &snapshot))
                 .collect();
+            let selected_rows = match selected {
+                Some(Stop {
+                    conflict: Some(index),
+                    ..
+                }) => rows.get(*index).cloned(),
+                Some(stop) => Some(choice_side_rows(&pane.hunks, &snapshot, &stop.range)),
+                None => None,
+            };
             // A side that contributed no lines still gets one row of stripe,
             // so the conflict's position stays visible.
-            let selected_rows = rows
-                .get(selected)
-                .map(|rows| rows.start..rows.end.max(rows.start + 1));
+            let selected_rows = selected_rows.map(|rows| rows.start..rows.end.max(rows.start + 1));
             targets.push((pane.editor.clone(), Some(pane.kind), selected_rows, rows));
         }
+
+        // Only a merge tool's file that came without markers has changes worth
+        // pointing out in the scrollbar; elsewhere the scrollbar is unchanged.
+        let scrollbar_marks = self.seeded.then(|| {
+            stops
+                .iter()
+                .map(|stop| {
+                    let color: fn(&Theme) -> Hsla = match stop.conflict {
+                        Some(_) => |theme| theme.status().conflict,
+                        None => {
+                            let choice = self
+                                .choices
+                                .iter()
+                                .find(|choice| choice.range == stop.range);
+                            match choice.map(|choice| (choice.offer_ours, choice.offer_theirs)) {
+                                // The conflict colors are translucent backgrounds,
+                                // too faint for a mark this small.
+                                Some((true, false)) => |theme| Hsla {
+                                    a: 1.,
+                                    ..theme.colors().version_control_conflict_marker_ours
+                                },
+                                Some((false, true)) => |theme| Hsla {
+                                    a: 1.,
+                                    ..theme.colors().version_control_conflict_marker_theirs
+                                },
+                                // A conflict resolved by checkbox.
+                                _ => |theme| theme.status().conflict.opacity(0.5),
+                            }
+                        }
+                    };
+                    (stop.range.clone(), color)
+                })
+                .collect::<Vec<_>>()
+        });
 
         // The blocks checkbox choices put in the result, by the side they came
         // from: ours first, then theirs when both were taken.
@@ -1743,6 +2083,15 @@ impl MergeEditorView {
                     cx,
                 );
             }
+            if let Some(marks) = &scrollbar_marks {
+                let marks = marks
+                    .iter()
+                    .filter_map(|(range, color)| {
+                        Some((snapshot.anchor_range_in_buffer(range.clone())?, *color))
+                    })
+                    .collect();
+                editor.set_scrollbar_marks(marks, cx);
+            }
         });
 
         for (editor, kind, selected_rows, conflict_rows) in targets {
@@ -1764,7 +2113,7 @@ impl MergeEditorView {
                     }
                     editor.highlight_rows::<ConflictRows>(
                         anchor_range(rows),
-                        if index == selected {
+                        if Some(index) == selected_conflict {
                             selected_color
                         } else {
                             other_color
@@ -1807,16 +2156,10 @@ impl MergeEditorView {
             return;
         };
         let snapshot = self.buffer.read(cx).snapshot();
-        let index = self
-            .conflict_set
-            .read(cx)
-            .snapshot
-            .conflicts
-            .iter()
-            .position(|conflict| {
-                conflict.range.start.cmp(&cursor, &snapshot).is_le()
-                    && conflict.range.end.cmp(&cursor, &snapshot).is_ge()
-            });
+        let index = self.stops(cx).iter().position(|stop| {
+            stop.range.start.cmp(&cursor, &snapshot).is_le()
+                && stop.range.end.cmp(&cursor, &snapshot).is_ge()
+        });
         if let Some(index) = index
             && index != self.selected_index
         {
@@ -1883,6 +2226,7 @@ impl MergeEditorView {
                 let expected = choice.text();
                 let current: String = snapshot.text_for_range(choice.range.clone()).collect();
                 if expected.as_deref() != Some(current.as_str()) {
+                    self.remember_choice_conflict(&choice, &snapshot);
                     self.refresh_change_highlights(cx);
                     return;
                 }
@@ -1903,6 +2247,9 @@ impl MergeEditorView {
         let replacement = new_text.clone().unwrap_or_else(|| choice.original.clone());
         let start = range.start.to_offset(&snapshot);
         let end = range.end.to_offset(&snapshot);
+        if matches!(target, CheckboxTarget::Conflict(_)) {
+            self.forget_conflicts_in(&(start..end), &snapshot);
+        }
         self.buffer.update(cx, |buffer, cx| {
             buffer.edit([(start..end, replacement.as_str())], None, cx);
         });
@@ -1910,26 +2257,23 @@ impl MergeEditorView {
         choice.range = region_anchors(&snapshot, start, start + replacement.len());
         if new_text.is_some() || choice.persistent {
             self.choices.push(choice);
-        } else if choice.opened_take_ours || choice.opened_take_theirs {
-            self.unchecked_opened_choices.push(choice);
+        } else {
+            self.remember_choice_conflict(&choice, &snapshot);
+            if choice.opened_take_ours || choice.opened_take_theirs {
+                self.unchecked_opened_choices.push(choice);
+            }
         }
         cx.notify();
     }
 
     fn scroll_split_to_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let snapshot = self.buffer.read(cx).snapshot();
-        let Some(conflict) = self
-            .conflict_set
-            .read(cx)
-            .snapshot
-            .conflicts
-            .get(self.selected_index)
-            .cloned()
-        else {
+        let stops = self.stops(cx);
+        let Some(stop) = stops.get(self.selected_stop_index(stops.len())).cloned() else {
             return;
         };
         // Leave a couple of context lines visible above the conflict.
-        let result_row = f64::from(anchor_rows(&snapshot, &conflict.range).start).max(2.0) - 2.0;
+        let result_row = f64::from(anchor_rows(&snapshot, &stop.range).start).max(2.0) - 2.0;
         self.scroll_split_to_result_row(result_row, None, window, cx);
     }
 
@@ -2222,24 +2566,18 @@ impl Render for MergeEditorView {
         let snapshot = self.conflict_set.read(cx).snapshot();
         let conflicts: Arc<[ConflictRegion]> = snapshot.conflicts;
         let total = conflicts.len();
-        // Clamp selection so a resolved conflict doesn't leave the index past
-        // the end (the conflict list shrinks).
-        if total == 0 {
-            self.selected_index = 0;
-        } else if self.selected_index >= total {
-            self.selected_index = total - 1;
-        }
-        let selected_index = self.selected_index;
+        let stops = self.stops(cx);
+        let selected_index = self.selected_stop_index(stops.len());
+        let selected_conflict = stops.get(selected_index).and_then(|stop| stop.conflict);
         let file_label = self.file_label.clone();
         let is_dirty = self.buffer.read(cx).is_dirty();
         let view_mode = self.view_mode;
 
-        let nav_enabled = total > 1;
         let header = self.render_header(
             file_label,
             total,
+            stops.len(),
             selected_index,
-            nav_enabled,
             view_mode,
             is_dirty,
             cx,
@@ -2269,7 +2607,7 @@ impl Render for MergeEditorView {
         } else {
             let rows = (0..total).map(|ix| {
                 let conflict = conflicts[ix].clone();
-                self.render_conflict(ix, total, ix == selected_index, &conflict, cx)
+                self.render_conflict(ix, total, Some(ix) == selected_conflict, &conflict, cx)
             });
             v_flex().p_3().gap_3().children(rows).into_any_element()
         };
@@ -2291,8 +2629,8 @@ impl MergeEditorView {
         &self,
         file_label: SharedString,
         total: usize,
+        stop_count: usize,
         selected_index: usize,
-        nav_enabled: bool,
         view_mode: MergeViewMode,
         is_dirty: bool,
         cx: &mut Context<Self>,
@@ -2314,10 +2652,10 @@ impl MergeEditorView {
             .when(view_mode == MergeViewMode::Cards, |header| {
                 header
                     .child(
-                        Label::new(if total == 0 {
+                        Label::new(if stop_count == 0 {
                             "0 conflicts".to_string()
                         } else {
-                            format!("{} of {total}", selected_index + 1)
+                            format!("{} of {stop_count}", selected_index + 1)
                         })
                         .size(LabelSize::Small)
                         .color(Color::Muted),
@@ -2325,7 +2663,7 @@ impl MergeEditorView {
                     .child(
                         IconButton::new("merge-prev-conflict", IconName::ChevronLeft)
                             .icon_size(IconSize::Small)
-                            .disabled(!nav_enabled)
+                            .disabled(stop_count < 2)
                             .tooltip(Tooltip::text("Previous conflict"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.select_prev_conflict(window, cx);
@@ -2334,7 +2672,7 @@ impl MergeEditorView {
                     .child(
                         IconButton::new("merge-next-conflict", IconName::ChevronRight)
                             .icon_size(IconSize::Small)
-                            .disabled(!nav_enabled)
+                            .disabled(stop_count < 2)
                             .tooltip(Tooltip::text("Next conflict"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.select_next_conflict(window, cx);
@@ -2513,19 +2851,30 @@ impl MergeEditorView {
     /// The result pane's header, with the conflict counter, the arrows that
     /// step through the conflicts, and Reset.
     fn render_result_header(&self, cx: &Context<Self>) -> AnyElement {
-        let total = self.conflict_set.read(cx).snapshot.conflicts.len();
-        let position: SharedString = if total == 0 {
-            "No conflicts left".into()
+        let stops = self.stops(cx);
+        let total = stops.len();
+        let index = self.selected_stop_index(total);
+        let snapshot = self.buffer.read(cx).snapshot();
+        let rows = stops
+            .get(index)
+            .map(|stop| anchor_rows(&snapshot, &stop.range));
+        let position: SharedString = if self.seeded {
+            let conflicts_left = match self.conflict_set.read(cx).snapshot.conflicts.len() {
+                0 => "no conflicts left".to_string(),
+                1 => "1 conflict left".to_string(),
+                count => format!("{count} conflicts left"),
+            };
+            match rows {
+                Some(rows) => format!(
+                    "{} of {total}, lines {}-{} · {conflicts_left}",
+                    index + 1,
+                    rows.start + 1,
+                    rows.end
+                )
+                .into(),
+                None => "No changes or conflicts".into(),
+            }
         } else {
-            let snapshot = self.buffer.read(cx).snapshot();
-            let index = self.selected_index.min(total - 1);
-            let rows = self
-                .conflict_set
-                .read(cx)
-                .snapshot
-                .conflicts
-                .get(index)
-                .map(|conflict| anchor_rows(&snapshot, &conflict.range));
             match rows {
                 Some(rows) => format!(
                     "Conflict {} of {total}, lines {}-{}",
@@ -2534,24 +2883,42 @@ impl MergeEditorView {
                     rows.end
                 )
                 .into(),
-                None => format!("Conflict {} of {total}", index + 1).into(),
+                None => "No conflicts left".into(),
             }
+        };
+        let (prev_tooltip, next_tooltip) = if self.seeded {
+            ("Previous change or conflict", "Next change or conflict")
+        } else {
+            ("Previous conflict", "Next conflict")
         };
         h_flex()
             .flex_1()
             .gap_2()
             .child(Label::new("Result").size(LabelSize::Small))
             .child(div().flex_1())
-            .child(
+            .child(if self.seeded && total > 0 {
+                // Clicking the counter steps through the file and starts over
+                // after the last one.
+                Button::new("result-position", position)
+                    .style(ButtonStyle::Subtle)
+                    .label_size(LabelSize::Small)
+                    .color(Color::Accent)
+                    .tooltip(Tooltip::text(next_tooltip))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.select_next_stop_wrapping(window, cx);
+                    }))
+                    .into_any_element()
+            } else {
                 Label::new(position)
                     .size(LabelSize::Small)
-                    .color(Color::Accent),
-            )
+                    .color(Color::Accent)
+                    .into_any_element()
+            })
             .child(
                 IconButton::new("result-prev-conflict", IconName::ChevronUp)
                     .icon_size(IconSize::Small)
                     .disabled(total < 2)
-                    .tooltip(Tooltip::text("Previous conflict"))
+                    .tooltip(Tooltip::text(prev_tooltip))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.select_prev_conflict(window, cx);
                     })),
@@ -2560,7 +2927,7 @@ impl MergeEditorView {
                 IconButton::new("result-next-conflict", IconName::ChevronDown)
                     .icon_size(IconSize::Small)
                     .disabled(total < 2)
-                    .tooltip(Tooltip::text("Next conflict"))
+                    .tooltip(Tooltip::text(next_tooltip))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.select_next_conflict(window, cx);
                     })),
@@ -2662,49 +3029,74 @@ impl MergeEditorView {
         let mut kept = Vec::new();
         let choices = std::mem::take(&mut self.choices)
             .into_iter()
-            .map(|choice| (choice.text(), choice));
+            .map(|choice| (choice.text(), true, choice));
         // Conflicts that opened resolved and were unchecked hold their markers.
         let unchecked = std::mem::take(&mut self.unchecked_opened_choices)
             .into_iter()
-            .map(|choice| (Some(choice.original.clone()), choice));
-        for (expected, mut choice) in choices.chain(unchecked) {
+            .map(|choice| (Some(choice.original.clone()), false, choice));
+        for (expected, is_choice, mut choice) in choices.chain(unchecked) {
             let current: String = snapshot.text_for_range(choice.range.clone()).collect();
             if expected.as_deref() != Some(current.as_str()) {
+                // Markers edited by hand are still a conflict in the file.
+                if is_choice {
+                    self.remember_choice_conflict(&choice, &snapshot);
+                }
                 continue;
             }
             let range =
                 choice.range.start.to_offset(&snapshot)..choice.range.end.to_offset(&snapshot);
-            if current != choice.opened_text {
+            let own_edit = (current != choice.opened_text).then(|| {
                 edits.push((range.clone(), choice.opened_text.clone()));
-            }
+                edits.len() - 1
+            });
             choice.take_ours = choice.opened_take_ours;
             choice.take_theirs = choice.opened_take_theirs;
-            if choice.text().is_some() {
-                kept.push((range, choice));
+            if choice.text().is_some() || !choice.persistent {
+                kept.push((range, own_edit, choice));
             }
+        }
+        // Conflicts that opened resolved get their choice back.
+        for (range, _) in &edits {
+            self.forget_conflicts_in(range, &snapshot);
+        }
+        // Where each edit's text lands. Two choices can sit at the same empty
+        // spot, so each edit is found by its index rather than its range.
+        let mut order: Vec<usize> = (0..edits.len()).collect();
+        order.sort_by_key(|&index| (edits[index].0.start, edits[index].0.end));
+        let mut landed = vec![0; edits.len()];
+        let mut delta: isize = 0;
+        for &index in &order {
+            let (edited, text) = &edits[index];
+            landed[index] = edited.start.saturating_add_signed(delta);
+            delta += text.len() as isize - edited.len() as isize;
         }
         if !edits.is_empty() {
-            edits.sort_by_key(|(range, _)| (range.start, range.end));
+            let sorted: Vec<_> = order.iter().map(|&index| edits[index].clone()).collect();
             self.buffer
-                .update(cx, |buffer, cx| buffer.edit(edits.clone(), None, cx));
+                .update(cx, |buffer, cx| buffer.edit(sorted, None, cx));
         }
-        // Each kept choice now holds the text it opened with; find where it
-        // landed after the edits before it.
+        // Each kept choice now holds the text it opened with, or for a
+        // conflict resolved by checkbox, its markers.
         let snapshot = self.buffer.read(cx).snapshot();
-        kept.sort_by_key(|(range, _)| (range.start, range.end));
-        let mut delta: isize = 0;
-        let mut edits = edits.iter().peekable();
-        for (range, mut choice) in kept {
-            // Edits that end where this choice starts are before it too, unless
-            // it's this choice's own edit.
-            while let Some((edited, text)) =
-                edits.next_if(|(edited, _)| edited.end <= range.start && *edited != range)
-            {
-                delta += text.len() as isize - edited.len() as isize;
-            }
-            let start = range.start.saturating_add_signed(delta);
+        for (range, own_edit, mut choice) in kept {
+            let start = match own_edit {
+                Some(index) => landed[index],
+                // Edits that end where this choice starts are before it too.
+                None => {
+                    let delta: isize = edits
+                        .iter()
+                        .filter(|(edited, _)| edited.end <= range.start)
+                        .map(|(edited, text)| text.len() as isize - edited.len() as isize)
+                        .sum();
+                    range.start.saturating_add_signed(delta)
+                }
+            };
             choice.range = region_anchors(&snapshot, start, start + choice.opened_text.len());
-            self.choices.push(choice);
+            if choice.text().is_some() {
+                self.choices.push(choice);
+            } else {
+                self.remember_choice_conflict(&choice, &snapshot);
+            }
         }
         self.refresh_change_highlights(cx);
         cx.notify();
@@ -2823,6 +3215,8 @@ pub fn open_merge_tool_editor(
         view.merge_tool = true;
         if view.conflict_set.read(cx).snapshot.conflicts.is_empty() {
             view.seed_from_stages(cx);
+            // The view scrolled to its first stop before seeding made any.
+            view.scroll_split_to_selected(window, cx);
         }
         view
     });
@@ -3185,10 +3579,38 @@ fn main() {
             assert_eq!(view.conflict_set.read(cx).snapshot.conflicts.len(), 1);
             assert!(view.has_written_conflicts_left(cx));
         });
+        // Resolved by checkbox, the conflict is one stop at once, before the
+        // conflict set parses the file again.
+        let conflict = view.read_with(cx, |view, cx| {
+            CheckboxTarget::Conflict(
+                view.conflict_set.read(cx).snapshot.conflicts[0]
+                    .range
+                    .clone(),
+            )
+        });
+        view.update(cx, |view, cx| {
+            view.toggle_side(&conflict, ConflictSide::Ours, cx);
+            assert_eq!(view.stops(cx).len(), 1);
+        });
+        let target = view.read_with(cx, |view, _| {
+            CheckboxTarget::Choice(view.choices[0].range.clone())
+        });
+        view.update(cx, |view, cx| {
+            view.toggle_side(&target, ConflictSide::Ours, cx)
+        });
+        cx.run_until_parked();
         view.update(cx, |view, cx| view.resolve_all(ConflictSide::Theirs, cx));
         cx.run_until_parked();
         view.read_with(cx, |view, cx| {
             assert_eq!(view.buffer_text(cx), "x\n3\ny\n");
+            // Resolved in the result rather than by checkbox, the conflict is
+            // still a stop.
+            let stops = view.stops(cx);
+            assert_eq!(stops.len(), 1);
+            assert_eq!(stops[0].conflict, None);
+            let snapshot = view.buffer.read(cx).snapshot();
+            let text: String = snapshot.text_for_range(stops[0].range.clone()).collect();
+            assert_eq!(text, "3\n");
         });
 
         // An empty file is filled in with every one-sided change taken, and
@@ -3234,6 +3656,674 @@ fn main() {
                 "a\n<<<<<<< LOCAL\nb\n=======\nB\n>>>>>>> REMOTE\n"
             );
             assert!(view.has_written_conflicts_left(cx));
+        });
+    }
+
+    /// For a merge tool's file that came without markers, changes are stepped
+    /// through like conflicts, and the side panes color what each side changed
+    /// from the base rather than every line the template renders differently.
+    #[gpui::test]
+    async fn test_merge_tool_changes_are_stops(cx: &mut TestAppContext) {
+        init_test(cx);
+        // chezmoi's setup again: the template source has `{{ .ip }}` where the
+        // rendered versions have the address, which neither side changed.
+        let base = "host\n10.0.0.5\nport 1\nuser a\nshell sh\n";
+        let theirs = "host\n10.0.0.5\nport 2\nuser a\nshell zsh\n";
+        let source = "host\n{{ .ip }}\nport 1\nuser a\nshell sh\n";
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/scratch"), json!({ "source.txt": source }))
+            .await;
+        let project = Project::test(fs.clone(), [Path::new(path!("/scratch"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        cx.run_until_parked();
+
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/scratch/source.txt"), cx)
+            })
+            .await
+            .unwrap();
+        let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+        let conflict_set = git_store
+            .update(cx, |git_store, cx| {
+                git_store.open_merge_tool_conflict_set(buffer.clone(), cx)
+            })
+            .await;
+        let view = workspace.update_in(cx, |workspace, window, cx| {
+            open_merge_tool_editor(
+                workspace,
+                buffer.clone(),
+                conflict_set,
+                ConflictStages {
+                    base: Some(base.into()),
+                    ours: Some(base.into()),
+                    theirs: Some(theirs.into()),
+                    binary: false,
+                },
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(SPLIT_REFRESH_DEBOUNCE);
+        cx.run_until_parked();
+
+        view.read_with(cx, |view, cx| {
+            let split = view.split.as_ref().expect("split view should be built");
+            assert_eq!(split.ours.changes, vec![], "ours is the base");
+            assert_eq!(split.base.changes, vec![]);
+            assert_eq!(
+                split.theirs.changes,
+                vec![
+                    SideChange {
+                        rows: 2..3,
+                        kind: ChangeKind::Modified,
+                    },
+                    SideChange {
+                        rows: 4..5,
+                        kind: ChangeKind::Modified,
+                    },
+                ],
+                "the templated address isn't colored, only what theirs changed"
+            );
+            assert_eq!(view.stops(cx).len(), 2);
+            assert_eq!(view.selected_index, 0);
+        });
+
+        // Next stops at the second change, and the counter starts over after it.
+        view.update_in(cx, |view, window, cx| view.select_next_conflict(window, cx));
+        view.read_with(cx, |view, _| assert_eq!(view.selected_index, 1));
+        view.update_in(cx, |view, window, cx| view.select_next_conflict(window, cx));
+        view.read_with(cx, |view, _| assert_eq!(view.selected_index, 1));
+        view.update_in(cx, |view, window, cx| {
+            view.select_next_stop_wrapping(window, cx)
+        });
+        view.read_with(cx, |view, _| assert_eq!(view.selected_index, 0));
+
+        // Card view shows only conflicts, so it has nothing to step through.
+        view.update_in(cx, |view, window, cx| view.toggle_view_mode(window, cx));
+        view.read_with(cx, |view, cx| assert_eq!(view.stops(cx).len(), 0));
+        view.update_in(cx, |view, window, cx| view.toggle_view_mode(window, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| assert_eq!(view.stops(cx).len(), 2));
+    }
+
+    /// A conflict resolved in the result stays a stop even when it collapses
+    /// right next to a change, and one that's moved, or moved back by undo,
+    /// leaves no stop behind.
+    #[gpui::test]
+    async fn test_resolved_and_moved_conflicts_keep_one_stop(cx: &mut TestAppContext) {
+        init_test(cx);
+        let base = "a\nb\nc\nd\ne\nf\n";
+        let ours = "a\nB1\nc\nd\ne\nf\n";
+        let theirs = "a\nB2\nc\nD\ne\nf\n";
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/scratch"),
+            json!({ "collapsed.txt": base, "moved.txt": base }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [Path::new(path!("/scratch"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        cx.run_until_parked();
+
+        let mut views = Vec::new();
+        for name in ["collapsed.txt", "moved.txt"] {
+            let buffer = project
+                .update(cx, |project, cx| {
+                    project.open_local_buffer(Path::new(path!("/scratch")).join(name), cx)
+                })
+                .await
+                .unwrap();
+            let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+            let conflict_set = git_store
+                .update(cx, |git_store, cx| {
+                    git_store.open_merge_tool_conflict_set(buffer.clone(), cx)
+                })
+                .await;
+            let view = workspace.update_in(cx, |workspace, window, cx| {
+                open_merge_tool_editor(
+                    workspace,
+                    buffer.clone(),
+                    conflict_set,
+                    ConflictStages {
+                        base: Some(base.into()),
+                        ours: Some(ours.into()),
+                        theirs: Some(theirs.into()),
+                        binary: false,
+                    },
+                    window,
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+            cx.executor().advance_clock(SPLIT_REFRESH_DEBOUNCE);
+            cx.run_until_parked();
+            view.read_with(cx, |view, cx| {
+                assert_eq!(view.stops(cx).len(), 2, "the conflict and the change to d")
+            });
+            views.push((buffer, view));
+        }
+        let settle = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.executor().advance_clock(SPLIT_REFRESH_DEBOUNCE);
+            cx.run_until_parked();
+        };
+        // Where the conflict block starts, and where the line after it starts.
+        let block = |buffer: &Entity<Buffer>, cx: &mut VisualTestContext| {
+            buffer.read_with(cx, |buffer, _| {
+                let text = buffer.text();
+                let start = text.find("<<<<<<<").expect("the conflict's markers");
+                let last_marker = start + text[start..].find(">>>>>>>").unwrap();
+                let end = last_marker + text[last_marker..].find('\n').unwrap() + 1;
+                (start, end)
+            })
+        };
+
+        // Deleting the conflict and the line after it leaves it resolved to
+        // nothing, right where the change to d starts.
+        let (buffer, view) = &views[0];
+        let (start, end) = block(buffer, cx);
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(start..end + "c\n".len(), "")], None, cx)
+        });
+        settle(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(buffer.read(cx).text(), "a\nd\ne\nf\n");
+            assert_eq!(
+                view.stops(cx).len(),
+                2,
+                "the resolved conflict should stay a stop next to the change"
+            );
+        });
+
+        // Cutting the conflict and pasting it at the end moves its stop there.
+        let (buffer, view) = &views[1];
+        let (start, end) = block(buffer, cx);
+        let cut: String =
+            buffer.read_with(cx, |buffer, _| buffer.text_for_range(start..end).collect());
+        buffer.update(cx, |buffer, cx| buffer.edit([(start..end, "")], None, cx));
+        settle(cx);
+        buffer.update(cx, |buffer, cx| {
+            let len = buffer.len();
+            buffer.edit([(len..len, cut.as_str())], None, cx)
+        });
+        settle(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.stops(cx).len(), 2, "the change and the moved conflict");
+        });
+        let (start, end) = block(buffer, cx);
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(start..end, "B2\n")], None, cx)
+        });
+        settle(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.stops(cx).len(),
+                2,
+                "the change and the conflict resolved at its new spot"
+            );
+        });
+
+        // Undoing the move puts the conflict back where it was, and its stop
+        // follows it again.
+        // Edits this close together may undo as one, so undo until it's back.
+        for _ in 0..3 {
+            if buffer.read_with(cx, |buffer, _| buffer.text().starts_with("a\n<<<<<<<")) {
+                break;
+            }
+            buffer.update(cx, |buffer, cx| buffer.undo(cx));
+            settle(cx);
+        }
+        view.read_with(cx, |view, cx| {
+            assert!(buffer.read(cx).text().starts_with("a\n<<<<<<<"));
+            assert_eq!(view.stops(cx).len(), 2, "the conflict and the change");
+        });
+    }
+
+    /// A conflict resolved by checkbox gets its stop back as a conflict when
+    /// its choice goes away: edited by hand until it's stale, or unchecked
+    /// back to markers, even with another conflict that has the same sides.
+    #[gpui::test]
+    async fn test_checkbox_resolved_conflicts_keep_their_stop(cx: &mut TestAppContext) {
+        init_test(cx);
+        let one = ("a\nb\nc\n", "a\nB1\nc\n", "a\nB2\nc\n");
+        let twins = (
+            "a\nb\nc\nd\nb\ne\n",
+            "a\nB1\nc\nd\nB1\ne\n",
+            "a\nB2\nc\nd\nB2\ne\n",
+        );
+        let empty_side = ("a\nb\nc\n", "a\nc\n", "a\nB1\nc\n");
+        let files = [
+            ("edited.txt", one),
+            ("edited_reset.txt", one),
+            ("twins.txt", twins),
+            ("empty_side.txt", empty_side),
+            ("deleted.txt", one),
+        ];
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/scratch"),
+            json!({
+                "edited.txt": one.0,
+                "edited_reset.txt": one.0,
+                "twins.txt": twins.0,
+                "empty_side.txt": empty_side.0,
+                "deleted.txt": one.0,
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [Path::new(path!("/scratch"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        cx.run_until_parked();
+        let settle = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.executor().advance_clock(SPLIT_REFRESH_DEBOUNCE);
+            cx.run_until_parked();
+        };
+
+        let mut views = Vec::new();
+        for (name, (base, ours, theirs)) in files {
+            let buffer = project
+                .update(cx, |project, cx| {
+                    project.open_local_buffer(Path::new(path!("/scratch")).join(name), cx)
+                })
+                .await
+                .unwrap();
+            let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+            let conflict_set = git_store
+                .update(cx, |git_store, cx| {
+                    git_store.open_merge_tool_conflict_set(buffer.clone(), cx)
+                })
+                .await;
+            let view = workspace.update_in(cx, |workspace, window, cx| {
+                open_merge_tool_editor(
+                    workspace,
+                    buffer.clone(),
+                    conflict_set,
+                    ConflictStages {
+                        base: Some(base.into()),
+                        ours: Some(ours.into()),
+                        theirs: Some(theirs.into()),
+                        binary: false,
+                    },
+                    window,
+                    cx,
+                )
+            });
+            settle(cx);
+            views.push((buffer, view));
+        }
+        let conflict =
+            |view: &Entity<MergeEditorView>, index: usize, cx: &mut VisualTestContext| {
+                view.read_with(cx, |view, cx| {
+                    CheckboxTarget::Conflict(
+                        view.conflict_set.read(cx).snapshot.conflicts[index]
+                            .range
+                            .clone(),
+                    )
+                })
+            };
+        let choice = |view: &Entity<MergeEditorView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                CheckboxTarget::Choice(view.choices[0].range.clone())
+            })
+        };
+        let stops = |view: &Entity<MergeEditorView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, cx| view.stops(cx).len())
+        };
+
+        // Edited by hand after taking ours, the choice is stale and dropped
+        // by its checkbox or by Reset, and the conflict is a stop again.
+        for (index, reset) in [(0, false), (1, true)] {
+            let (buffer, view) = &views[index];
+            assert_eq!(stops(view, cx), 1);
+            let target = conflict(view, 0, cx);
+            view.update(cx, |view, cx| {
+                view.toggle_side(&target, ConflictSide::Ours, cx)
+            });
+            settle(cx);
+            assert_eq!(stops(view, cx), 1, "the choice stands in for the conflict");
+            buffer.update(cx, |buffer, cx| {
+                let at = buffer.text().find("B1").unwrap() + 1;
+                buffer.edit([(at..at, " and 2")], None, cx)
+            });
+            let target = choice(view, cx);
+            view.update(cx, |view, cx| {
+                if reset {
+                    view.reset_choices(cx)
+                } else {
+                    view.toggle_side(&target, ConflictSide::Theirs, cx)
+                }
+            });
+            settle(cx);
+            view.read_with(cx, |view, cx| {
+                assert!(view.choices.is_empty(), "the stale choice is dropped");
+                assert_eq!(view.stops(cx).len(), 1, "the conflict should keep its stop");
+            });
+        }
+
+        // With two conflicts that have the same sides, one resolved by hand
+        // keeps its stop when the other is resolved by checkbox and then
+        // unchecked back to markers.
+        let (buffer, view) = &views[2];
+        assert_eq!(stops(view, cx), 2);
+        buffer.update(cx, |buffer, cx| {
+            let text = buffer.text();
+            let start = text.find("<<<<<<<").unwrap();
+            let last_marker = start + text[start..].find(">>>>>>>").unwrap();
+            let end = last_marker + text[last_marker..].find('\n').unwrap() + 1;
+            buffer.edit([(start..end, "custom\n")], None, cx)
+        });
+        settle(cx);
+        assert_eq!(stops(view, cx), 2);
+        let target = conflict(view, 0, cx);
+        view.update(cx, |view, cx| {
+            view.toggle_side(&target, ConflictSide::Ours, cx)
+        });
+        settle(cx);
+        assert_eq!(stops(view, cx), 2);
+        let target = choice(view, cx);
+        view.update(cx, |view, cx| {
+            view.toggle_side(&target, ConflictSide::Ours, cx)
+        });
+        settle(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.conflict_set.read(cx).snapshot.conflicts.len(), 1);
+            assert_eq!(
+                view.stops(cx).len(),
+                2,
+                "the conflict resolved by hand should keep its stop"
+            );
+        });
+
+        // Text typed where an empty choice was, then dropped by Reset, keeps
+        // markers typed right after it out of its conflict.
+        let (buffer, view) = &views[3];
+        let target = conflict(view, 0, cx);
+        view.update(cx, |view, cx| {
+            view.toggle_side(&target, ConflictSide::Ours, cx)
+        });
+        settle(cx);
+        assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), "a\nc\n");
+        buffer.update(cx, |buffer, cx| buffer.edit([(2..2, "hand\n")], None, cx));
+        view.update(cx, |view, cx| view.reset_choices(cx));
+        settle(cx);
+        assert_eq!(stops(view, cx), 1);
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit(
+                [(7..7, "<<<<<<< ours\nX\n=======\nY\n>>>>>>> theirs\n")],
+                None,
+                cx,
+            )
+        });
+        settle(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.conflict_set.read(cx).snapshot.conflicts.len(), 1);
+            assert_eq!(
+                view.stops(cx).len(),
+                2,
+                "typed markers should be a stop of their own"
+            );
+        });
+
+        // A choice whose text was deleted by hand, then dropped by Reset,
+        // keeps markers typed where it was out of its conflict.
+        let (buffer, view) = &views[4];
+        let target = conflict(view, 0, cx);
+        view.update(cx, |view, cx| {
+            view.toggle_side(&target, ConflictSide::Ours, cx)
+        });
+        settle(cx);
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "a\nB1\nc\n"
+        );
+        buffer.update(cx, |buffer, cx| buffer.edit([(2..5, "")], None, cx));
+        view.update(cx, |view, cx| view.reset_choices(cx));
+        settle(cx);
+        assert_eq!(stops(view, cx), 1);
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit(
+                [(2..2, "<<<<<<< ours\nX\n=======\nY\n>>>>>>> theirs\n")],
+                None,
+                cx,
+            )
+        });
+        settle(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.conflict_set.read(cx).snapshot.conflicts.len(), 1);
+            assert_eq!(
+                view.stops(cx).len(),
+                2,
+                "typed markers should be a stop of their own"
+            );
+        });
+    }
+
+    /// Markers put back by unchecking or Reset count once, wherever they
+    /// land: at the same spot as another conflict's, or before the conflicts
+    /// are parsed again.
+    #[gpui::test]
+    async fn test_restored_conflicts_count_once(cx: &mut TestAppContext) {
+        init_test(cx);
+        let files = [
+            (
+                "same_spot.txt",
+                ("a\nb\nc\nb\nd\n", "a\nc\nd\n", "a\nB2\nc\nB2\nd\n"),
+            ),
+            ("unparsed.txt", ("a\nb\nc\n", "a\nB1\nc\n", "a\nB2\nc\n")),
+        ];
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/scratch"),
+            json!({
+                "same_spot.txt": files[0].1.0,
+                "unparsed.txt": files[1].1.0,
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [Path::new(path!("/scratch"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        cx.run_until_parked();
+        let settle = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.executor().advance_clock(SPLIT_REFRESH_DEBOUNCE);
+            cx.run_until_parked();
+        };
+
+        let mut views = Vec::new();
+        for (name, (base, ours, theirs)) in files {
+            let buffer = project
+                .update(cx, |project, cx| {
+                    project.open_local_buffer(Path::new(path!("/scratch")).join(name), cx)
+                })
+                .await
+                .unwrap();
+            let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+            let conflict_set = git_store
+                .update(cx, |git_store, cx| {
+                    git_store.open_merge_tool_conflict_set(buffer.clone(), cx)
+                })
+                .await;
+            let view = workspace.update_in(cx, |workspace, window, cx| {
+                open_merge_tool_editor(
+                    workspace,
+                    buffer.clone(),
+                    conflict_set,
+                    ConflictStages {
+                        base: Some(base.into()),
+                        ours: Some(ours.into()),
+                        theirs: Some(theirs.into()),
+                        binary: false,
+                    },
+                    window,
+                    cx,
+                )
+            });
+            settle(cx);
+            views.push((buffer, view));
+        }
+        let distinct_stops = |view: &Entity<MergeEditorView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                let snapshot = view.buffer.read(cx).snapshot();
+                let mut starts: Vec<usize> = view
+                    .stops(cx)
+                    .iter()
+                    .map(|stop| stop.range.start.to_offset(&snapshot))
+                    .collect();
+                let count = starts.len();
+                starts.dedup();
+                assert_eq!(starts.len(), count, "no two stops at one spot");
+                count
+            })
+        };
+        let conflict =
+            |view: &Entity<MergeEditorView>, index: usize, cx: &mut VisualTestContext| {
+                view.read_with(cx, |view, cx| {
+                    CheckboxTarget::Conflict(
+                        view.conflict_set.read(cx).snapshot.conflicts[index]
+                            .range
+                            .clone(),
+                    )
+                })
+            };
+
+        // Two conflicts resolved to nothing and squeezed to one spot get their
+        // markers back from Reset one after the other, each with its stop.
+        let (buffer, view) = &views[0];
+        assert_eq!(distinct_stops(view, cx), 2);
+        for _ in 0..2 {
+            let target = conflict(view, 0, cx);
+            view.update(cx, |view, cx| {
+                view.toggle_side(&target, ConflictSide::Ours, cx)
+            });
+            settle(cx);
+        }
+        buffer.update(cx, |buffer, cx| {
+            let at = buffer.text().find("c\n").unwrap();
+            buffer.edit([(at..at + 2, "")], None, cx)
+        });
+        view.update(cx, |view, cx| view.reset_choices(cx));
+        settle(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.conflict_set.read(cx).snapshot.conflicts.len(), 2);
+            assert_eq!(view.seen_conflicts.len(), 2);
+        });
+        assert_eq!(distinct_stops(view, cx), 2);
+
+        // Unchecked before the conflicts are parsed again, a conflict counts
+        // once, not as its old parse and its markers both.
+        let (_, view) = &views[1];
+        let target = conflict(view, 0, cx);
+        view.update(cx, |view, cx| {
+            view.toggle_side(&target, ConflictSide::Ours, cx);
+            let choice = CheckboxTarget::Choice(view.choices[0].range.clone());
+            view.toggle_side(&choice, ConflictSide::Ours, cx);
+            assert_eq!(view.stops(cx).len(), 1);
+        });
+        settle(cx);
+        assert_eq!(distinct_stops(view, cx), 1);
+    }
+
+    /// Card view stops only at conflicts and split view at changes too, so
+    /// switching views keeps the selection on the same place, not the same
+    /// index.
+    #[gpui::test]
+    async fn test_switching_views_keeps_the_selected_stop(cx: &mut TestAppContext) {
+        init_test(cx);
+        let base = "a\nb\nc\nd\ne\n";
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/scratch"), json!({ "merged.txt": base }))
+            .await;
+        let project = Project::test(fs.clone(), [Path::new(path!("/scratch"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        cx.run_until_parked();
+
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/scratch/merged.txt"), cx)
+            })
+            .await
+            .unwrap();
+        let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+        let conflict_set = git_store
+            .update(cx, |git_store, cx| {
+                git_store.open_merge_tool_conflict_set(buffer.clone(), cx)
+            })
+            .await;
+        // Theirs alone changed the first line, and both changed the fourth.
+        let view = workspace.update_in(cx, |workspace, window, cx| {
+            open_merge_tool_editor(
+                workspace,
+                buffer.clone(),
+                conflict_set,
+                ConflictStages {
+                    base: Some(base.into()),
+                    ours: Some("a\nb\nc\nD1\ne\n".into()),
+                    theirs: Some("A\nb\nc\nD2\ne\n".into()),
+                    binary: false,
+                },
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        let selected_is_conflict = |view: &MergeEditorView, cx: &App| {
+            let stops = view.stops(cx);
+            stops[view.selected_stop_index(stops.len())]
+                .conflict
+                .is_some()
+        };
+        view.update_in(cx, |view, window, cx| view.select_next_conflict(window, cx));
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.stops(cx).len(), 2);
+            assert_eq!(view.selected_index, 1);
+            assert!(selected_is_conflict(view, cx));
+        });
+        view.update_in(cx, |view, window, cx| view.toggle_view_mode(window, cx));
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.stops(cx).len(), 1);
+            assert_eq!(view.selected_index, 0);
+        });
+        view.update_in(cx, |view, window, cx| view.toggle_view_mode(window, cx));
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.selected_index, 1);
+            assert!(selected_is_conflict(view, cx));
+        });
+
+        // The change has no card, so card view selects the conflict after it.
+        view.update_in(cx, |view, window, cx| view.select_prev_conflict(window, cx));
+        view.update_in(cx, |view, window, cx| view.toggle_view_mode(window, cx));
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.selected_index, 0);
+            assert!(selected_is_conflict(view, cx));
         });
     }
 
@@ -3530,7 +4620,10 @@ fn main() {
             let split = view.split.as_ref().expect("split view should be built");
             for pane in split.side_panes() {
                 assert_eq!(
-                    pane.buffer.read(cx).language().map(|language| language.name()),
+                    pane.buffer
+                        .read(cx)
+                        .language()
+                        .map(|language| language.name()),
                     Some(rust.name()),
                     "every side pane should take the file's language"
                 );
