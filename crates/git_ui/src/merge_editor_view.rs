@@ -1235,6 +1235,20 @@ impl MergeEditorView {
         }
     }
 
+    /// Remembers the conflict a checkbox choice stood in for, now that the
+    /// choice is gone and the conflict is at `range`: back in markers, or
+    /// resolved in the result by an edit that made the choice stale.
+    fn remember_choice_conflict(&mut self, choice: &ConflictChoice, range: Range<Anchor>) {
+        if choice.persistent {
+            return;
+        }
+        self.seen_conflicts.push(SeenConflict {
+            range,
+            ours: choice.ours.clone(),
+            theirs: choice.theirs.clone(),
+        });
+    }
+
     /// Forgets the conflicts in `range`, which a checkbox choice is about to
     /// replace and then stands in for.
     fn forget_conflicts_in(&mut self, range: &Range<usize>, snapshot: &BufferSnapshot) {
@@ -2184,6 +2198,7 @@ impl MergeEditorView {
                 let expected = choice.text();
                 let current: String = snapshot.text_for_range(choice.range.clone()).collect();
                 if expected.as_deref() != Some(current.as_str()) {
+                    self.remember_choice_conflict(&choice, choice.range.clone());
                     self.refresh_change_highlights(cx);
                     return;
                 }
@@ -2214,8 +2229,11 @@ impl MergeEditorView {
         choice.range = region_anchors(&snapshot, start, start + replacement.len());
         if new_text.is_some() || choice.persistent {
             self.choices.push(choice);
-        } else if choice.opened_take_ours || choice.opened_take_theirs {
-            self.unchecked_opened_choices.push(choice);
+        } else {
+            self.remember_choice_conflict(&choice, choice.range.clone());
+            if choice.opened_take_ours || choice.opened_take_theirs {
+                self.unchecked_opened_choices.push(choice);
+            }
         }
         cx.notify();
     }
@@ -2983,14 +3001,18 @@ impl MergeEditorView {
         let mut kept = Vec::new();
         let choices = std::mem::take(&mut self.choices)
             .into_iter()
-            .map(|choice| (choice.text(), choice));
+            .map(|choice| (choice.text(), true, choice));
         // Conflicts that opened resolved and were unchecked hold their markers.
         let unchecked = std::mem::take(&mut self.unchecked_opened_choices)
             .into_iter()
-            .map(|choice| (Some(choice.original.clone()), choice));
-        for (expected, mut choice) in choices.chain(unchecked) {
+            .map(|choice| (Some(choice.original.clone()), false, choice));
+        for (expected, is_choice, mut choice) in choices.chain(unchecked) {
             let current: String = snapshot.text_for_range(choice.range.clone()).collect();
             if expected.as_deref() != Some(current.as_str()) {
+                // Markers edited by hand are still a conflict in the file.
+                if is_choice {
+                    self.remember_choice_conflict(&choice, choice.range.clone());
+                }
                 continue;
             }
             let range =
@@ -3000,7 +3022,7 @@ impl MergeEditorView {
             }
             choice.take_ours = choice.opened_take_ours;
             choice.take_theirs = choice.opened_take_theirs;
-            if choice.text().is_some() {
+            if choice.text().is_some() || !choice.persistent {
                 kept.push((range, choice));
             }
         }
@@ -3013,8 +3035,9 @@ impl MergeEditorView {
             self.buffer
                 .update(cx, |buffer, cx| buffer.edit(edits.clone(), None, cx));
         }
-        // Each kept choice now holds the text it opened with; find where it
-        // landed after the edits before it.
+        // Each kept choice now holds the text it opened with, or for a
+        // conflict resolved by checkbox, its markers; find where it landed
+        // after the edits before it.
         let snapshot = self.buffer.read(cx).snapshot();
         kept.sort_by_key(|(range, _)| (range.start, range.end));
         let mut delta: isize = 0;
@@ -3029,7 +3052,11 @@ impl MergeEditorView {
             }
             let start = range.start.saturating_add_signed(delta);
             choice.range = region_anchors(&snapshot, start, start + choice.opened_text.len());
-            self.choices.push(choice);
+            if choice.text().is_some() {
+                self.choices.push(choice);
+            } else {
+                self.remember_choice_conflict(&choice, choice.range.clone());
+            }
         }
         self.refresh_change_highlights(cx);
         cx.notify();
@@ -3821,6 +3848,159 @@ fn main() {
         view.read_with(cx, |view, cx| {
             assert!(buffer.read(cx).text().starts_with("a\n<<<<<<<"));
             assert_eq!(view.stops(cx).len(), 2, "the conflict and the change");
+        });
+    }
+
+    /// A conflict resolved by checkbox gets its stop back as a conflict when
+    /// its choice goes away: edited by hand until it's stale, or unchecked
+    /// back to markers, even with another conflict that has the same sides.
+    #[gpui::test]
+    async fn test_checkbox_resolved_conflicts_keep_their_stop(cx: &mut TestAppContext) {
+        init_test(cx);
+        let one = ("a\nb\nc\n", "a\nB1\nc\n", "a\nB2\nc\n");
+        let twins = (
+            "a\nb\nc\nd\nb\ne\n",
+            "a\nB1\nc\nd\nB1\ne\n",
+            "a\nB2\nc\nd\nB2\ne\n",
+        );
+        let files = [
+            ("edited.txt", one),
+            ("edited_reset.txt", one),
+            ("twins.txt", twins),
+        ];
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/scratch"),
+            json!({ "edited.txt": one.0, "edited_reset.txt": one.0, "twins.txt": twins.0 }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [Path::new(path!("/scratch"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        cx.run_until_parked();
+        let settle = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.executor().advance_clock(SPLIT_REFRESH_DEBOUNCE);
+            cx.run_until_parked();
+        };
+
+        let mut views = Vec::new();
+        for (name, (base, ours, theirs)) in files {
+            let buffer = project
+                .update(cx, |project, cx| {
+                    project.open_local_buffer(Path::new(path!("/scratch")).join(name), cx)
+                })
+                .await
+                .unwrap();
+            let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+            let conflict_set = git_store
+                .update(cx, |git_store, cx| {
+                    git_store.open_merge_tool_conflict_set(buffer.clone(), cx)
+                })
+                .await;
+            let view = workspace.update_in(cx, |workspace, window, cx| {
+                open_merge_tool_editor(
+                    workspace,
+                    buffer.clone(),
+                    conflict_set,
+                    ConflictStages {
+                        base: Some(base.into()),
+                        ours: Some(ours.into()),
+                        theirs: Some(theirs.into()),
+                        binary: false,
+                    },
+                    window,
+                    cx,
+                )
+            });
+            settle(cx);
+            views.push((buffer, view));
+        }
+        let conflict =
+            |view: &Entity<MergeEditorView>, index: usize, cx: &mut VisualTestContext| {
+                view.read_with(cx, |view, cx| {
+                    CheckboxTarget::Conflict(
+                        view.conflict_set.read(cx).snapshot.conflicts[index]
+                            .range
+                            .clone(),
+                    )
+                })
+            };
+        let choice = |view: &Entity<MergeEditorView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                CheckboxTarget::Choice(view.choices[0].range.clone())
+            })
+        };
+        let stops = |view: &Entity<MergeEditorView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, cx| view.stops(cx).len())
+        };
+
+        // Edited by hand after taking ours, the choice is stale and dropped
+        // by its checkbox or by Reset, and the conflict is a stop again.
+        for (index, reset) in [(0, false), (1, true)] {
+            let (buffer, view) = &views[index];
+            assert_eq!(stops(view, cx), 1);
+            let target = conflict(view, 0, cx);
+            view.update(cx, |view, cx| {
+                view.toggle_side(&target, ConflictSide::Ours, cx)
+            });
+            settle(cx);
+            assert_eq!(stops(view, cx), 1, "the choice stands in for the conflict");
+            buffer.update(cx, |buffer, cx| {
+                let at = buffer.text().find("B1").unwrap() + 1;
+                buffer.edit([(at..at, " and 2")], None, cx)
+            });
+            let target = choice(view, cx);
+            view.update(cx, |view, cx| {
+                if reset {
+                    view.reset_choices(cx)
+                } else {
+                    view.toggle_side(&target, ConflictSide::Theirs, cx)
+                }
+            });
+            settle(cx);
+            view.read_with(cx, |view, cx| {
+                assert!(view.choices.is_empty(), "the stale choice is dropped");
+                assert_eq!(view.stops(cx).len(), 1, "the conflict should keep its stop");
+            });
+        }
+
+        // With two conflicts that have the same sides, one resolved by hand
+        // keeps its stop when the other is resolved by checkbox and then
+        // unchecked back to markers.
+        let (buffer, view) = &views[2];
+        assert_eq!(stops(view, cx), 2);
+        buffer.update(cx, |buffer, cx| {
+            let text = buffer.text();
+            let start = text.find("<<<<<<<").unwrap();
+            let last_marker = start + text[start..].find(">>>>>>>").unwrap();
+            let end = last_marker + text[last_marker..].find('\n').unwrap() + 1;
+            buffer.edit([(start..end, "custom\n")], None, cx)
+        });
+        settle(cx);
+        assert_eq!(stops(view, cx), 2);
+        let target = conflict(view, 0, cx);
+        view.update(cx, |view, cx| {
+            view.toggle_side(&target, ConflictSide::Ours, cx)
+        });
+        settle(cx);
+        assert_eq!(stops(view, cx), 2);
+        let target = choice(view, cx);
+        view.update(cx, |view, cx| {
+            view.toggle_side(&target, ConflictSide::Ours, cx)
+        });
+        settle(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.conflict_set.read(cx).snapshot.conflicts.len(), 1);
+            assert_eq!(
+                view.stops(cx).len(),
+                2,
+                "the conflict resolved by hand should keep its stop"
+            );
         });
     }
 
