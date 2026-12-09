@@ -147,22 +147,28 @@ pub fn set_node_dir_namespace(namespace: &str) {
         panic!("set_node_dir_namespace called after node_dir was initialized");
     }
     NODE_DIR_NAMESPACE.get_or_init(|| {
-        let sanitized: String = namespace
-            .chars()
-            .map(|character| {
-                if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
-                    character
-                } else {
-                    '-'
-                }
-            })
-            .collect();
+        let sanitized = sanitize_path_component(namespace);
         if sanitized.is_empty() {
             DEFAULT_NODE_DIR_NAMESPACE.to_string()
         } else {
             sanitized
         }
     });
+}
+
+/// Replaces every character of `value` that isn't safe in a single path
+/// component or file name with `-`.
+fn sanitize_path_component(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect()
 }
 
 /// Returns the directory holding the Node.js installation and npm cache used by
@@ -340,14 +346,10 @@ pub fn remote_server_state_dir() -> &'static PathBuf {
     REMOTE_SERVER_STATE.get_or_init(|| data_dir().join("server_state"))
 }
 
-/// The release channel the log file names are suffixed with, set only by
-/// [`set_log_file_channel`].
+/// The release channel the log file names are suffixed with. Fixed by
+/// [`set_log_file_channel`], or as unsuffixed by the first log file path
+/// lookup if that comes first, so every path handed out agrees.
 static LOG_FILE_CHANNEL: OnceLock<String> = OnceLock::new();
-
-/// Set once any log file path has been handed out, so a late
-/// [`set_log_file_channel`] can't leave paths that disagree.
-static LOG_FILE_NAMES_USED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 
 /// The channel whose log files keep their unsuffixed names.
 const UNSUFFIXED_LOG_FILE_CHANNEL: &str = "stable";
@@ -360,40 +362,38 @@ const UNSUFFIXED_LOG_FILE_CHANNEL: &str = "stable";
 /// log file overwrite each other's lines, and each launch rotates the log and
 /// truncates the telemetry log out from under the other build.
 ///
-/// Only the first call takes effect. Characters that are not safe in a file
-/// name are replaced.
+/// Characters that are not safe in a file name are replaced. Calling it again
+/// with the same channel does nothing.
 ///
 /// # Panics
 ///
-/// Panics if called after a log file path has been requested.
+/// Panics if the log file names were already fixed for another channel, by an
+/// earlier call or by a log file path lookup made before any call.
 pub fn set_log_file_channel(channel: &str) {
-    if LOG_FILE_NAMES_USED.load(std::sync::atomic::Ordering::SeqCst) {
-        panic!("set_log_file_channel called after a log file path was requested");
+    let sanitized = sanitize_path_component(channel);
+    // `set` and the lookup's `get_or_init` race on the same `OnceLock`, so a
+    // lookup on another thread either sees this channel or makes `set` fail
+    // here; it can never cache a name that disagrees with later lookups.
+    if let Err(sanitized) = LOG_FILE_CHANNEL.set(sanitized) {
+        let current = LOG_FILE_CHANNEL.get().map_or("", String::as_str);
+        if current != sanitized {
+            panic!(
+                "set_log_file_channel({sanitized:?}) called after the log file names were \
+                 fixed for channel {current:?}"
+            );
+        }
     }
-    LOG_FILE_CHANNEL.get_or_init(|| {
-        channel
-            .chars()
-            .map(|character| {
-                if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
-                    character
-                } else {
-                    '-'
-                }
-            })
-            .collect()
-    });
 }
 
 /// `stem` with the channel suffix from [`set_log_file_channel`], if any.
 fn log_file_stem(stem: &str) -> String {
-    LOG_FILE_NAMES_USED.store(true, std::sync::atomic::Ordering::SeqCst);
-    log_file_stem_for_channel(stem, LOG_FILE_CHANNEL.get().map(String::as_str))
+    log_file_stem_for_channel(stem, LOG_FILE_CHANNEL.get_or_init(String::new))
 }
 
-fn log_file_stem_for_channel(stem: &str, channel: Option<&str>) -> String {
+fn log_file_stem_for_channel(stem: &str, channel: &str) -> String {
     match channel {
-        None | Some("") | Some(UNSUFFIXED_LOG_FILE_CHANNEL) => stem.to_string(),
-        Some(channel) => format!("{stem}-{channel}"),
+        "" | UNSUFFIXED_LOG_FILE_CHANNEL => stem.to_string(),
+        channel => format!("{stem}-{channel}"),
     }
 }
 
@@ -777,12 +777,21 @@ mod tests {
 
     #[test]
     fn test_log_file_names_are_suffixed_except_on_stable() {
-        assert_eq!(log_file_stem_for_channel("Lathe", None), "Lathe");
-        assert_eq!(log_file_stem_for_channel("Lathe", Some("stable")), "Lathe");
-        assert_eq!(log_file_stem_for_channel("Lathe", Some("beta")), "Lathe-beta");
+        assert_eq!(log_file_stem_for_channel("Lathe", ""), "Lathe");
+        assert_eq!(log_file_stem_for_channel("Lathe", "stable"), "Lathe");
+        assert_eq!(log_file_stem_for_channel("Lathe", "beta"), "Lathe-beta");
         assert_eq!(
-            log_file_stem_for_channel("telemetry", Some("nightly")),
+            log_file_stem_for_channel("telemetry", "nightly"),
             "telemetry-nightly"
         );
+    }
+
+    #[test]
+    fn test_sanitize_path_component_replaces_unsafe_characters() {
+        assert_eq!(sanitize_path_component("beta"), "beta");
+        assert_eq!(sanitize_path_component("my_channel-2"), "my_channel-2");
+        assert_eq!(sanitize_path_component("../beta"), "---beta");
+        assert_eq!(sanitize_path_component("a/b\\c d"), "a-b-c-d");
+        assert_eq!(sanitize_path_component(""), "");
     }
 }

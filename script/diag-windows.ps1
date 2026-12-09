@@ -1,23 +1,35 @@
 [CmdletBinding()]
 Param(
     [Parameter()][string]$InstallRoot = "$env:LOCALAPPDATA\Programs\Lathe\lathe-beta",
+    [Parameter()][string]$Channel = '',
     [Parameter()][int]$EditorTimeoutSeconds = 15
 )
 
 # Best-effort diagnostic for "lathe-editor.exe launches but no window appears"
 # style failures on a Windows install. Prints install layout, signature
 # state, Mark-of-the-Web, Defender threats/exclusions, recent Application
-# event log entries mentioning lathe/zed, the latest Zed log tail, and the
-# editor's stdout/stderr when launched with --foreground.
+# event log entries mentioning lathe/zed, the tail of the channel's log, and
+# the editor's stdout/stderr when launched with --foreground.
 #
 # Usage:
 #   .\script\diag-windows.ps1
 #   .\script\diag-windows.ps1 -InstallRoot "C:\custom\path\lathe-beta"
+#   .\script\diag-windows.ps1 -InstallRoot "C:\custom\path\lathe" -Channel stable
+#
+# -Channel defaults to the suffix of the install folder (lathe-beta -> beta),
+# or stable when there is none. Stable logs to Lathe.log, every other channel
+# to Lathe-<channel>.log.
 #
 # Safe to run without admin; some Defender cmdlets degrade gracefully if
 # they're unavailable. Output is plain text -- paste it back as-is.
 
 $ErrorActionPreference = 'Continue'
+
+if (-not $Channel) {
+    $installLeaf = Split-Path $InstallRoot -Leaf
+    if ($installLeaf -match '^lathe-(.+)$') { $Channel = $Matches[1].ToLowerInvariant() } else { $Channel = 'stable' }
+}
+$channelLogName = if ($Channel -eq 'stable') { 'Lathe.log' } else { "Lathe-$Channel.log" }
 
 function Section([string]$title) {
     Write-Output ""
@@ -26,6 +38,7 @@ function Section([string]$title) {
 
 Write-Output "Lathe Windows install diagnostic"
 Write-Output "  InstallRoot: $InstallRoot"
+Write-Output "  Channel:     $Channel ($channelLogName)"
 Write-Output "  Host:        $env:COMPUTERNAME ($([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture))"
 Write-Output "  PowerShell:  $($PSVersionTable.PSVersion)"
 Write-Output "  Date:        $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')"
@@ -155,11 +168,18 @@ foreach ($dir in $logCandidates) {
                 Write-Output ("    {0:yyyy-MM-dd HH:mm:ss}  {1,10:N0}  {2}" -f $_.LastWriteTime, $_.Length, $_.Name)
             }
         if (-not $primaryLog) {
-            # Non-Stable channels log to Lathe-<channel>.log; take whichever
-            # build wrote most recently.
-            $primaryLog = Get-ChildItem $dir -Filter 'Lathe*.log' -ErrorAction SilentlyContinue |
-                Sort-Object LastWriteTime -Descending |
-                Select-Object -First 1 -ExpandProperty FullName
+            $primaryLog = Join-Path $dir $channelLogName
+            if (-not (Test-Path $primaryLog)) {
+                # The channel's own log is missing, so fall back to whichever
+                # build wrote most recently and say so, since it may be
+                # another channel's.
+                $primaryLog = Get-ChildItem $dir -Filter 'Lathe*.log' -ErrorAction SilentlyContinue |
+                    Sort-Object LastWriteTime -Descending |
+                    Select-Object -First 1 -ExpandProperty FullName
+                if ($primaryLog) {
+                    Write-Output "  (no $channelLogName here; using the newest Lathe log instead)"
+                }
+            }
             if (-not $primaryLog) {
                 $primaryLog = Join-Path $dir 'Zed.log'
                 if (-not (Test-Path $primaryLog)) { $primaryLog = $null }
