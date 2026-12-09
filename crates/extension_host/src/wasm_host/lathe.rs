@@ -15,6 +15,7 @@ use release_channel::ReleaseChannel;
 use semver::Version;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
+use util::ResultExt as _;
 use wasmtime::Store;
 use wasmtime::component::{Component, Linker};
 
@@ -336,9 +337,11 @@ pub trait LatheUiDelegate: Send + Sync + 'static {
         cx: &mut AsyncApp,
     ) -> Result<futures::channel::oneshot::Receiver<Option<String>>>;
     /// Sends `workspace/executeCommand` to every running instance of the
-    /// named language server and resolves to how many accepted it.
+    /// named language server that `extension_id` started, and resolves to
+    /// how many accepted it.
     fn execute_language_server_command(
         &self,
+        _extension_id: Arc<str>,
         _server: String,
         _command: String,
         _arguments: Vec<serde_json::Value>,
@@ -347,7 +350,8 @@ pub trait LatheUiDelegate: Send + Sync + 'static {
         gpui::Task::ready(Err(anyhow!("language servers are not available here")))
     }
     /// Diagnostics from the named language servers (all when empty), in
-    /// every local project.
+    /// every local project. Fails rather than return more than
+    /// [`MAX_LISTED_DIAGNOSTICS`].
     fn list_diagnostics(
         &self,
         _servers: Vec<String>,
@@ -356,6 +360,10 @@ pub trait LatheUiDelegate: Send + Sync + 'static {
         bail!("diagnostics are not available here")
     }
 }
+
+/// The most diagnostics `list-diagnostics` returns in one call. Copying more
+/// into the extension on every change would stall the editor.
+pub const MAX_LISTED_DIAGNOSTICS: usize = 20_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LatheDiagnosticSeverity {
@@ -636,7 +644,7 @@ pub(super) async fn instantiate(
         let extension =
             since_v0_8_0::Extension::new(&mut *store, &instance).map_err(anyhow::Error::from)?;
         store.data_mut().lathe.bindings = Some(load_bindings(store, &instance, lathe_api_version)?);
-        store.data_mut().lathe.diagnostics_listener =
+        store.data_mut().lathe.diagnostics_handler =
             load_optional_exports(store, &instance, lathe_api_version);
         super::wit::Extension::V0_8_0(extension)
     } else if *zed_api_version >= since_v0_6_0::MIN_VERSION {
@@ -648,7 +656,7 @@ pub(super) async fn instantiate(
         let extension =
             since_v0_6_0::Extension::new(&mut *store, &instance).map_err(anyhow::Error::from)?;
         store.data_mut().lathe.bindings = Some(load_bindings(store, &instance, lathe_api_version)?);
-        store.data_mut().lathe.diagnostics_listener =
+        store.data_mut().lathe.diagnostics_handler =
             load_optional_exports(store, &instance, lathe_api_version);
         super::wit::Extension::V0_6_0(extension)
     } else {
@@ -686,8 +694,16 @@ fn load_optional_exports(
     if lathe_api_version.minor < API_VERSION_V0_2.minor {
         return None;
     }
-    v0_2_0::optional::OptionalExports::new(&mut *store, instance).ok()
+    instance.get_export_index(&mut *store, None, DIAGNOSTICS_HANDLER_EXPORT)?;
+    // The export is there, so failing to bind it means it has the wrong shape,
+    // such as from an alpha with a different signature.
+    v0_2_0::optional::OptionalExports::new(&mut *store, instance)
+        .map_err(anyhow::Error::from)
+        .context("binding diagnostics-handler")
+        .log_err()
 }
+
+const DIAGNOSTICS_HANDLER_EXPORT: &str = "lathe:extension/diagnostics-handler@0.2.0";
 
 /// The 0.2 world includes every 0.1 import, so one linker serves extensions
 /// built against either version; a 0.1 extension simply doesn't import the
@@ -721,7 +737,11 @@ fn linker_v0_6_0(executor: &BackgroundExecutor) -> &'static Linker<WasmState> {
 pub struct LatheState {
     pub(super) bindings: Option<LatheBindings>,
     /// Set when a 0.2 extension implements `diagnostics-handler`.
-    pub(super) diagnostics_listener: Option<v0_2_0::optional::OptionalExports>,
+    pub(super) diagnostics_handler: Option<v0_2_0::optional::OptionalExports>,
+    /// Whether the extension called `listen-for-changes` while it initialized.
+    /// Every extension built with `lathe_extension_api` exports the handler,
+    /// so the export alone doesn't say it wants the calls.
+    pub(super) listens_for_diagnostics: bool,
     /// Ids of the views this extension has created, to cap how many it keeps.
     pub(super) view_ids: collections::HashSet<Arc<str>>,
     /// Commands may only be registered while the extension initializes.
@@ -1100,14 +1120,14 @@ pub(super) async fn dispatch_diagnostics_changed(
     store: &mut Store<WasmState>,
     servers: Vec<String>,
 ) -> Result<()> {
-    let Some(listener) = store.data_mut().lathe.diagnostics_listener.take() else {
+    let Some(listener) = store.data_mut().lathe.diagnostics_handler.take() else {
         return Ok(());
     };
     let result = listener
         .lathe_extension0_2_0_diagnostics_handler()
         .call_on_diagnostics_changed(&mut *store, &servers)
         .await;
-    store.data_mut().lathe.diagnostics_listener = Some(listener);
+    store.data_mut().lathe.diagnostics_handler = Some(listener);
     result
         .map_err(anyhow::Error::from)?
         .map_err(|error| anyhow!(error))
@@ -1180,9 +1200,10 @@ impl v0_2_0::lathe::extension0_2_0::language_servers::Host for WasmState {
         let Some(ui) = self.host.lathe_ui() else {
             return Ok(Err("language servers are not available here".to_string()));
         };
+        let extension_id = self.manifest.id.clone();
         let accepted = self
             .on_main_thread(async move |cx| {
-                ui.execute_language_server_command(server, command, arguments, cx)
+                ui.execute_language_server_command(extension_id, server, command, arguments, cx)
                     .await
             })
             .await;
@@ -1210,6 +1231,20 @@ impl v0_2_0::lathe::extension0_2_0::diagnostics::Host for WasmState {
             .map(|files| files.into_iter().map(to_wit_file_diagnostics).collect())
             .map_err(|error| error.to_string()))
     }
+
+    async fn listen_for_changes(&mut self) -> wasmtime::Result<Result<(), String>> {
+        Ok(listen_for_diagnostics(&mut self.lathe).map_err(|error| error.to_string()))
+    }
+}
+
+fn listen_for_diagnostics(state: &mut LatheState) -> Result<()> {
+    if !state.initializing {
+        bail!("on_diagnostics_changed can only be called while the extension initializes");
+    }
+    // No capability check: revoking `diagnostics:read` reloads the extension,
+    // and failing here would break its startup. Dispatch checks the grant.
+    state.listens_for_diagnostics = true;
+    Ok(())
 }
 
 fn to_tone(tone: v0_2_0::lathe::extension0_2_0::views::Tone) -> super::lathe_views::Tone {
@@ -1994,7 +2029,10 @@ mod tests {
 
     #[test]
     fn test_parse_command_arguments() {
-        assert_eq!(parse_command_arguments("").unwrap(), Vec::<serde_json::Value>::new());
+        assert_eq!(
+            parse_command_arguments("").unwrap(),
+            Vec::<serde_json::Value>::new()
+        );
         assert_eq!(
             parse_command_arguments(r#"[1, "two"]"#).unwrap(),
             vec![serde_json::json!(1), serde_json::json!("two")]

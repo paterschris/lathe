@@ -527,6 +527,12 @@ pub trait LspAdapterDelegate: Send + Sync {
 pub trait LspAdapter: 'static + Send + Sync + DynLspInstaller {
     fn name(&self) -> LanguageServerName;
 
+    /// The extension that provides this adapter, if any. Names alone can't
+    /// tell, since an extension may declare a server with any name.
+    fn extension_id(&self) -> Option<Arc<str>> {
+        None
+    }
+
     fn process_diagnostics(&self, _: &mut lsp::PublishDiagnosticsParams, _: LanguageServerId) {}
 
     /// When processing new `lsp::PublishDiagnosticsParams` diagnostics, whether to retain previous one(s) or not.

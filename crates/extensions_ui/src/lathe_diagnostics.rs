@@ -3,25 +3,31 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use collections::{HashMap, HashSet};
 use extension_host::ExtensionStore;
 use extension_host::wasm_host::lathe::{
-    LatheDiagnostic, LatheDiagnosticSeverity, LatheFileDiagnostics,
+    LatheDiagnostic, LatheDiagnosticSeverity, LatheFileDiagnostics, MAX_LISTED_DIAGNOSTICS,
 };
 use gpui::{App, AppContext as _, Global, Task, WeakEntity};
 use language::{DiagnosticEntry, DiagnosticSeverity, PointUtf16, Unclipped};
+use lsp::{LanguageServerId, LanguageServerName};
 use project::Project;
 
 /// How long diagnostics must stop changing before extensions hear about it.
 /// Language servers often publish in bursts, file by file.
 const CHANGE_DEBOUNCE: Duration = Duration::from_millis(500);
+/// The longest a change waits, so a server that never stops publishing
+/// (one that reports as you type, say) still gets its changes delivered.
+const CHANGE_MAX_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct LatheDiagnosticsState {
     projects: Vec<WeakEntity<Project>>,
     changed_servers: BTreeSet<String>,
+    /// When the oldest change in `changed_servers` arrived.
+    first_change_at: Option<Instant>,
     pending: Option<Task<()>>,
 }
 
@@ -38,21 +44,33 @@ pub fn init(cx: &mut App) {
         state.projects.retain(|project| project.upgrade().is_some());
         state.projects.push(this);
 
-        cx.subscribe_self(|project, event, cx| {
-            if let project::Event::DiagnosticsUpdated {
+        // A stopping server's status is gone by the time the event that
+        // clears its diagnostics arrives, so remember names until the server
+        // is removed, which comes after.
+        let mut server_names = HashMap::<LanguageServerId, LanguageServerName>::default();
+        cx.subscribe_self(move |project, event, cx| match event {
+            project::Event::LanguageServerAdded(server_id, name, _) => {
+                server_names.insert(*server_id, name.clone());
+            }
+            project::Event::LanguageServerRemoved(server_id) => {
+                server_names.remove(server_id);
+            }
+            project::Event::DiagnosticsUpdated {
                 language_server_id, ..
-            } = event
-            {
-                let name = project
-                    .lsp_store()
-                    .read(cx)
-                    .language_server_statuses()
-                    .find(|(id, _)| id == language_server_id)
-                    .map(|(_, status)| status.name.to_string());
+            } => {
+                let name = server_names.get(language_server_id).cloned().or_else(|| {
+                    project
+                        .lsp_store()
+                        .read(cx)
+                        .language_server_statuses()
+                        .find(|(id, _)| id == language_server_id)
+                        .map(|(_, status)| status.name.clone())
+                });
                 if let Some(name) = name {
-                    note_change(name, cx);
+                    note_change(name.to_string(), cx);
                 }
             }
+            _ => {}
         })
         .detach();
     })
@@ -65,29 +83,44 @@ fn note_change(server: String, cx: &mut App) {
     if !wants {
         return;
     }
-    // Restarting the timer on every change sends one notification per burst.
-    let pending = cx.spawn(async move |cx| {
-        cx.background_executor().timer(CHANGE_DEBOUNCE).await;
-        cx.update(|cx| {
-            let state = cx.global_mut::<LatheDiagnosticsState>();
-            let servers = std::mem::take(&mut state.changed_servers);
-            state.pending = None;
-            if servers.is_empty() {
-                return;
-            }
-            let Some(store) = ExtensionStore::try_global(cx) else {
-                return;
-            };
-            store
-                .update(cx, |store, cx| {
-                    store.dispatch_lathe_diagnostics_changed(servers.into_iter().collect(), cx)
-                })
-                .detach();
-        });
-    });
+    let now = cx.background_executor().now();
     let state = cx.global_mut::<LatheDiagnosticsState>();
     state.changed_servers.insert(server);
-    state.pending = Some(pending);
+    let first_change_at = *state.first_change_at.get_or_insert(now);
+    let delay = change_delay(now.saturating_duration_since(first_change_at));
+    let pending = cx.spawn(async move |cx| {
+        cx.background_executor().timer(delay).await;
+        cx.update(deliver_changes);
+    });
+    cx.global_mut::<LatheDiagnosticsState>().pending = Some(pending);
+}
+
+/// How long to wait before delivering, `since_first_change` into a burst.
+/// Restarting the timer on every change sends one notification per burst,
+/// but never later than [`CHANGE_MAX_DELAY`] after the burst began.
+fn change_delay(since_first_change: Duration) -> Duration {
+    CHANGE_DEBOUNCE.min(CHANGE_MAX_DELAY.saturating_sub(since_first_change))
+}
+
+fn deliver_changes(cx: &mut App) {
+    let state = cx.global_mut::<LatheDiagnosticsState>();
+    let servers = std::mem::take(&mut state.changed_servers);
+    state.first_change_at = None;
+    state.pending = None;
+    if servers.is_empty() {
+        return;
+    }
+    let Some(store) = ExtensionStore::try_global(cx) else {
+        return;
+    };
+    let task = store.update(cx, |store, cx| {
+        store.dispatch_lathe_diagnostics_changed(servers, cx)
+    });
+    cx.spawn(async move |cx| {
+        let paused = task.await;
+        cx.update(|cx| crate::lathe_ui::show_paused_extensions(paused, cx));
+    })
+    .detach();
 }
 
 /// How long a language server gets to answer `workspace/executeCommand`.
@@ -95,9 +128,11 @@ fn note_change(server: String, cx: &mut App) {
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Sends `workspace/executeCommand` to every running instance of the
-/// language server named `server` in local projects. Resolves to how many
-/// accepted it, or the first error when none did.
+/// language server named `server` that `extension_id` started, in local
+/// projects. Resolves to how many accepted it, or the first error when none
+/// did.
 pub fn execute_command(
+    extension_id: Arc<str>,
     server: String,
     command: String,
     arguments: Vec<serde_json::Value>,
@@ -115,7 +150,15 @@ pub fn execute_command(
             lsp_store
                 .language_server_statuses()
                 .filter(|(_, status)| status.name.0.as_ref() == server.as_str())
-                .filter_map(|(id, _)| lsp_store.language_server_for_id(id))
+                .filter_map(|(id, _)| {
+                    let language_server = lsp_store.language_server_for_id(id)?;
+                    // The name is whatever the extension declared, so it can
+                    // match a built-in server or another extension's. Only
+                    // command instances this extension's adapter started.
+                    let adapter = lsp_store.language_server_adapter_for_id(id)?;
+                    (adapter.adapter.extension_id().as_deref() == Some(extension_id.as_ref()))
+                        .then_some(language_server)
+                })
                 .collect::<Vec<Arc<lsp::LanguageServer>>>()
         })
         .collect::<Vec<_>>();
@@ -136,33 +179,36 @@ pub fn execute_command(
             )
         });
         let mut accepted = 0;
-        let mut first_error = None;
+        let mut errors = Vec::new();
         for result in futures::future::join_all(requests).await {
             match result.into_response() {
                 Ok(_) => accepted += 1,
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                }
+                Err(error) => errors.push(error),
             }
         }
-        match first_error {
-            Some(error) if accepted == 0 => Err(error.context(format!("{server} rejected {command}"))),
-            _ => Ok(accepted),
+        if accepted == 0 && !errors.is_empty() {
+            let error = errors.swap_remove(0);
+            return Err(error.context(format!("{server} rejected {command}")));
         }
+        for error in errors {
+            log::warn!("an instance of {server} rejected {command}: {error:#}");
+        }
+        Ok(accepted)
     })
 }
 
 /// Diagnostics from the named language servers, or every server when
 /// `servers` is empty, across all local projects. Sorted by file, then
-/// position.
-pub fn list(servers: &[String], cx: &App) -> Vec<LatheFileDiagnostics> {
+/// position. Fails once there are more than [`MAX_LISTED_DIAGNOSTICS`].
+pub fn list(servers: &[String], cx: &App) -> anyhow::Result<Vec<LatheFileDiagnostics>> {
     let Some(state) = cx.try_global::<LatheDiagnosticsState>() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let wanted = servers.iter().map(String::as_str).collect::<HashSet<_>>();
     // Several windows can have the same folder open; report each file once.
     let mut seen = HashSet::default();
     let mut files = Vec::new();
+    let mut total = 0;
     for project in state
         .projects
         .iter()
@@ -193,6 +239,13 @@ pub fn list(servers: &[String], cx: &App) -> Vec<LatheFileDiagnostics> {
             if diagnostics.is_empty() {
                 continue;
             }
+            total += diagnostics.len();
+            if total > MAX_LISTED_DIAGNOSTICS {
+                anyhow::bail!(
+                    "there are more than {MAX_LISTED_DIAGNOSTICS} diagnostics; \
+                     ask for fewer language servers"
+                );
+            }
             files.push(LatheFileDiagnostics {
                 path: path.as_unix_str().to_string(),
                 abs_path,
@@ -203,7 +256,7 @@ pub fn list(servers: &[String], cx: &App) -> Vec<LatheFileDiagnostics> {
         }
     }
     files.sort_by(|a, b| (&a.project, &a.path, &a.server).cmp(&(&b.project, &b.path, &b.server)));
-    files
+    Ok(files)
 }
 
 fn to_lathe_diagnostics(
@@ -252,5 +305,21 @@ fn to_lathe_severity(severity: DiagnosticSeverity) -> LatheDiagnosticSeverity {
         LatheDiagnosticSeverity::Information
     } else {
         LatheDiagnosticSeverity::Hint
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_change_delay() {
+        assert_eq!(change_delay(Duration::ZERO), CHANGE_DEBOUNCE);
+        assert_eq!(change_delay(Duration::from_millis(1200)), CHANGE_DEBOUNCE);
+        assert_eq!(
+            change_delay(Duration::from_millis(1800)),
+            Duration::from_millis(200)
+        );
+        assert_eq!(change_delay(Duration::from_secs(5)), Duration::ZERO);
     }
 }

@@ -162,7 +162,18 @@ impl zed::Extension for TestLatheExtensionV2 {
                 }
             }
             lathe_extension_api::update_view("diagnostics", &view.build())
-        });
+        })
+        .expect("listening for diagnostics");
+
+        lathe_extension_api::register_command("list-diagnostics", "List Diagnostics", || {
+            lathe_extension_api::list_diagnostics(&[]).map(|_| ())
+        })
+        .expect("registering list-diagnostics");
+
+        lathe_extension_api::register_command("listen-late", "Listen Late", || {
+            lathe_extension_api::on_diagnostics_changed(|_| Ok(()))
+        })
+        .expect("registering listen-late");
 
         lathe_extension_api::register_command("command-own-server", "Command Own Server", || {
             let accepted = lathe_extension_api::execute_language_server_command(

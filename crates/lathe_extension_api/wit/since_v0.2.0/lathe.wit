@@ -383,8 +383,13 @@ interface diagnostics {
 
     /// The current diagnostics from the language servers named in `servers`,
     /// or from every server when it is empty. Only folders on this machine
-    /// are included. Files with no diagnostics are left out.
+    /// are included. Files with no diagnostics are left out. Fails when there
+    /// are more than 20,000 diagnostics; name fewer servers then.
     list-diagnostics: func(servers: list<string>) -> result<list<file-diagnostics>, string>;
+
+    /// Asks Lathe to call `diagnostics-handler.on-diagnostics-changed`. Only
+    /// allowed while the extension initializes.
+    listen-for-changes: func() -> result<_, string>;
 }
 
 /// The extension's own language servers: the ones declared under
@@ -393,14 +398,16 @@ interface diagnostics {
 interface language-servers {
     /// Sends `workspace/executeCommand` with `command` to every running
     /// instance of `server`, which must be one of this extension's language
-    /// servers. `arguments` is a JSON array, or an empty string for none.
-    /// Returns how many instances accepted the command. Fails when none is
-    /// running, or when all of them reject it.
+    /// servers. Instances of a server with the same name that this extension
+    /// didn't start are left alone. `arguments` is a JSON array, or an empty
+    /// string for none. Returns how many instances accepted the command.
+    /// Fails when none is running, or when all of them reject it.
     execute-command: func(server: string, command: string, arguments: string) -> result<u32, string>;
 }
 
 /// Implemented by the extension to hear when diagnostics change. Sent to
-/// extensions with `diagnostics:read`, after changes pause for a moment, so a
+/// extensions with `diagnostics:read` that called
+/// `diagnostics.listen-for-changes`, after changes pause for a moment, so a
 /// burst of updates arrives as one call. Extensions built before this
 /// interface existed don't implement it and still load.
 interface diagnostics-handler {

@@ -269,6 +269,10 @@ impl LspAdapter for ExtensionLspAdapter {
         self.language_server_id.clone()
     }
 
+    fn extension_id(&self) -> Option<Arc<str>> {
+        Some(self.extension.manifest().id.clone())
+    }
+
     fn code_action_kinds(&self) -> Option<Vec<CodeActionKind>> {
         let code_action_kinds = self
             .extension

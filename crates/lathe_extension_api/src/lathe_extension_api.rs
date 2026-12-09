@@ -54,7 +54,8 @@ pub use wit::lathe::extension0_2_0::diagnostics::{Diagnostic, FileDiagnostics, S
 
 /// The current diagnostics (errors, warnings and hints) from the language
 /// servers named in `servers`, or from every server when it is empty, for
-/// every file in the folders open in Lathe. Needs `diagnostics:read`.
+/// every file in the folders open in Lathe. Fails when there are more than
+/// 20,000; name fewer servers then. Needs `diagnostics:read`.
 pub fn list_diagnostics(servers: &[&str]) -> Result<Vec<FileDiagnostics>> {
     let servers = servers
         .iter()
@@ -65,8 +66,10 @@ pub fn list_diagnostics(servers: &[&str]) -> Result<Vec<FileDiagnostics>> {
 
 /// Sends `workspace/executeCommand` with `command` to every running instance
 /// of `server`, one of the language servers this extension declares in its
-/// `extension.toml`. `arguments_json` is a JSON array, or `""` for none.
-/// Returns how many instances accepted it. Needs no capability.
+/// `extension.toml`. Only instances this extension started get it, even when
+/// another server has the same name. `arguments_json` is a JSON array, or
+/// `""` for none. Returns how many instances accepted it. Needs no
+/// capability.
 pub fn execute_language_server_command(
     server: &str,
     command: &str,
@@ -77,9 +80,13 @@ pub fn execute_language_server_command(
 
 /// Sets the handler that runs when diagnostics change, with the names of the
 /// language servers whose diagnostics changed. Lathe waits for changes to
-/// pause before calling it. Needs `diagnostics:read`. A later call replaces it.
-pub fn on_diagnostics_changed(handler: impl Fn(&[String]) -> Result<()> + 'static) {
+/// pause before calling it. Needs `diagnostics:read`. Call it while the
+/// extension initializes (in `Extension::new`), like [`register_command`]; a
+/// later call there replaces the handler.
+pub fn on_diagnostics_changed(handler: impl Fn(&[String]) -> Result<()> + 'static) -> Result<()> {
+    wit::lathe::extension0_2_0::diagnostics::listen_for_changes()?;
     DIAGNOSTICS_HANDLER.with(|slot| *slot.borrow_mut() = Some(Rc::new(handler)));
+    Ok(())
 }
 
 pub use wit::exports::lathe::extension0_2_0::file_handler::{FileEvent, FileRef};

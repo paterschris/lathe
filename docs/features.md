@@ -67,7 +67,7 @@ API 0.2 is in Lathe 1.20 beta and 1.22 stable onward. It's still an alpha that c
 - **Status bar items** that you can click.
 - **Opening files**: an extension can open a file at a line, but only while handling something you did (a command, a click in its view, or a click on its status item).
 - **Decorations**: highlights, underlines, gutter marks and short end-of-line messages in the editor, anchored to the text so they move with your edits.
-- **Diagnostics**: an extension can read the errors and warnings language servers report in your projects (all of them, or only from servers it names, such as its own) and hear when they change. Extensions built with `lathe_extension_api` 0.2.0-alpha.2 or newer get this; ones built with alpha.1 keep working without it.
+- **Diagnostics**: an extension can read the errors and warnings language servers report in your projects (all of them, or only from servers it names, such as its own) and hear when they change. It can also send commands to the language servers it provides itself, but not to anyone else's. Extensions built with `lathe_extension_api` 0.2.0-alpha.2 or newer get this; ones built with alpha.1 keep working without it.
 
 ### Permissions
 

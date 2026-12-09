@@ -197,6 +197,9 @@ pub struct ExtensionStore {
     /// follow an interrupted handler; cleared when the extension is installed,
     /// upgraded, rebuilt or uninstalled.
     lathe_events_paused: HashSet<Arc<str>>,
+    /// Extensions with a diagnostics change on its way, holding the servers
+    /// that changed since, to send together once it returns.
+    lathe_diagnostics_in_flight: HashMap<Arc<str>, BTreeSet<String>>,
     pub lathe_grants_path: PathBuf,
     /// Last seen `disabled_extensions`, to reload only when it changes.
     disabled_extensions: HashMap<Arc<str>, bool>,
@@ -469,6 +472,7 @@ impl ExtensionStore {
             registry_cache_dir,
             git_checkouts_dir,
             lathe_event_strikes: HashMap::default(),
+            lathe_diagnostics_in_flight: HashMap::default(),
             lathe_events_paused: HashSet::default(),
             lathe_grants_path,
             disabled_extensions: HashMap::default(),
@@ -1522,7 +1526,12 @@ impl ExtensionStore {
                             }
                             drop(this.reload(Some(extension_id.clone()), cx));
                         }
-                        this.record_lathe_event_outcome(extension_id, event, outcome, cx)
+                        this.record_lathe_event_outcome(
+                            extension_id,
+                            &format!("{event:?}"),
+                            outcome,
+                            cx,
+                        )
                     })
                     .collect()
             })
@@ -1533,51 +1542,81 @@ impl ExtensionStore {
 
     /// Whether any loaded extension wants to hear about diagnostics changes.
     pub fn wants_lathe_diagnostics(&self) -> bool {
-        self.wasm_extensions.iter().any(|(manifest, extension)| {
-            extension.lathe_listens_for_diagnostics
-                && extension
-                    .lathe_capabilities
-                    .contains(&wasm_host::lathe::LatheCapability::DiagnosticsRead)
-                && !self.lathe_events_paused.contains(&manifest.id)
-        })
+        self.wasm_extensions
+            .iter()
+            .any(|(manifest, extension)| self.listens_for_lathe_diagnostics(manifest, extension))
+    }
+
+    fn listens_for_lathe_diagnostics(
+        &self,
+        manifest: &ExtensionManifest,
+        extension: &WasmExtension,
+    ) -> bool {
+        extension.lathe_listens_for_diagnostics
+            && extension
+                .lathe_capabilities
+                .contains(&wasm_host::lathe::LatheCapability::DiagnosticsRead)
+            && !self.lathe_events_paused.contains(&manifest.id)
     }
 
     /// Tells every extension that listens for diagnostics which language
-    /// servers' diagnostics changed. A handler that takes longer than
-    /// [`LATHE_EVENT_TIMEOUT`] is stopped and its extension reloaded.
+    /// servers' diagnostics changed. Each extension has at most one change on
+    /// its way; changes that arrive meanwhile are merged and sent once it
+    /// returns. A handler gets [`LATHE_EVENT_TIMEOUT`] from when it starts,
+    /// and timeouts count toward pausing the extension's events like buffer
+    /// events do. Resolves to the extensions that got paused, as `(id, name)`
+    /// pairs.
     pub fn dispatch_lathe_diagnostics_changed(
         &mut self,
-        servers: Vec<String>,
+        servers: BTreeSet<String>,
         cx: &mut Context<Self>,
-    ) -> Task<()> {
-        let targets = self
-            .wasm_extensions
-            .iter()
-            .filter(|(manifest, extension)| {
-                extension.lathe_listens_for_diagnostics
-                    && extension
-                        .lathe_capabilities
-                        .contains(&wasm_host::lathe::LatheCapability::DiagnosticsRead)
-                    && !self.lathe_events_paused.contains(&manifest.id)
-            })
-            .map(|(manifest, extension)| (manifest.id.clone(), extension.clone()))
-            .collect::<Vec<_>>();
-        if targets.is_empty() {
-            return Task::ready(());
+    ) -> Task<Vec<(Arc<str>, Arc<str>)>> {
+        self.dispatch_lathe_diagnostics_changed_to(servers, None, cx)
+    }
+
+    fn dispatch_lathe_diagnostics_changed_to(
+        &mut self,
+        servers: BTreeSet<String>,
+        only: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Task<Vec<(Arc<str>, Arc<str>)>> {
+        let mut targets = Vec::new();
+        for (manifest, extension) in &self.wasm_extensions {
+            if !self.listens_for_lathe_diagnostics(manifest, extension)
+                || only.is_some_and(|only| manifest.id.as_ref() != only)
+            {
+                continue;
+            }
+            targets.push((manifest.id.clone(), extension.clone()));
         }
+        targets.retain(|(extension_id, _)| {
+            match self.lathe_diagnostics_in_flight.get_mut(extension_id) {
+                Some(waiting) => {
+                    waiting.extend(servers.iter().cloned());
+                    false
+                }
+                None => true,
+            }
+        });
+        if targets.is_empty() {
+            return Task::ready(Vec::new());
+        }
+        for (extension_id, _) in &targets {
+            self.lathe_diagnostics_in_flight
+                .insert(extension_id.clone(), BTreeSet::new());
+        }
+
         let executor = cx.background_executor().clone();
+        let servers = servers.into_iter().collect::<Vec<_>>();
         let deliveries = targets
             .into_iter()
             .map(|(extension_id, extension)| {
                 let servers = servers.clone();
-                let timeout = executor.timer(LATHE_EVENT_TIMEOUT);
+                let executor = executor.clone();
                 async move {
-                    let delivery = extension.dispatch_lathe_diagnostics_changed(servers);
-                    futures::pin_mut!(delivery);
-                    let outcome = match futures::future::select(delivery, timeout).await {
-                        futures::future::Either::Left((result, _)) => Some(result),
-                        futures::future::Either::Right(_) => None,
-                    };
+                    let outcome = extension
+                        .dispatch_lathe_diagnostics_changed(servers, LATHE_EVENT_TIMEOUT, &executor)
+                        .await;
                     (extension_id, extension.lathe_interrupt.clone(), outcome)
                 }
             })
@@ -1585,32 +1624,54 @@ impl ExtensionStore {
 
         cx.spawn(async move |this, cx| {
             let outcomes = join_all(deliveries).await;
-            this.update(cx, |this, cx| {
-                for (extension_id, interrupt, outcome) in outcomes {
-                    match outcome {
-                        Some(Ok(())) => {}
-                        Some(Err(error)) => log::error!(
-                            "extension {extension_id} failed handling a diagnostics change: {error:#}"
-                        ),
-                        None => {
-                            log::warn!(
-                                "extension {extension_id} took longer than {LATHE_EVENT_TIMEOUT:?} handling a diagnostics change; reloading it"
-                            );
-                            // A trapped instance cannot be called again.
+            let Some((mut paused, redeliveries)) = this
+                .update(cx, |this, cx| {
+                    let mut paused = Vec::new();
+                    let mut redeliveries = Vec::new();
+                    for (extension_id, interrupt, outcome) in outcomes {
+                        let waiting = this
+                            .lathe_diagnostics_in_flight
+                            .remove(&extension_id)
+                            .unwrap_or_default();
+                        let timed_out = outcome.is_none();
+                        if timed_out {
+                            // Stop the stuck handler. A trapped instance cannot be
+                            // called again, so load the extension afresh.
                             interrupt.interrupt();
-                            drop(this.reload(Some(extension_id), cx));
+                            drop(this.reload(Some(extension_id.clone()), cx));
+                        }
+                        paused.extend(this.record_lathe_event_outcome(
+                            extension_id.clone(),
+                            "a diagnostics change",
+                            outcome,
+                            cx,
+                        ));
+                        // The interrupted instance would trap on the next call.
+                        if !timed_out && !waiting.is_empty() {
+                            redeliveries.push(this.dispatch_lathe_diagnostics_changed_to(
+                                waiting,
+                                Some(&extension_id),
+                                cx,
+                            ));
                         }
                     }
-                }
-            })
-            .log_err();
+                    (paused, redeliveries)
+                })
+                .log_err()
+            else {
+                return Vec::new();
+            };
+            for redelivery in redeliveries {
+                paused.extend(redelivery.await);
+            }
+            paused
         })
     }
 
     fn record_lathe_event_outcome(
         &mut self,
         extension_id: Arc<str>,
-        event: wasm_host::lathe::LatheBufferEvent,
+        event: &str,
         outcome: Option<Result<()>>,
         cx: &mut Context<Self>,
     ) -> Option<(Arc<str>, Arc<str>)> {
@@ -1618,7 +1679,7 @@ impl ExtensionStore {
             Some(result) => {
                 self.lathe_event_strikes.remove(&extension_id);
                 if let Err(error) = result {
-                    log::error!("extension {extension_id} failed handling {event:?}: {error:#}");
+                    log::error!("extension {extension_id} failed handling {event}: {error:#}");
                 }
                 None
             }
@@ -1629,12 +1690,12 @@ impl ExtensionStore {
                     .or_default();
                 *strikes += 1;
                 log::warn!(
-                    "extension {extension_id} took longer than {LATHE_EVENT_TIMEOUT:?} handling {event:?} ({strikes} in a row)"
+                    "extension {extension_id} took longer than {LATHE_EVENT_TIMEOUT:?} handling {event} ({strikes} in a row)"
                 );
                 if *strikes < LATHE_EVENT_MAX_STRIKES {
                     return None;
                 }
-                log::error!("pausing buffer events for extension {extension_id}");
+                log::error!("pausing events for extension {extension_id}");
                 self.lathe_event_strikes.remove(&extension_id);
                 self.lathe_events_paused.insert(extension_id.clone());
                 cx.notify();

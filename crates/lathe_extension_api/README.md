@@ -248,8 +248,9 @@ load an extension that declares it.
 ```rust
 use lathe_extension_api::Severity;
 
-// Pass server names (from `[language_servers.*]` in an extension.toml, or
-// e.g. "rust-analyzer") to read only theirs, or nothing for every server.
+// Call this from `Extension::new`, like `register_command`. Pass server
+// names (from `[language_servers.*]` in an extension.toml, or e.g.
+// "rust-analyzer") to read only theirs, or nothing for every server.
 lathe_extension_api::on_diagnostics_changed(|servers| {
     if !servers.iter().any(|server| server == "my-linter") {
         return Ok(());
@@ -263,14 +264,25 @@ lathe_extension_api::on_diagnostics_changed(|servers| {
         // file.path, file.abs_path, file.project, file.server ...
     }
     Ok(())
-});
+})?;
 ```
 
 Lines and columns are 1-based. Columns count UTF-16 code units, the way
 language servers do, which matches `open_location`'s byte columns on ASCII
-lines. Changes are batched: the handler runs once things settle for half a
-second, with the names of the servers whose diagnostics changed. It gets two
-seconds, like file event handlers.
+lines. `list_diagnostics` fails rather than return more than 20,000
+diagnostics; name fewer servers then.
+
+Changes are batched: the handler runs once things settle for half a second
+(or two seconds into a burst that doesn't settle), with the names of the
+servers whose diagnostics changed. It gets two seconds from when it starts,
+like file event handlers, and timing out three times in a row pauses the
+extension's events. Waiting for a command of yours that's still running
+doesn't count, and changes that arrive meanwhile come in one later call.
+
+`execute_language_server_command` sends `workspace/executeCommand` to your
+extension's own language servers, those under `[language_servers.*]` in its
+`extension.toml`. It needs no capability. Only servers your extension started
+get the command, even if another server has the same name.
 
 ## Testing
 
