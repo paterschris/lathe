@@ -1212,7 +1212,9 @@ async fn open_merge_tool(
                 let text = buffer.read_with(cx, |buffer, _| buffer.text());
                 return Err(match fs.atomic_write(sidecar.clone(), text).await {
                     Ok(()) => anyhow!(
-                        "{error:#}. The merge result was written to {}",
+                        "{error:#}. The merge result was written to {}. Delete it once you \
+                        have what you need, since the next failed merge of this file \
+                        overwrites it",
                         sidecar.display()
                     ),
                     Err(write_error) => error.context(format!(
@@ -2325,6 +2327,10 @@ mod tests {
         };
         assert!(error.contains("changed on disk"), "{error}");
         assert!(error.contains("changed_closed.txt.lathe-merge"), "{error}");
+        assert!(
+            error.contains("Delete it once you have what you need"),
+            "{error}"
+        );
         assert_eq!(
             app_state
                 .fs

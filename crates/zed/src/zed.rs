@@ -442,7 +442,12 @@ fn resume_quit(generation: u64, cx: &mut App) {
                 .filter_map(|window| window.downcast::<MultiWorkspace>())
                 .collect::<Vec<_>>()
         });
+        // Quitting again while its save prompts are open would start a
+        // second quit alongside this one, as it would during `quit`'s own
+        // prompt.
+        WAITING_QUIT_CONFIRMATION.store(true, atomic::Ordering::Release);
         let prepared = workspace::prepare_windows_to_quit(&workspace_windows, cx).await;
+        WAITING_QUIT_CONFIRMATION.store(false, atomic::Ordering::Release);
         cx.update(|cx| {
             // A merge may have needed the user again meanwhile, which
             // cancels the quit, and a newer quit may have started since.
