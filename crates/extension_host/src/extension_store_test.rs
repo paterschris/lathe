@@ -1289,6 +1289,35 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
         .unwrap()
         .is_none()
     );
+
+    // A server the user stopped stays stopped when its extension reloads.
+    project
+        .update(cx, |project, cx| {
+            project.lsp_store().update(cx, |lsp_store, cx| {
+                lsp_store.stop_language_servers_for_buffers(
+                    vec![buffer.clone()],
+                    HashSet::default(),
+                    cx,
+                )
+            })
+        })
+        .await
+        .unwrap();
+    cx.executor().run_until_parked();
+    await_or_timeout(
+        &executor,
+        "awaiting extension_store.reload(test-extension) after a user stop",
+        5,
+        extension_store.update(cx, |store, cx| {
+            store.reload(Some("test-extension".into()), cx)
+        }),
+    )
+    .await;
+    cx.executor().run_until_parked();
+    assert!(
+        fake_servers.try_recv().is_err(),
+        "reloading the extension restarted a server the user stopped"
+    );
 }
 
 fn init_test(cx: &mut TestAppContext) {
