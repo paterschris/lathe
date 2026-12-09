@@ -28,7 +28,9 @@ the difference between the Zed Agent, External Agents, and Terminal Threads.
 
 ## Hide Zed-Hosted Models {#hide-zed-hosted-models}
 
-If you only use your own providers, you can hide Zed-hosted models from the model picker while staying signed in, so edit predictions and collaboration keep working:
+If you only use your own providers, you can hide Zed-hosted models from the model picker while staying signed in, so edit predictions and collaboration keep working.
+
+The Settings Editor has no control for this yet. Open your settings file with {#kb zed::OpenSettingsFile} (or run {#action zed::OpenSettingsFile} from the command palette) and add:
 
 ```json [settings]
 {
@@ -39,6 +41,8 @@ If you only use your own providers, you can hide Zed-hosted models from the mode
   }
 }
 ```
+
+The change applies right away. If a Zed-hosted model was your default, pick another one in the model picker. Zed still appears under the AI settings with your sign-in and plan details. Set `show_models` back to `true` to see the models again. For what the hosted models include, see [Zed-Hosted Models](../account/zed-hosted-models.md).
 
 ## Edit Prediction {#edit-prediction}
 

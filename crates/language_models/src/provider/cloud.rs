@@ -1131,6 +1131,11 @@ mod tests {
             });
         };
 
+        assert!(cx.read(|cx| {
+            crate::AllLanguageModelSettings::get_global(cx)
+                .zed_dot_dev
+                .show_models
+        }));
         assert_eq!(cx.read(|cx| provider.provided_models(cx).len()), 1);
         assert!(cx.read(|cx| provider.default_model(cx).is_some()));
 
