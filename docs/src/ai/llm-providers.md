@@ -26,6 +26,20 @@ usually own their own model access, auth, and configuration.
 Use the setup pages for provider-specific details. See [Agents](./agents.md) for
 the difference between the Zed Agent, External Agents, and Terminal Threads.
 
+## Hide Zed-Hosted Models {#hide-zed-hosted-models}
+
+If you only use your own providers, you can hide Zed-hosted models from the model picker while staying signed in, so edit predictions and collaboration keep working:
+
+```json [settings]
+{
+  "language_models": {
+    "zed.dev": {
+      "show_models": false
+    }
+  }
+}
+```
+
 ## Edit Prediction {#edit-prediction}
 
 [Edit Prediction](./edit-prediction.md) has its own provider setup under `edit_predictions`. LLM providers on this page apply to model-backed Zed AI features such as Zed Agent, Inline Assistant, Git commit generation, and thread summaries.

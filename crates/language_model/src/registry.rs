@@ -390,8 +390,24 @@ impl LanguageModelRegistry {
     }
 
     pub fn refresh_fallback_model(&mut self, cx: &mut Context<Self>) {
-        // If the fallback model was already set or we don't want to use it, do nothing
-        if !self.should_use_fallback || self.available_fallback_model.is_some() {
+        if !self.should_use_fallback {
+            return;
+        }
+        // Keep the current fallback while its provider still offers it. A
+        // provider can stop offering models without signing out (e.g. when
+        // Zed-hosted models are hidden), so a stale fallback must be replaced.
+        if let Some(fallback_model) = &self.available_fallback_model
+            && self
+                .providers
+                .get(&fallback_model.provider_id)
+                .is_some_and(|provider| {
+                    provider.is_authenticated(cx)
+                        && provider
+                            .provided_models(cx)
+                            .iter()
+                            .any(|model| model.id == fallback_model.id)
+                })
+        {
             return;
         }
 
@@ -799,6 +815,40 @@ mod tests {
                 registry
                     .inline_assistant_model()
                     .is_some_and(|inline_model| inline_model.is_same_as(&default_model))
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_refresh_fallback_model_replaces_unavailable_fallback(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let registry = cx.new(|_| LanguageModelRegistry::default());
+        let provider = Arc::new(FakeLanguageModelProvider::default());
+        registry.update(cx, |registry, cx| {
+            registry.register_provider(provider.clone(), cx);
+        });
+        cx.update(|cx| provider.authenticate(cx)).await.unwrap();
+
+        let unregistered_provider = FakeLanguageModelProvider::new(
+            LanguageModelProviderId("unregistered".into()),
+            crate::LanguageModelProviderName::from("Unregistered".to_string()),
+        );
+        let stale_model = unregistered_provider.model("stale");
+
+        registry.update(cx, |registry, cx| {
+            registry.set_should_use_fallback(true);
+            registry.set_fallback_model(Some(stale_model.clone()), cx);
+            registry.refresh_fallback_model(cx);
+
+            let fallback_model = registry.default_model().unwrap();
+            assert_eq!(fallback_model.provider_id, provider.id());
+
+            registry.refresh_fallback_model(cx);
+            assert!(
+                registry
+                    .default_model()
+                    .is_some_and(|model| model.is_same_as(&fallback_model))
             );
         });
     }

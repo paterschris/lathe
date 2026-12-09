@@ -556,6 +556,11 @@ pub struct XaiAvailableModel {
 #[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, JsonSchema, MergeFrom)]
 pub struct ZedDotDevSettingsContent {
     pub available_models: Option<Vec<ZedDotDevAvailableModel>>,
+    /// Whether Zed's hosted models appear in the model picker. Turning this
+    /// off keeps you signed in, so edit predictions and collaboration still work.
+    ///
+    /// Default: true
+    pub show_models: Option<bool>,
 }
 
 #[with_fallible_options]

@@ -207,6 +207,7 @@ impl settings::Settings for AllLanguageModelSettings {
             },
             zed_dot_dev: ZedDotDevSettings {
                 available_models: zed_dot_dev.available_models.unwrap_or_default(),
+                show_models: zed_dot_dev.show_models.unwrap_or(true),
             },
         }
     }

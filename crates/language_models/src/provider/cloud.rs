@@ -22,9 +22,9 @@ use language_models_cloud::{CloudLlmTokenProvider, CloudModelProvider, language_
 use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
 use release_channel::AppVersion;
 
-use settings::SettingsStore;
 pub use settings::ZedDotDevAvailableModel as AvailableModel;
 pub use settings::ZedDotDevAvailableProvider as AvailableProvider;
+use settings::{Settings as _, SettingsStore};
 use std::sync::Arc;
 use std::time::Duration;
 use ui::{TintColor, prelude::*};
@@ -87,9 +87,16 @@ impl CloudLlmTokenProvider for ClientTokenProvider {
     }
 }
 
-#[derive(Default, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ZedDotDevSettings {
     pub available_models: Vec<AvailableModel>,
+    pub show_models: bool,
+}
+
+fn models_hidden(cx: &App) -> bool {
+    !crate::AllLanguageModelSettings::get_global(cx)
+        .zed_dot_dev
+        .show_models
 }
 
 pub struct CloudLanguageModelProvider {
@@ -297,18 +304,27 @@ impl LanguageModelProvider for CloudLanguageModelProvider {
     }
 
     fn default_model(&self, cx: &App) -> Option<LanguageModel> {
+        if models_hidden(cx) {
+            return None;
+        }
         let state = self.state.read(cx);
         let provider = state.provider.read(cx);
         Some(language_model(provider.default_model()?))
     }
 
     fn default_fast_model(&self, cx: &App) -> Option<LanguageModel> {
+        if models_hidden(cx) {
+            return None;
+        }
         let state = self.state.read(cx);
         let provider = state.provider.read(cx);
         Some(language_model(provider.default_fast_model()?))
     }
 
     fn recommended_models(&self, cx: &App) -> Vec<LanguageModel> {
+        if models_hidden(cx) {
+            return Vec::new();
+        }
         let state = self.state.read(cx);
         let provider = state.provider.read(cx);
         provider
@@ -319,6 +335,9 @@ impl LanguageModelProvider for CloudLanguageModelProvider {
     }
 
     fn provided_models(&self, cx: &App) -> Vec<LanguageModel> {
+        if models_hidden(cx) {
+            return Vec::new();
+        }
         let state = self.state.read(cx);
         let provider = state.provider.read(cx);
         provider
@@ -707,7 +726,7 @@ mod tests {
     use client::{Credentials, test::make_get_authenticated_user_response};
     use clock::FakeSystemClock;
     use feature_flags::FeatureFlagAppExt as _;
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, UpdateGlobal as _};
     use http_client::{FakeHttpClient, Method, Response};
     use std::sync::{
         Arc, Mutex,
@@ -1078,6 +1097,53 @@ mod tests {
         assert!(cx.read(|cx| provider.provided_models(cx).is_empty()));
         assert!(cx.read(|cx| provider.default_model(cx).is_none()));
         assert!(cx.read(|cx| provider.recommended_models(cx).is_empty()));
+    }
+
+    #[gpui::test]
+    async fn show_models_setting_hides_cloud_models(cx: &mut TestAppContext) {
+        let (_client, _user_store, provider) = cx.update(init_test);
+        let model_id = cloud_llm_client::LanguageModelId(Arc::from("test-model"));
+        cx.update(|cx| {
+            let cloud_model_provider = provider.state.read(cx).provider.clone();
+            cloud_model_provider.update(cx, |cloud_model_provider, cx| {
+                cloud_model_provider.update_models(cloud_llm_client::ListModelsResponse {
+                    models: vec![test_cloud_model(model_id.clone())],
+                    default_model: Some(model_id.clone()),
+                    default_fast_model: Some(model_id.clone()),
+                    recommended_models: vec![model_id],
+                });
+                cx.notify();
+            });
+        });
+
+        let set_show_models = |show_models: bool, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings
+                            .language_models
+                            .get_or_insert_default()
+                            .zed_dot_dev
+                            .get_or_insert_default()
+                            .show_models = Some(show_models);
+                    });
+                });
+            });
+        };
+
+        assert_eq!(cx.read(|cx| provider.provided_models(cx).len()), 1);
+        assert!(cx.read(|cx| provider.default_model(cx).is_some()));
+
+        set_show_models(false, cx);
+        assert!(cx.read(|cx| provider.provided_models(cx).is_empty()));
+        assert!(cx.read(|cx| provider.recommended_models(cx).is_empty()));
+        assert!(cx.read(|cx| provider.default_model(cx).is_none()));
+        assert!(cx.read(|cx| provider.default_fast_model(cx).is_none()));
+
+        set_show_models(true, cx);
+        assert_eq!(cx.read(|cx| provider.provided_models(cx).len()), 1);
+        assert_eq!(cx.read(|cx| provider.recommended_models(cx).len()), 1);
+        assert!(cx.read(|cx| provider.default_fast_model(cx).is_some()));
     }
 }
 
