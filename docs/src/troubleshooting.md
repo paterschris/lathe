@@ -19,22 +19,24 @@ When reporting issues or seeking help, it's useful to know your Zed version and 
 - {#action zed::CopySystemSpecsIntoClipboard}: Populate your clipboard with Zed version number, operating system version, and hardware specs
 - {#action zed::CopyInstalledExtensionsIntoClipboard}: Populate your clipboard with a list of your installed extensions and versions
 
-## Zed Log
+## Lathe Log
 
-Often, a good first place to look when troubleshooting any issue in Zed is the Zed log, which might contain clues about what's going wrong.
+Often, a good first place to look when troubleshooting any issue in Lathe is the Lathe log, which might contain clues about what's going wrong.
 You can review the most recent 1000 lines of the log by running the {#action zed::OpenLog} action from the command palette.
 If you want to view the full file, you can reveal it in your operating system's native file manager via {#action zed::RevealLogInFileManager} from the command palette.
 
-You'll find the Zed log in the respective location on each operating system:
+You'll find the Lathe log in the respective location on each operating system:
 
-- macOS: `~/Library/Logs/Zed/Zed.log`
-- Windows: `C:\Users\YOU\AppData\Local\Zed\logs\Zed.log`
-- Linux: `~/.local/share/zed/logs/Zed.log` or `$XDG_DATA_HOME`
+- macOS: `~/Library/Logs/Lathe/Lathe.log`
+- Windows: `C:\Users\YOU\AppData\Local\Lathe\logs\Lathe.log`
+- Linux: `~/.local/share/lathe-data/logs/Lathe.log`, or `$XDG_DATA_HOME/lathe-data/logs/Lathe.log` when `$XDG_DATA_HOME` is set
+
+That's the Stable build's log. Other channels write their own file next to it, such as `Lathe-beta.log` for Lathe Beta, so builds running side by side don't mix their logs.
 
 > **Note:** In some cases, it might be useful to monitor the log live, such as when [developing a Zed extension](https://zed.dev/docs/extensions/developing-extensions).
-> Example: `tail -f ~/Library/Logs/Zed/Zed.log`
+> Example: `tail -f ~/Library/Logs/Lathe/Lathe.log`
 
-The log may contain enough context to help you debug the issue yourself, or you may find specific errors that are useful when filing a [GitHub issue](https://github.com/zed-industries/zed/issues/new/choose) or when talking to Zed staff in our [Discord server](https://zed.dev/community-links#forums-and-discussions).
+The log may contain enough context to help you debug the issue yourself, or you may find specific errors that are useful when filing a [GitHub issue](https://github.com/paterschris/lathe/issues/new/choose) or starting a [GitHub discussion](https://github.com/paterschris/lathe/discussions).
 
 ## Performance Issues (Profiling)
 

@@ -249,8 +249,8 @@ For more information on this, please see [win32 docs](https://learn.microsoft.co
 
 Zed currently uses Vulkan as its graphics API on Windows. If Zed fails to launch, Vulkan is a common cause.
 
-You can check the Zed log at:
-`C:\Users\YOU\AppData\Local\Zed\logs\Zed.log`
+You can check the Lathe log at:
+`C:\Users\YOU\AppData\Local\Lathe\logs\Lathe.log` (`Lathe-beta.log` for Lathe Beta)
 
 If you see messages like:
 

@@ -147,22 +147,28 @@ pub fn set_node_dir_namespace(namespace: &str) {
         panic!("set_node_dir_namespace called after node_dir was initialized");
     }
     NODE_DIR_NAMESPACE.get_or_init(|| {
-        let sanitized: String = namespace
-            .chars()
-            .map(|character| {
-                if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
-                    character
-                } else {
-                    '-'
-                }
-            })
-            .collect();
+        let sanitized = sanitize_path_component(namespace);
         if sanitized.is_empty() {
             DEFAULT_NODE_DIR_NAMESPACE.to_string()
         } else {
             sanitized
         }
     });
+}
+
+/// Replaces every character of `value` that isn't safe in a single path
+/// component or file name with `-`.
+fn sanitize_path_component(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect()
 }
 
 /// Returns the directory holding the Node.js installation and npm cache used by
@@ -340,16 +346,83 @@ pub fn remote_server_state_dir() -> &'static PathBuf {
     REMOTE_SERVER_STATE.get_or_init(|| data_dir().join("server_state"))
 }
 
-/// Returns the path to the `Zed.log` file.
-pub fn log_file() -> &'static PathBuf {
-    static LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
-    LOG_FILE.get_or_init(|| logs_dir().join(format!("{}.log", APP_NAME)))
+/// The release channel the log file names are suffixed with. Fixed by
+/// [`set_log_file_channel`], or as unsuffixed by the first log file path
+/// lookup if that comes first, so every path handed out agrees.
+static LOG_FILE_CHANNEL: OnceLock<String> = OnceLock::new();
+
+/// The channel whose log files keep their unsuffixed names.
+const UNSUFFIXED_LOG_FILE_CHANNEL: &str = "stable";
+
+/// Gives the log files of the running build names of their own when it isn't
+/// a Stable build: `Lathe-beta.log` and `telemetry-beta.log` rather than
+/// `Lathe.log` and `telemetry.log`.
+///
+/// Builds of every channel share [`logs_dir`]. Two running builds writing one
+/// log file overwrite each other's lines, and each launch rotates the log and
+/// truncates the telemetry log out from under the other build.
+///
+/// Characters that are not safe in a file name are replaced. Calling it again
+/// with the same channel does nothing.
+///
+/// # Panics
+///
+/// Panics if the log file names were already fixed for another channel, by an
+/// earlier call or by a log file path lookup made before any call.
+pub fn set_log_file_channel(channel: &str) {
+    fix_log_file_channel(&LOG_FILE_CHANNEL, channel);
 }
 
-/// Returns the path to the `Zed.log.old` file.
+fn fix_log_file_channel(channel_lock: &OnceLock<String>, channel: &str) {
+    let sanitized = sanitize_path_component(channel);
+    // `set` and the lookup's `get_or_init` race on the same `OnceLock`, so a
+    // lookup on another thread either sees this channel or makes `set` fail
+    // here; it can never cache a name that disagrees with later lookups.
+    if let Err(sanitized) = channel_lock.set(sanitized) {
+        let current = channel_lock.get().map_or("", String::as_str);
+        if current != sanitized {
+            panic!(
+                "set_log_file_channel({sanitized:?}) called after the log file names were \
+                 fixed for channel {current:?}"
+            );
+        }
+    }
+}
+
+/// `stem` with the channel suffix from [`set_log_file_channel`], if any.
+fn log_file_stem(stem: &str) -> String {
+    log_file_stem_with_lock(&LOG_FILE_CHANNEL, stem)
+}
+
+fn log_file_stem_with_lock(channel_lock: &OnceLock<String>, stem: &str) -> String {
+    log_file_stem_for_channel(stem, channel_lock.get_or_init(String::new))
+}
+
+fn log_file_stem_for_channel(stem: &str, channel: &str) -> String {
+    match channel {
+        "" | UNSUFFIXED_LOG_FILE_CHANNEL => stem.to_string(),
+        channel => format!("{stem}-{channel}"),
+    }
+}
+
+/// Returns the path to the log file, `Lathe.log` for Stable builds.
+pub fn log_file() -> &'static PathBuf {
+    static LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
+    LOG_FILE.get_or_init(|| logs_dir().join(format!("{}.log", log_file_stem(APP_NAME))))
+}
+
+/// Returns the path the previous log is rotated to, `Lathe.log.old` for
+/// Stable builds.
 pub fn old_log_file() -> &'static PathBuf {
     static OLD_LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
-    OLD_LOG_FILE.get_or_init(|| logs_dir().join(format!("{}.log.old", APP_NAME)))
+    OLD_LOG_FILE.get_or_init(|| logs_dir().join(format!("{}.log.old", log_file_stem(APP_NAME))))
+}
+
+/// Returns the path to the telemetry log, `telemetry.log` for Stable builds.
+pub fn telemetry_log_file() -> &'static PathBuf {
+    static TELEMETRY_LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
+    TELEMETRY_LOG_FILE
+        .get_or_init(|| logs_dir().join(format!("{}.log", log_file_stem("telemetry"))))
 }
 
 /// Returns the path to the database directory.
@@ -708,5 +781,85 @@ mod tests {
     fn test_account_indexes_stay_out_of_config_dir_in_tests() {
         assert_ne!(account_indexes_dir(), config_dir());
         assert!(account_indexes_dir().starts_with(env::temp_dir()));
+    }
+
+    #[test]
+    fn test_log_file_names_are_suffixed_except_on_stable() {
+        assert_eq!(log_file_stem_for_channel("Lathe", ""), "Lathe");
+        assert_eq!(log_file_stem_for_channel("Lathe", "stable"), "Lathe");
+        assert_eq!(log_file_stem_for_channel("Lathe", "beta"), "Lathe-beta");
+        assert_eq!(
+            log_file_stem_for_channel("telemetry", "nightly"),
+            "telemetry-nightly"
+        );
+    }
+
+    #[test]
+    fn test_log_file_channel_set_before_lookup_suffixes_every_log_file() {
+        let channel_lock = OnceLock::new();
+        fix_log_file_channel(&channel_lock, "beta");
+        assert_eq!(
+            log_file_stem_with_lock(&channel_lock, APP_NAME),
+            "Lathe-beta"
+        );
+        assert_eq!(
+            log_file_stem_with_lock(&channel_lock, "telemetry"),
+            "telemetry-beta"
+        );
+
+        let stable_lock = OnceLock::new();
+        fix_log_file_channel(&stable_lock, "stable");
+        assert_eq!(log_file_stem_with_lock(&stable_lock, APP_NAME), "Lathe");
+        assert_eq!(
+            log_file_stem_with_lock(&stable_lock, "telemetry"),
+            "telemetry"
+        );
+    }
+
+    #[test]
+    fn test_log_file_channel_is_sanitized() {
+        let channel_lock = OnceLock::new();
+        fix_log_file_channel(&channel_lock, "../beta");
+        assert_eq!(
+            log_file_stem_with_lock(&channel_lock, APP_NAME),
+            "Lathe----beta"
+        );
+    }
+
+    #[test]
+    fn test_setting_the_same_log_file_channel_again_is_allowed() {
+        let channel_lock = OnceLock::new();
+        fix_log_file_channel(&channel_lock, "beta");
+        log_file_stem_with_lock(&channel_lock, APP_NAME);
+        fix_log_file_channel(&channel_lock, "beta");
+        assert_eq!(
+            log_file_stem_with_lock(&channel_lock, APP_NAME),
+            "Lathe-beta"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "fixed for channel \"\"")]
+    fn test_setting_log_file_channel_after_a_lookup_panics() {
+        let channel_lock = OnceLock::new();
+        assert_eq!(log_file_stem_with_lock(&channel_lock, APP_NAME), "Lathe");
+        fix_log_file_channel(&channel_lock, "beta");
+    }
+
+    #[test]
+    #[should_panic(expected = "fixed for channel \"beta\"")]
+    fn test_changing_log_file_channel_panics() {
+        let channel_lock = OnceLock::new();
+        fix_log_file_channel(&channel_lock, "beta");
+        fix_log_file_channel(&channel_lock, "nightly");
+    }
+
+    #[test]
+    fn test_sanitize_path_component_replaces_unsafe_characters() {
+        assert_eq!(sanitize_path_component("beta"), "beta");
+        assert_eq!(sanitize_path_component("my_channel-2"), "my_channel-2");
+        assert_eq!(sanitize_path_component("../beta"), "---beta");
+        assert_eq!(sanitize_path_component("a/b\\c d"), "a-b-c-d");
+        assert_eq!(sanitize_path_component(""), "");
     }
 }
