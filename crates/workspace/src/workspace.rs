@@ -4469,21 +4469,37 @@ impl Workspace {
                 }
                 confirmations
             })?;
+            // In a window with several workspaces, show the one the prompts
+            // are about.
+            let is_shown = cx.update(|window, cx| {
+                window
+                    .root::<MultiWorkspace>()
+                    .flatten()
+                    .is_none_or(|multi_workspace| {
+                        multi_workspace.read(cx).workspace().entity_id() == this.entity_id()
+                    })
+            })?;
+            if !is_shown && !confirmations.is_empty() {
+                this.update(cx, |_, cx| cx.emit(Event::Activate))?;
+            }
             for (pane, item, confirmation) in confirmations {
                 // With several windows asking on quit, showing the item makes
                 // clear which one the prompt is about.
                 let answer = pane.update_in(cx, |pane, window, cx| {
-                    if let Some(index) = pane.index_for_item(item.as_ref()) {
-                        pane.activate_item(index, true, true, window, cx);
-                    }
-                    window.prompt(
+                    // It may have closed while an earlier prompt was open.
+                    let index = pane.index_for_item(item.as_ref())?;
+                    pane.activate_item(index, true, true, window, cx);
+                    Some(window.prompt(
                         PromptLevel::Warning,
                         confirmation.message,
                         Some(confirmation.detail),
                         &[confirmation.confirm_label, "Cancel"],
                         cx,
-                    )
+                    ))
                 })?;
+                let Some(answer) = answer else {
+                    continue;
+                };
                 if answer.await != Ok(0) {
                     return anyhow::Ok(false);
                 }

@@ -17,7 +17,9 @@ use futures::{FutureExt, StreamExt};
 use git_ui::merge_editor_view::MergeToolClose;
 use git_ui::multi_diff_view::MultiDiffView;
 use git_ui_core::file_diff_view::FileDiffView;
-use gpui::{App, AppContext as _, AsyncApp, Entity, Global, TaskExt, WeakEntity, WindowHandle};
+use gpui::{
+    App, AppContext as _, AsyncApp, Entity, EntityId, Global, TaskExt, WeakEntity, WindowHandle,
+};
 use language::Buffer;
 use onboarding::FIRST_OPEN;
 use onboarding::show_onboarding_view;
@@ -786,6 +788,7 @@ pub async fn handle_cli_request(
                 cx.activate(true);
                 crate::zed::begin_merge_tool_wait(cx);
             });
+            let mut view_id = None;
             let status = match open_merge_tool(
                 MergeToolPaths {
                     remote: PathBuf::from(remote),
@@ -796,6 +799,7 @@ pub async fn handle_cli_request(
                 finish_on_close,
                 open_behavior,
                 env,
+                &mut view_id,
                 responses.as_ref(),
                 &app_state,
                 cx,
@@ -814,7 +818,7 @@ pub async fn handle_cli_request(
                 }
             };
             responses.send(CliResponse::Exit { status }).log_err();
-            cx.update(crate::zed::end_merge_tool_wait);
+            cx.update(|cx| crate::zed::end_merge_tool_wait(view_id, cx));
         }
         CliRequest::DebugState => {
             // Deliberately does not activate the app: activation redraws
@@ -1002,12 +1006,14 @@ async fn merge_tool_project_root(fs: &dyn Fs, path: &Path) -> PathBuf {
 
 /// Backs `lathe --merge`: opens the merge editor for `paths.merged` with the
 /// other three files as its ours, theirs and base, waits for the editor to
-/// close, and reports whether the file still has conflicts.
+/// close, and reports whether the file still has conflicts. Sets `view_id` to
+/// the editor once it opens.
 async fn open_merge_tool(
     paths: MergeToolPaths,
     finish_on_close: bool,
     open_behavior: cli::OpenBehavior,
     env: Option<collections::HashMap<String, String>>,
+    view_id: &mut Option<EntityId>,
     responses: &dyn CliResponseSink,
     app_state: &Arc<AppState>,
     cx: &mut AsyncApp,
@@ -1069,7 +1075,23 @@ async fn open_merge_tool(
         .await?;
     // `git mergetool` writes the file just before running the tool, so a
     // buffer that was already open may still hold the text from before. The
-    // worktree may not have seen the write yet, so ask the file system.
+    // worktree may not have seen the write yet, and a reload takes its mtime
+    // from the worktree, so have it look again first. Otherwise the reload
+    // would keep the old mtime, and saving the result would then see the
+    // write as a change made on disk during the merge.
+    let refreshed = project.read_with(cx, |project, cx| {
+        let project_path = project.find_project_path(&merged, cx)?;
+        let worktree = project.worktree_for_id(project_path.worktree_id, cx)?;
+        Some(
+            worktree
+                .read(cx)
+                .as_local()?
+                .refresh_entries_for_paths(vec![project_path.path]),
+        )
+    });
+    if let Some(mut refreshed) = refreshed {
+        refreshed.next().await;
+    }
     let disk_mtime = fs
         .metadata(&merged)
         .await
@@ -1126,6 +1148,7 @@ async fn open_merge_tool(
                 window,
                 cx,
             );
+            *view_id = Some(view.entity_id());
             // Observed from the app, since closing the window releases the
             // workspace before the view.
             App::observe_release(cx, &view, move |view, cx| {
@@ -1796,6 +1819,7 @@ mod tests {
                     "conflicted.txt": "a\nb\n",
                     "marked.txt": "a\n<<<<<<< ours\nb\n=======\nB\n>>>>>>> theirs\n",
                     "edited.txt": "a\nb\n",
+                    "rewritten.txt": "a\nb\n",
                 }),
             )
             .await;
@@ -1820,6 +1844,7 @@ mod tests {
                         finish_on_close,
                         open_behavior,
                         None,
+                        &mut None,
                         &DiscardResponseSink,
                         &app_state,
                         &mut cx,
@@ -1982,7 +2007,52 @@ mod tests {
                 .count()),
             0
         );
-        drop((workspace, merge_workspace, project, buffer));
+
+        // Without unsaved edits, the merge starts from what git wrote, and
+        // saving the result doesn't take that write for a change made during
+        // the merge.
+        let rewritten = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/root/rewritten.txt"), cx)
+            })
+            .await
+            .unwrap();
+        cx.background_executor.run_until_parked();
+        app_state
+            .fs
+            .as_fake()
+            .insert_file(path!("/root/rewritten.txt"), b"a\nB\n".to_vec())
+            .await;
+        let mut done = run_with(
+            cx,
+            "base.txt",
+            "rewritten.txt",
+            true,
+            cli::OpenBehavior::Default,
+        );
+        assert_eq!(rewritten.read_with(cx, |buffer, _| buffer.text()), "a\nB\n");
+        rewritten.update(cx, |buffer, cx| buffer.edit([(4..4, "c\n")], None, cx));
+        window
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.active_pane().update(cx, |pane, cx| {
+                        pane.close_active_item(&Default::default(), window, cx)
+                            .detach_and_log_err(cx)
+                    })
+                })
+            })
+            .unwrap();
+        cx.background_executor.run_until_parked();
+        assert_eq!(poll!(&mut done), Poll::Ready(Ok(Ok(0))));
+        assert_eq!(
+            app_state
+                .fs
+                .load(Path::new(path!("/root/rewritten.txt")))
+                .await
+                .unwrap(),
+            "a\nB\nc\n",
+        );
+        drop((workspace, merge_workspace, project, buffer, rewritten));
 
         // Only theirs changed: the change opens unchecked, so take it by
         // editing the result, then close the tab.

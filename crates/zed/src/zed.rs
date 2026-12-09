@@ -23,7 +23,7 @@ use assets::Assets;
 
 use breadcrumbs::Breadcrumbs;
 use client::zed_urls;
-use collections::VecDeque;
+use collections::{HashSet, VecDeque};
 use debugger_ui::debugger_panel::DebugPanel;
 use editor::{Editor, MultiBuffer};
 use extension_host::ExtensionStore;
@@ -43,10 +43,10 @@ use git_ui::solo_diff_view::{SoloDiffGitToolbar, SoloDiffStyleToolbar};
 use git_ui_core::file_diff_view::FileDiffStyleToolbar;
 use gpui::{
     Action, App, AppContext as _, AsyncWindowContext, ClipboardItem, Context, DismissEvent,
-    Element, Entity, FocusHandle, Focusable, Image, ImageFormat, KeyBinding, ParentElement,
-    PathPromptOptions, PromptLevel, ReadGlobal, SharedString, Size, Task, TaskExt, TitlebarOptions,
-    UpdateGlobal, WeakEntity, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
-    actions, image_cache, img, point, px, retain_all,
+    Element, Entity, EntityId, FocusHandle, Focusable, Image, ImageFormat, KeyBinding,
+    ParentElement, PathPromptOptions, PromptLevel, ReadGlobal, SharedString, Size, Task, TaskExt,
+    TitlebarOptions, UpdateGlobal, WeakEntity, Window, WindowBounds, WindowHandle, WindowKind,
+    WindowOptions, actions, image_cache, img, point, px, retain_all,
 };
 use image_viewer::ImageInfo;
 use language::Capability;
@@ -356,7 +356,9 @@ fn bind_on_window_closed(cx: &mut App) -> Option<gpui::Subscription> {
 struct MergeToolWaits {
     count: usize,
     quit_deferred: bool,
-    quit_requested: bool,
+    /// The merge tool views a quit closed and is waiting on. Merges still
+    /// opening count in `count` but not here, so they don't hold up the quit.
+    quit_waiting_on: HashSet<EntityId>,
 }
 
 impl gpui::Global for MergeToolWaits {}
@@ -377,37 +379,44 @@ pub fn begin_merge_tool_wait(cx: &mut App) {
     cx.default_global::<MergeToolWaits>().count += 1;
 }
 
-/// Ends a wait from [`begin_merge_tool_wait`], quitting if the last window
-/// closed while it waited and no other merge is still waiting.
-pub fn end_merge_tool_wait(cx: &mut App) {
+/// Ends a wait from [`begin_merge_tool_wait`] for the merge whose view, if it
+/// got that far, is `view_id`. Quits if a quit was waiting on this merge and
+/// no other, or if the last window closed while it waited and no other merge
+/// is still waiting.
+pub fn end_merge_tool_wait(view_id: Option<EntityId>, cx: &mut App) {
     let waits = cx.default_global::<MergeToolWaits>();
     waits.count = waits.count.saturating_sub(1);
-    if waits.count > 0 {
+    if view_id.is_some_and(|view_id| waits.quit_waiting_on.remove(&view_id)) {
+        if waits.quit_waiting_on.is_empty() {
+            resume_quit(cx);
+        }
         return;
     }
-    let quit_requested = std::mem::take(&mut waits.quit_requested);
-    let quit_deferred = std::mem::take(&mut waits.quit_deferred);
-    if quit_requested {
-        // Closing the merge tabs changed buffers after the quit saved them
-        // for hot exit, and other windows may have been edited meanwhile, so
-        // prepare the windows again rather than quit with what was saved.
-        cx.spawn(async move |cx| {
-            let workspace_windows = cx.update(|cx| {
-                cx.windows()
-                    .into_iter()
-                    .filter_map(|window| window.downcast::<MultiWorkspace>())
-                    .collect::<Vec<_>>()
-            });
-            if workspace::prepare_windows_to_quit(&workspace_windows, cx).await
-                && !cx.update(close_merge_tools_before_quit)
-            {
-                cx.update(|cx| cx.quit());
-            }
-        })
-        .detach();
-    } else if quit_deferred && cx.windows().is_empty() {
+    if waits.count == 0 && std::mem::take(&mut waits.quit_deferred) && cx.windows().is_empty() {
         cx.quit();
     }
+}
+
+/// Finishes a quit that waited for merge tools to report back. Closing their
+/// tabs changed buffers after the quit saved them for hot exit, and other
+/// windows may have been edited meanwhile, so the windows are prepared again
+/// rather than quitting with what was saved.
+fn resume_quit(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let workspace_windows = cx.update(|cx| {
+            cx.windows()
+                .into_iter()
+                .filter_map(|window| window.downcast::<MultiWorkspace>())
+                .collect::<Vec<_>>()
+        });
+        // A merge that opened its tab meanwhile is closed and waited on too.
+        if workspace::prepare_windows_to_quit(&workspace_windows, cx).await
+            && !cx.update(close_merge_tools_before_quit)
+        {
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
 }
 
 /// Closes every merge tool tab, so each merge reports back to its caller
@@ -418,7 +427,7 @@ pub(crate) fn close_merge_tools_before_quit(cx: &mut App) -> bool {
     let waits = cx.default_global::<MergeToolWaits>();
     // Quitting again while they report back quits without waiting, so a merge
     // that never does can't keep the app open.
-    if waits.count == 0 || waits.quit_requested {
+    if waits.count == 0 || !waits.quit_waiting_on.is_empty() {
         return false;
     }
     // All windows as they are now, since a merge may have opened one while
@@ -428,7 +437,7 @@ pub(crate) fn close_merge_tools_before_quit(cx: &mut App) -> bool {
         .into_iter()
         .filter_map(|window| window.downcast::<MultiWorkspace>())
         .collect::<Vec<_>>();
-    let mut closed_any = false;
+    let mut closed = HashSet::default();
     for workspace_window in workspace_windows {
         workspace_window
             .update(cx, |multi_workspace, window, cx| {
@@ -445,7 +454,7 @@ pub(crate) fn close_merge_tools_before_quit(cx: &mut App) -> bool {
                             .collect::<Vec<_>>();
                         for item_id in merge_tools {
                             pane.remove_item(item_id, false, true, window, cx);
-                            closed_any = true;
+                            closed.insert(item_id);
                         }
                     });
                 }
@@ -454,16 +463,17 @@ pub(crate) fn close_merge_tools_before_quit(cx: &mut App) -> bool {
     }
     // A merge still opening has no tab to close yet, and nothing to lose by
     // quitting now.
-    if closed_any {
-        cx.default_global::<MergeToolWaits>().quit_requested = true;
-    }
-    closed_any
+    let waits_for_merges = !closed.is_empty();
+    cx.default_global::<MergeToolWaits>().quit_waiting_on = closed;
+    waits_for_merges
 }
 
 /// Cancels a quit that's waiting for merge tools to report back, when one
 /// needs the user again.
 pub fn cancel_merge_tool_quit(cx: &mut App) {
-    cx.default_global::<MergeToolWaits>().quit_requested = false;
+    cx.default_global::<MergeToolWaits>()
+        .quit_waiting_on
+        .clear();
 }
 
 pub fn build_window_options(display_uuid: Option<Uuid>, cx: &mut App) -> WindowOptions {
