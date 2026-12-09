@@ -202,10 +202,10 @@ If Vulkan is configured correctly, and Zed is still not working for you, please 
 
 When reporting issues where Zed fails to start due to graphics initialization errors on GitHub, it can be impossible to run the {#action zed::CopySystemSpecsIntoClipboard} command like we instruct you to in our issue template. We provide an alternative way to collect the system specs specifically for this situation.
 
-Passing the `--system-specs` flag to Zed like
+Passing the `--system-specs` flag to Lathe like
 
 ```sh
-zed --system-specs
+lathe --system-specs
 ```
 
 will print the system specs to the terminal like so. It is strongly recommended to copy the output verbatim into the issue on GitHub, as it uses markdown formatting to ensure the output is readable.
@@ -214,15 +214,15 @@ Additionally, it is extremely beneficial to provide the contents of your Lathe l
 
 ```sh
 truncate -s 0 ~/.local/share/lathe-data/logs/Lathe.log # Clear the log file
-ZED_LOG=wgpu=info zed .
+ZED_LOG=wgpu=info lathe .
 cat ~/.local/share/lathe-data/logs/Lathe.log
 # copy the output
 ```
 
-Or, if you have the Zed cli setup, you can do
+Or, if you have the Lathe CLI set up, you can do
 
 ```sh
-ZED_LOG=wgpu=info /path/to/zed/cli --foreground .
+ZED_LOG=wgpu=info lathe --foreground .
 # copy the output
 ```
 
