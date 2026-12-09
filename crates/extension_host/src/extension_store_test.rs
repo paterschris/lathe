@@ -1237,8 +1237,9 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
     );
     assert_eq!(language_server_version.lock().http_request_count, 0);
 
-    // Reload the extension, clearing its cache.
-    // Start a new instance of the language server.
+    // Reload the extension, clearing its cache. Its language server comes
+    // back for the open buffer without being restarted by hand: stopping it
+    // for the reload must not count as the user stopping it.
     await_or_timeout(
         &executor,
         "awaiting extension_store.reload(test-extension)",
@@ -1249,9 +1250,6 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
     )
     .await;
     cx.executor().run_until_parked();
-    project.update(cx, |project, cx| {
-        project.restart_language_servers_for_buffers(vec![buffer.clone()], HashSet::default(), cx)
-    });
 
     // The extension re-fetches the latest version of the language server.
     let fake_server = await_or_timeout(

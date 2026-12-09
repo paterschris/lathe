@@ -13458,6 +13458,29 @@ impl LspStore {
         }
     }
 
+    /// Stops the language servers `servers` selects because Lathe needs them
+    /// gone, such as when the extension that provides them is reloaded or
+    /// uninstalled. Unlike [`Self::stop_language_servers_for_buffers`], this
+    /// doesn't remember them as stopped by the user, so they start again on
+    /// their own once a buffer needs them and an adapter for them is
+    /// registered.
+    pub fn shut_down_language_servers(
+        &mut self,
+        servers: HashSet<LanguageServerSelector>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        if self.upstream_client().is_some() {
+            // The host decides what its servers do; this asks it the same way
+            // a stop does.
+            return self.stop_language_servers_for_buffers(Vec::new(), servers, cx);
+        }
+        let (_, task) = self.stop_local_language_servers_for_buffers(&[], servers, cx);
+        cx.background_spawn(async move {
+            task.await;
+            Ok(())
+        })
+    }
+
     fn restart_local_language_servers_for_buffers(
         &mut self,
         buffers: Vec<Entity<Buffer>>,
