@@ -42,7 +42,7 @@ The Settings Editor has no control for this yet. Open your settings file with {#
 }
 ```
 
-The change applies right away. If a Zed-hosted model was your default, pick another one in the model picker. Zed still appears under the AI settings with your sign-in and plan details. Set `show_models` back to `true` to see the models again. For what the hosted models include, see [Zed-Hosted Models](../account/zed-hosted-models.md).
+The model picker and new threads pick up the change right away. Threads that are already open on a Zed-hosted model keep using it until you switch to another model. If a Zed-hosted model was your default, pick another one in the model picker. Zed still appears under the AI settings with your sign-in and plan details. Set `show_models` back to `true` to see the models again. For what the hosted models include, see [Zed-Hosted Models](../account/zed-hosted-models.md).
 
 ## Edit Prediction {#edit-prediction}
 
