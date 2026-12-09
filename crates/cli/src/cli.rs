@@ -94,6 +94,11 @@ pub enum CliRequest {
         /// `None` when there is no common ancestor (both sides added the file).
         base: Option<String>,
         merged: String,
+        /// Closing the merge editor saves the result and finishes the merge
+        /// when nothing is left to resolve, rather than leaving unsaved
+        /// changes out of the file.
+        #[serde(default)]
+        finish_on_close: bool,
         open_behavior: OpenBehavior,
         env: Option<HashMap<String, String>>,
     },

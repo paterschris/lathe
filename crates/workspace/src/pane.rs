@@ -1902,7 +1902,11 @@ impl Pane {
                 continue;
             }
 
-            if let Some(true) = self.items.get(index).map(|item| item.is_dirty(cx)) {
+            if let Some(true) = self
+                .items
+                .get(index)
+                .map(|item| item.is_dirty(cx) || item.has_unsaved_edits(cx))
+            {
                 continue;
             }
 
@@ -3231,7 +3235,9 @@ impl Pane {
                         let has_multibuffer_items = items
                             .iter()
                             .any(|item| item.buffer_kind(cx) == ItemBufferKind::Multibuffer);
-                        let has_clean_items = items.iter().any(|item| !item.is_dirty(cx));
+                        let has_clean_items = items
+                            .iter()
+                            .any(|item| !item.is_dirty(cx) && !item.has_unsaved_edits(cx));
                         menu = menu
                             .entry(
                                 "Close",
@@ -4395,7 +4401,7 @@ impl Pane {
     fn clean_item_ids(&self, cx: &mut Context<Pane>) -> Vec<EntityId> {
         self.items()
             .filter_map(|item| {
-                if !item.is_dirty(cx) {
+                if !item.is_dirty(cx) && !item.has_unsaved_edits(cx) {
                     return Some(item.item_id());
                 }
 
