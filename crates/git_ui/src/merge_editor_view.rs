@@ -1260,11 +1260,6 @@ impl MergeEditorView {
         cx.notify();
     }
 
-    /// Whether this view was opened by `lathe --merge`.
-    pub fn is_merge_tool(&self) -> bool {
-        self.merge_tool
-    }
-
     /// How closing this merge tool tab hands the file back.
     pub fn merge_tool_close(&self, cx: &App) -> MergeToolClose {
         if self.aborted {

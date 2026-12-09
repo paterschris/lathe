@@ -1149,6 +1149,7 @@ async fn open_merge_tool(
                 cx,
             );
             *view_id = Some(view.entity_id());
+            crate::zed::merge_tool_view_opened(view.entity_id(), cx);
             // Observed from the app, since closing the window releases the
             // workspace before the view.
             App::observe_release(cx, &view, move |view, cx| {
@@ -1839,17 +1840,20 @@ mod tests {
             cx.spawn({
                 let app_state = app_state.clone();
                 move |mut cx| async move {
+                    cx.update(crate::zed::begin_merge_tool_wait);
+                    let mut view_id = None;
                     let status = open_merge_tool(
                         paths,
                         finish_on_close,
                         open_behavior,
                         None,
-                        &mut None,
+                        &mut view_id,
                         &DiscardResponseSink,
                         &app_state,
                         &mut cx,
                     )
                     .await;
+                    cx.update(|cx| crate::zed::end_merge_tool_wait(view_id, cx));
                     done_tx
                         .send(status.map_err(|error| format!("{error:#}")))
                         .ok();
@@ -2337,6 +2341,51 @@ mod tests {
                 .unwrap(),
             "{{ w }}\na\nB\n",
         );
+    }
+
+    /// A quit waits for every merge whose view opened and hasn't reported
+    /// back, including one whose tab was already closed and is still saving,
+    /// but not for a tab whose caller went away, and a merge that needs the
+    /// user again cancels it.
+    #[gpui::test]
+    fn test_quit_waits_for_open_merges(cx: &mut TestAppContext) {
+        let saving = EntityId::from(1u64);
+        let orphaned = EntityId::from(2u64);
+        cx.update(|cx| {
+            crate::zed::begin_merge_tool_wait(cx);
+            crate::zed::merge_tool_view_opened(orphaned, cx);
+            crate::zed::end_merge_tool_wait(Some(orphaned), cx);
+            assert!(
+                !crate::zed::close_merge_tools_before_quit(cx),
+                "a tab whose caller went away shouldn't hold up the quit"
+            );
+
+            crate::zed::begin_merge_tool_wait(cx);
+            crate::zed::merge_tool_view_opened(saving, cx);
+            assert!(
+                crate::zed::close_merge_tools_before_quit(cx),
+                "a merge still saving should hold up the quit"
+            );
+            assert!(
+                !crate::zed::close_merge_tools_before_quit(cx),
+                "quitting again shouldn't wait"
+            );
+            crate::zed::cancel_merge_tool_quit(cx);
+            crate::zed::end_merge_tool_wait(Some(saving), cx);
+            assert!(!crate::zed::merge_tool_quit_pending(cx));
+
+            crate::zed::begin_merge_tool_wait(cx);
+            crate::zed::merge_tool_view_opened(saving, cx);
+            assert!(crate::zed::close_merge_tools_before_quit(cx));
+            crate::zed::end_merge_tool_wait(Some(saving), cx);
+            assert!(
+                crate::zed::merge_tool_quit_pending(cx),
+                "the quit should resume once the merge reports back"
+            );
+            crate::zed::cancel_merge_tool_quit(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| assert!(!crate::zed::merge_tool_quit_pending(cx)));
     }
 
     struct DiscardResponseSink;
