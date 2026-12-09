@@ -3611,10 +3611,6 @@ fn main() {
         view.read_with(cx, |view, cx| assert_eq!(view.stops(cx).len(), 2));
     }
 
-    /// Text a user resolved by hand before running the merge tool is kept
-    /// instead of being replaced by markers, markers written after the tab
-    /// opened still count as unfinished, and Reset puts a one-sided change
-    /// back the way it opened rather than deleting lines.
     /// Card view stops only at conflicts and split view at changes too, so
     /// switching views keeps the selection on the same place, not the same
     /// index.
@@ -3696,6 +3692,10 @@ fn main() {
         });
     }
 
+    /// Text a user resolved by hand before running the merge tool is kept
+    /// instead of being replaced by markers, markers written after the tab
+    /// opened still count as unfinished, and Reset puts a one-sided change
+    /// back the way it opened rather than deleting lines.
     #[gpui::test]
     async fn test_merge_tool_keeps_unfinished_and_hand_made_resolutions(cx: &mut TestAppContext) {
         init_test(cx);
