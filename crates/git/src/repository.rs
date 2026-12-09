@@ -809,6 +809,11 @@ impl LogOrder {
 pub enum LogSource {
     #[default]
     All,
+    /// Local branches and `HEAD`, leaving out remote-tracking branches and tags.
+    LocalBranches,
+    /// Only the commits reachable from these refs (full ref names such as
+    /// `refs/heads/main`).
+    Branches(Arc<[SharedString]>),
     Branch(SharedString),
     Sha(Oid),
     Path(RepoPath),
@@ -824,6 +829,20 @@ impl LogSource {
                 Cow::Borrowed("--tags"),
                 Cow::Borrowed("HEAD"),
             ],
+            LogSource::LocalBranches => vec![
+                Cow::Borrowed("--ignore-missing"),
+                Cow::Borrowed("--branches"),
+                Cow::Borrowed("HEAD"),
+            ],
+            // A selected branch can be deleted while the graph is open, which
+            // would otherwise fail the whole log.
+            LogSource::Branches(ref_names) => std::iter::once(Cow::Borrowed("--ignore-missing"))
+                .chain(
+                    ref_names
+                        .iter()
+                        .map(|ref_name| Cow::Borrowed(ref_name.as_str())),
+                )
+                .collect(),
             LogSource::Branch(branch) => vec![Cow::Borrowed(branch.as_str())],
             LogSource::Sha(oid) => vec![Cow::Owned(oid.to_string())],
             LogSource::Path(path) => vec![
@@ -7469,6 +7488,98 @@ mod tests {
         assert_eq!(graph_data[0].sha, commit_sha);
     }
 
+    #[gpui::test]
+    async fn test_initial_graph_data_branch_filters(cx: &mut TestAppContext) {
+        disable_git_global_config();
+
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        let rev_parse_head = |path: &Path| -> Oid {
+            git_command_output(path, ["rev-parse", "HEAD"])
+                .parse()
+                .unwrap()
+        };
+
+        git_init_repo(repo_dir.path());
+        git_command(repo_dir.path(), ["commit", "--allow-empty", "-m", "base"]);
+        let base_sha = rev_parse_head(repo_dir.path());
+
+        git_command(repo_dir.path(), ["checkout", "-b", "feature"]);
+        git_command(
+            repo_dir.path(),
+            ["commit", "--allow-empty", "-m", "feature"],
+        );
+        let feature_sha = rev_parse_head(repo_dir.path());
+
+        let base = base_sha.to_string();
+        git_command(repo_dir.path(), ["checkout", "--detach", base.as_str()]);
+        git_command(
+            repo_dir.path(),
+            ["commit", "--allow-empty", "-m", "remote only"],
+        );
+        let remote_sha = rev_parse_head(repo_dir.path());
+        git_command(
+            repo_dir.path(),
+            [
+                "update-ref",
+                "refs/remotes/origin/teammate",
+                remote_sha.to_string().as_str(),
+            ],
+        );
+
+        git_command(repo_dir.path(), ["checkout", "--detach", base.as_str()]);
+        git_command(
+            repo_dir.path(),
+            ["commit", "--allow-empty", "-m", "tag only"],
+        );
+        let tag_sha = rev_parse_head(repo_dir.path());
+        git_command(
+            repo_dir.path(),
+            ["tag", "release", tag_sha.to_string().as_str()],
+        );
+
+        git_command(repo_dir.path(), ["checkout", "feature"]);
+
+        let repo = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+
+        let load = async |log_source: LogSource| -> HashSet<Oid> {
+            let (request_tx, request_rx) = async_channel::unbounded();
+            repo.initial_graph_data(log_source, LogOrder::DateOrder, request_tx)
+                .await
+                .unwrap();
+            let mut shas = HashSet::default();
+            while let Ok(commits) = request_rx.try_recv() {
+                shas.extend(commits.iter().map(|commit| commit.sha));
+            }
+            shas
+        };
+
+        assert_eq!(
+            load(LogSource::All).await,
+            HashSet::from_iter([base_sha, feature_sha, remote_sha, tag_sha])
+        );
+        assert_eq!(
+            load(LogSource::LocalBranches).await,
+            HashSet::from_iter([base_sha, feature_sha])
+        );
+        // A selected branch that no longer exists is skipped rather than failing the log.
+        assert_eq!(
+            load(LogSource::Branches(Arc::from([
+                SharedString::from("refs/remotes/origin/teammate"),
+                SharedString::from("refs/heads/deleted-meanwhile"),
+            ])))
+            .await,
+            HashSet::from_iter([base_sha, remote_sha])
+        );
+    }
+
     /// The branch diff passes the base ref straight to `git diff`, so a branch named after
     /// a path in the working tree broke it the same way. `git diff` takes the same `--`
     /// terminator, so the base ref is terminated like the log sources are.
@@ -7561,6 +7672,8 @@ mod tests {
         // the separator itself, before the path it is passing.
         for source in [
             LogSource::All,
+            LogSource::LocalBranches,
+            LogSource::Branches(Arc::from(["refs/heads/docs/rewrite".into()])),
             LogSource::Branch("docs/rewrite".into()),
             LogSource::Sha(Oid::from_str("0000000000000000000000000000000000000000").unwrap()),
         ] {

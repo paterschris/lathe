@@ -1109,7 +1109,7 @@ pub struct GitPanelSettingsContent {
 
     /// Whether to show file icons in the git panel.
     ///
-    /// Default: false
+    /// Default: true
     pub file_icons: Option<bool>,
 
     /// What to show for directories in the git panel.
@@ -1187,6 +1187,12 @@ pub struct GitGraphSettingsContent {
     ///
     /// Default: absolute
     pub date_style: Option<GitDateStyle>,
+
+    /// Whether the checked-out branch always takes the leftmost lane, instead
+    /// of whichever branch has the newest commit.
+    ///
+    /// Default: true
+    pub current_branch_first: Option<bool>,
 }
 
 #[derive(

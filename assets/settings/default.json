@@ -1083,6 +1083,9 @@
   "git_graph": {
     // Show "absolute" or "relative" dates in graph rows.
     "date_style": "absolute",
+    // Keep the checked-out branch in the leftmost lane, instead of whichever
+    // branch has the newest commit.
+    "current_branch_first": true,
   },
   "git_panel": {
     // Show "relative" or "absolute" dates in commit history.
@@ -1100,8 +1103,8 @@
     "status_style": "icon",
     // Whether to show file icons in the git panel.
     //
-    // Default: false
-    "file_icons": false,
+    // Default: true
+    "file_icons": true,
     // Whether to show folder icons or chevrons for directories in the git panel.
     //
     // Values: icon, chevron, both

@@ -8955,7 +8955,7 @@ fn version_control_page() -> SettingsPage {
         ]
     }
 
-    fn git_graph_section() -> [SettingsPageItem; 2] {
+    fn git_graph_section() -> [SettingsPageItem; 3] {
         [
             SettingsPageItem::SectionHeader("Git Graph"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -8967,6 +8967,23 @@ fn version_control_page() -> SettingsPage {
                     pick: |content| content.git_graph.as_ref()?.date_style.as_ref(),
                     write: |content, value, _| {
                         content.git_graph.get_or_insert_default().date_style = value
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Current Branch First",
+                description: "Keep the checked-out branch in the leftmost lane of the graph.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("git_graph.current_branch_first"),
+                    pick: |content| content.git_graph.as_ref()?.current_branch_first.as_ref(),
+                    write: |content, value, _| {
+                        content
+                            .git_graph
+                            .get_or_insert_default()
+                            .current_branch_first = value
                     },
                 }),
                 metadata: None,

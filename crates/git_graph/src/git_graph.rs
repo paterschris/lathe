@@ -2,6 +2,7 @@ use collections::{BTreeMap, BTreeSet, HashMap, IndexSet};
 use editor::Editor;
 use file_icons::FileIcons;
 use futures::channel::oneshot;
+use fuzzy::{StringMatch, StringMatchCandidate};
 use git::{
     BuildCommitPermalinkParams, GitHostingProviderRegistry, GitRemote, Oid, ParsedGitRemote,
     parse_git_remote_url,
@@ -28,10 +29,10 @@ use git_ui::{
 use gpui::{
     Action, Anchor, AnyElement, App, AsyncApp, AvailableSpace, Bounds, ClickEvent, ClipboardItem,
     DefiniteLength, DevicePixels, DismissEvent, Div, DragMoveEvent, ElementId, Empty, Entity,
-    EventEmitter, FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent, PathBuilder, Pixels,
-    Point, ScrollEvent, ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription, Task,
-    TextStyleRefinement, UniformListScrollHandle, WeakEntity, Window, actions, anchored,
-    container_query, deferred, point, prelude::*, px, uniform_list,
+    EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, MouseButton, MouseDownEvent,
+    PathBuilder, Pixels, Point, ScrollEvent, ScrollHandle, ScrollStrategy, SharedString, Stateful,
+    Subscription, Task, TextStyleRefinement, UniformListScrollHandle, WeakEntity, Window, actions,
+    anchored, container_query, deferred, point, prelude::*, px, uniform_list,
 };
 use language::line_diff;
 use markdown::{Markdown, MarkdownElement};
@@ -64,8 +65,8 @@ use zed_actions::{
 use theme::AccentColors;
 use time::{OffsetDateTime, UtcOffset, format_description::BorrowedFormatItem};
 use ui::{
-    Chip, ColumnWidthConfig, CommonAnimationExt as _, ContextMenu, ContextMenuEntry, DiffStat,
-    Disclosure, Divider, HeaderResizeInfo, HighlightedLabel, IndentGuideColors, ListItem,
+    Checkbox, Chip, ColumnWidthConfig, CommonAnimationExt as _, ContextMenu, ContextMenuEntry,
+    DiffStat, Disclosure, Divider, HeaderResizeInfo, HighlightedLabel, IndentGuideColors, ListItem,
     ListItemSpacing, RedistributableColumnsState, ScrollableHandle, Table, TableInteractionState,
     TableRenderContext, TableResizeBehavior, Tooltip, WithScrollbar, bind_redistributable_columns,
     prelude::*, redistribute_hidden_fractions, redistribute_hidden_widths,
@@ -124,6 +125,7 @@ pub struct DraggedGraphCommit {
 const COMMIT_CIRCLE_RADIUS: Pixels = px(4.5);
 const COMMIT_CIRCLE_STROKE_WIDTH: Pixels = px(1.5);
 const COMMIT_CIRCLE_HALO_WIDTH: Pixels = px(2.0);
+const HEAD_COMMIT_CIRCLE_RADIUS: Pixels = px(6.5);
 const LANE_WIDTH: Pixels = px(18.0);
 const LEFT_PADDING: Pixels = px(12.0);
 const LINE_WIDTH: Pixels = px(2.0);
@@ -305,6 +307,275 @@ impl PickerDelegate for CommitTagPickerDelegate {
                 .spacing(ListItemSpacing::Sparse)
                 .toggle_state(selected)
                 .child(Label::new(self.tag_names.get(ix)?.clone())),
+        )
+    }
+}
+
+const BRANCH_FILTER_PICKER_WIDTH_IN_REMS: Rems = rems(34.);
+
+struct BranchFilterEntry {
+    ref_name: SharedString,
+    name: SharedString,
+    is_remote: bool,
+    is_head: bool,
+}
+
+struct BranchFilterPicker {
+    picker: Entity<Picker<BranchFilterPickerDelegate>>,
+}
+
+impl BranchFilterPicker {
+    fn new(
+        graph: WeakEntity<GitGraph>,
+        branches: Vec<BranchFilterEntry>,
+        selected_ref_names: BTreeSet<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let matches = branches
+            .iter()
+            .enumerate()
+            .map(|(index, branch)| StringMatch {
+                candidate_id: index,
+                string: branch.name.to_string(),
+                positions: Vec::new(),
+                score: 0.0,
+            })
+            .collect();
+        let delegate = BranchFilterPickerDelegate {
+            picker: cx.entity().downgrade(),
+            graph,
+            branches,
+            selected_ref_names,
+            matches,
+            selected_index: 0,
+        };
+        let picker = cx.new(|cx| {
+            Picker::uniform_list(delegate, window, cx)
+                .initial_width(BRANCH_FILTER_PICKER_WIDTH_IN_REMS)
+        });
+        Self { picker }
+    }
+}
+
+impl EventEmitter<DismissEvent> for BranchFilterPicker {}
+impl ModalView for BranchFilterPicker {}
+
+impl Focusable for BranchFilterPicker {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.picker.focus_handle(cx)
+    }
+}
+
+impl Render for BranchFilterPicker {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .key_context("GitGraphBranchFilterPicker")
+            .child(self.picker.clone())
+    }
+}
+
+struct BranchFilterPickerDelegate {
+    picker: WeakEntity<BranchFilterPicker>,
+    graph: WeakEntity<GitGraph>,
+    branches: Vec<BranchFilterEntry>,
+    selected_ref_names: BTreeSet<SharedString>,
+    matches: Vec<StringMatch>,
+    selected_index: usize,
+}
+
+impl BranchFilterPickerDelegate {
+    fn apply_selection(&self, cx: &mut App) {
+        let selected_ref_names = self.selected_ref_names.clone();
+        self.graph
+            .update(cx, |graph, cx| {
+                graph.set_selected_branches(selected_ref_names, cx);
+            })
+            .log_err();
+    }
+}
+
+impl PickerDelegate for BranchFilterPickerDelegate {
+    type ListItem = ListItem;
+
+    fn name() -> &'static str {
+        "git-graph-branch-filter"
+    }
+
+    fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
+        "Choose branches to show…".into()
+    }
+
+    fn match_count(&self) -> usize {
+        self.matches.len()
+    }
+
+    fn selected_index(&self) -> usize {
+        self.selected_index
+    }
+
+    fn set_selected_index(
+        &mut self,
+        ix: usize,
+        _window: &mut Window,
+        _cx: &mut Context<Picker<Self>>,
+    ) {
+        self.selected_index = ix;
+    }
+
+    fn update_matches(
+        &mut self,
+        query: String,
+        _window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Task<()> {
+        let candidates = self
+            .branches
+            .iter()
+            .enumerate()
+            .map(|(index, branch)| StringMatchCandidate::new(index, &branch.name))
+            .collect::<Vec<_>>();
+        cx.spawn(async move |picker, cx| {
+            let matches = if query.is_empty() {
+                candidates
+                    .into_iter()
+                    .map(|candidate| StringMatch {
+                        candidate_id: candidate.id,
+                        string: candidate.string,
+                        positions: Vec::new(),
+                        score: 0.0,
+                    })
+                    .collect()
+            } else {
+                fuzzy::match_strings(
+                    &candidates,
+                    &query,
+                    true,
+                    true,
+                    10000,
+                    &Default::default(),
+                    cx.background_executor().clone(),
+                )
+                .await
+            };
+            picker
+                .update(cx, |picker, _| {
+                    let delegate = &mut picker.delegate;
+                    delegate.matches = matches;
+                    delegate.selected_index = delegate
+                        .selected_index
+                        .min(delegate.matches.len().saturating_sub(1));
+                })
+                .log_err();
+        })
+    }
+
+    fn confirm(&mut self, _secondary: bool, _window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        let Some(branch) = self
+            .matches
+            .get(self.selected_index)
+            .and_then(|hit| self.branches.get(hit.candidate_id))
+        else {
+            return;
+        };
+        if !self.selected_ref_names.remove(&branch.ref_name) {
+            self.selected_ref_names.insert(branch.ref_name.clone());
+        }
+        self.apply_selection(cx);
+        cx.notify();
+    }
+
+    fn dismissed(&mut self, _window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        self.picker
+            .update(cx, |_this, cx| cx.emit(DismissEvent))
+            .ok();
+    }
+
+    fn render_match(
+        &self,
+        ix: usize,
+        selected: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Picker<Self>>,
+    ) -> Option<Self::ListItem> {
+        let hit = self.matches.get(ix)?;
+        let branch = self.branches.get(hit.candidate_id)?;
+        let is_checked = self.selected_ref_names.contains(&branch.ref_name);
+
+        Some(
+            ListItem::new(ix)
+                .inset(true)
+                .spacing(ListItemSpacing::Sparse)
+                .toggle_state(selected)
+                .start_slot(
+                    h_flex()
+                        .gap_1p5()
+                        .child(Checkbox::new(
+                            ("branch-filter-checkbox", ix),
+                            is_checked.into(),
+                        ))
+                        .child(
+                            Icon::new(if branch.is_remote {
+                                IconName::Server
+                            } else {
+                                IconName::GitBranch
+                            })
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(HighlightedLabel::new(
+                            hit.string.clone(),
+                            hit.positions.clone(),
+                        ))
+                        .when(branch.is_head, |this| {
+                            this.child(
+                                Label::new("current")
+                                    .size(LabelSize::Small)
+                                    .color(Color::Accent),
+                            )
+                        }),
+                ),
+        )
+    }
+
+    fn render_footer(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Option<AnyElement> {
+        let selected_count = self.selected_ref_names.len();
+        Some(
+            h_flex()
+                .w_full()
+                .p_1p5()
+                .gap_2()
+                .justify_between()
+                .border_t_1()
+                .border_color(cx.theme().colors().border_variant)
+                .child(
+                    Label::new(match selected_count {
+                        0 => "Showing all branches".to_string(),
+                        1 => "Showing 1 branch".to_string(),
+                        count => format!("Showing {count} branches"),
+                    })
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+                )
+                .child(
+                    Button::new("branch-filter-show-all", "Show All Branches")
+                        .label_size(LabelSize::Small)
+                        .disabled(selected_count == 0)
+                        .on_click(cx.listener(|picker, _, _window, cx| {
+                            picker.delegate.selected_ref_names.clear();
+                            picker.delegate.apply_selection(cx);
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
         )
     }
 }
@@ -691,6 +962,10 @@ actions!(
         ScrollDown,
         /// Toggles the selected commit's changed files between flat and tree views.
         ToggleChangedFilesView,
+        /// Toggles hiding remote-tracking branches and tags, showing only local branches.
+        ToggleLocalBranchesOnly,
+        /// Opens a picker for choosing which branches the graph shows.
+        SelectBranches,
     ]
 );
 
@@ -705,12 +980,15 @@ fn timestamp_format() -> &'static [BorrowedFormatItem<'static>] {
 #[derive(Clone, Debug, RegisterSetting)]
 pub(crate) struct GitGraphSettings {
     pub date_style: GitDateStyle,
+    pub current_branch_first: bool,
 }
 
 impl Settings for GitGraphSettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
+        let git_graph = content.git_graph.as_ref().unwrap();
         Self {
-            date_style: content.git_graph.as_ref().unwrap().date_style.unwrap(),
+            date_style: git_graph.date_style.unwrap(),
+            current_branch_first: git_graph.current_branch_first.unwrap(),
         }
     }
 }
@@ -1000,6 +1278,10 @@ struct GraphData {
     lines: Vec<Rc<CommitLine>>,
     active_commit_lines: HashMap<CommitLineKey, usize>,
     active_commit_lines_by_parent: HashMap<Oid, SmallVec<[usize; 1]>>,
+    /// The commit the leftmost lane is held for. Until it arrives, other
+    /// commits are kept out of lane 0, so the checked-out branch's first-parent
+    /// chain lands there even when other branches have newer commits.
+    pinned_head: Option<Oid>,
 }
 
 impl GraphData {
@@ -1016,6 +1298,7 @@ impl GraphData {
             lines: Vec::default(),
             active_commit_lines: HashMap::default(),
             active_commit_lines_by_parent: HashMap::default(),
+            pinned_head: None,
         }
     }
 
@@ -1030,12 +1313,27 @@ impl GraphData {
         self.next_color = BranchColor(0);
         self.max_commit_count = AllCommitCount::NotLoaded;
         self.max_lanes = 0;
+        self.pinned_head = None;
+    }
+
+    /// Holds the leftmost lane for `head`'s first-parent chain. Only takes
+    /// effect before any commits are added.
+    fn pin_head_lane(&mut self, head: Option<Oid>) {
+        if self.commits.is_empty() {
+            self.pinned_head = head;
+        }
     }
 
     fn first_empty_lane_idx(&mut self) -> ActiveLaneIdx {
+        let first_candidate = usize::from(self.pinned_head.is_some());
+        while self.lane_states.len() < first_candidate {
+            self.lane_states.push(LaneState::Empty);
+        }
         self.lane_states
             .iter()
+            .skip(first_candidate)
             .position(LaneState::is_empty)
+            .map(|position| position + first_candidate)
             .unwrap_or_else(|| {
                 self.lane_states.push(LaneState::Empty);
                 self.lane_states.len() - 1
@@ -1051,6 +1349,20 @@ impl GraphData {
         })
     }
 
+    fn lane_for_commit(&mut self, sha: Oid) -> ActiveLaneIdx {
+        if self.pinned_head == Some(sha) {
+            self.pinned_head = None;
+            if self.lane_states.is_empty() {
+                self.lane_states.push(LaneState::Empty);
+            }
+            return 0;
+        }
+        self.parent_to_lanes
+            .get(&sha)
+            .and_then(|lanes| lanes.iter().min().copied())
+            .unwrap_or_else(|| self.first_empty_lane_idx())
+    }
+
     fn add_commits(&mut self, commits: &[Arc<InitialGraphCommitData>]) {
         self.commits.reserve(commits.len());
         self.lines.reserve(commits.len() / 2);
@@ -1058,12 +1370,7 @@ impl GraphData {
         for commit in commits.iter() {
             let commit_row = self.commits.len();
 
-            let commit_lane = self
-                .parent_to_lanes
-                .get(&commit.sha)
-                .and_then(|lanes| lanes.iter().min().copied());
-
-            let commit_lane = commit_lane.unwrap_or_else(|| self.first_empty_lane_idx());
+            let commit_lane = self.lane_for_commit(commit.sha);
 
             let commit_color = self.get_lane_color(commit_lane);
 
@@ -1459,6 +1766,50 @@ fn draw_commit_circle(
     );
 }
 
+/// Clears room for the checked-out commit's larger node. Painted with the other
+/// nodes, under the lines, so crossing lines keep their gap.
+fn draw_head_commit_halo(
+    center_x: Pixels,
+    center_y: Pixels,
+    background: Hsla,
+    window: &mut Window,
+) {
+    fill_circle(
+        center_x,
+        center_y,
+        HEAD_COMMIT_CIRCLE_RADIUS + COMMIT_CIRCLE_HALO_WIDTH,
+        background,
+        window,
+    );
+}
+
+/// A ring with a solid center, so the checked-out commit stands apart from
+/// the hollow rings of every other commit. Painted over the lines, since its
+/// ring is wider than the point where lines stop.
+fn draw_head_commit_circle(
+    center_x: Pixels,
+    center_y: Pixels,
+    color: Hsla,
+    background: Hsla,
+    window: &mut Window,
+) {
+    fill_circle(center_x, center_y, HEAD_COMMIT_CIRCLE_RADIUS, color, window);
+    fill_circle(
+        center_x,
+        center_y,
+        HEAD_COMMIT_CIRCLE_RADIUS - COMMIT_CIRCLE_STROKE_WIDTH,
+        background,
+        window,
+    );
+    fill_circle(
+        center_x,
+        center_y,
+        COMMIT_CIRCLE_RADIUS - COMMIT_CIRCLE_STROKE_WIDTH,
+        color,
+        window,
+    );
+}
+
 fn compute_diff_stats(diff: &CommitDiff) -> (usize, usize) {
     diff.files.iter().fold((0, 0), |(added, removed), file| {
         let old_text = file.old_text.as_deref().unwrap_or("");
@@ -1794,6 +2145,12 @@ pub struct GitGraph {
     /// Bounds of the column that set `drop_target_entry_idx`. Both columns see
     /// every move of a drag, so only this one may clear the target.
     drop_target_column: Option<Bounds<Pixels>>,
+    /// The commit the graph's leftmost lane was laid out for, so a later
+    /// change of `HEAD` or the setting can tell the layout is stale.
+    pinned_head_sha: Option<Oid>,
+    /// A `HEAD` the fully loaded log turned out not to contain, so no lane is
+    /// held for it until the source, branches, or `HEAD` change.
+    head_missing_from_log: Option<Oid>,
 }
 
 impl GitGraph {
@@ -1805,6 +2162,7 @@ impl GitGraph {
         self.selected_entry_idx = None;
         self.hovered_entry_idx = None;
         self.graph_data.clear();
+        self.configure_head_lane(cx);
         self.search_state.matches.clear();
         self.search_state.selected_index = None;
         self.search_state.state.next_state();
@@ -2066,8 +2424,14 @@ impl GitGraph {
         let mut row_height = Self::row_height(window, cx);
         let mut was_date_style = GitGraphSettings::get_global(cx).date_style;
         let mut was_date_format = ProjectSettings::get_global(cx).git.date_format.clone();
+        let mut was_current_branch_first = GitGraphSettings::get_global(cx).current_branch_first;
 
         cx.observe_global_in::<settings::SettingsStore>(window, move |this, window, cx| {
+            let current_branch_first = GitGraphSettings::get_global(cx).current_branch_first;
+            if current_branch_first != was_current_branch_first {
+                was_current_branch_first = current_branch_first;
+                this.invalidate_state(cx);
+            }
             let date_style = GitGraphSettings::get_global(cx).date_style;
             let date_format = &ProjectSettings::get_global(cx).git.date_format;
             if date_style != was_date_style || *date_format != was_date_format {
@@ -2131,8 +2495,11 @@ impl GitGraph {
             filter_mode: false,
             drop_target_entry_idx: None,
             drop_target_column: None,
+            pinned_head_sha: None,
+            head_missing_from_log: None,
         };
 
+        this.configure_head_lane(cx);
         this.fetch_initial_graph_data(cx);
         this
     }
@@ -2161,6 +2528,7 @@ impl GitGraph {
                                 None => self.pending_selection_not_found(),
                             }
                         }
+                        self.release_head_lane_if_unreached(cx);
                         let count = match self.graph_data.max_commit_count {
                             AllCommitCount::FullyLoaded(count) | AllCommitCount::Loading(count) => {
                                 count
@@ -2218,7 +2586,9 @@ impl GitGraph {
                 // Only invalidate if we scanned atleast once,
                 // meaning we are not inside the initial repo loading state
                 // NOTE: this fixes an loading performance regression
-                if repository.read(cx).scan_id > 1 {
+                if self.needs_relayout_for_head_change(&repository, cx) {
+                    // A moved branch may reach `HEAD` now.
+                    self.head_missing_from_log = None;
                     self.invalidate_state(cx);
                 }
             }
@@ -2233,15 +2603,26 @@ impl GitGraph {
         }
     }
 
+    fn needs_relayout_for_head_change(&self, repository: &Entity<Repository>, cx: &App) -> bool {
+        // A graph restored at startup is laid out before the first scan finds
+        // `HEAD`, so it has no lane held for it yet.
+        repository.read(cx).scan_id > 1 || self.head_for_pinned_lane(cx) != self.pinned_head_sha
+    }
+
     fn fetch_initial_graph_data(&mut self, cx: &mut App) {
-        if let Some(repository) = self.get_repository(cx) {
-            repository.update(cx, |repository, cx| {
-                let commits = repository
-                    .graph_data(self.log_source.clone(), self.log_order, 0..usize::MAX, cx)
-                    .commits;
-                self.graph_data.add_commits(commits);
-                self.visible_indices.take();
-            });
+        let Some(repository) = self.get_repository(cx) else {
+            return;
+        };
+        let is_loading = repository.update(cx, |repository, cx| {
+            let response =
+                repository.graph_data(self.log_source.clone(), self.log_order, 0..usize::MAX, cx);
+            self.graph_data.add_commits(response.commits);
+            self.visible_indices.take();
+            response.is_loading
+        });
+        // A log that was already cached gets no `FullyLoaded` event.
+        if !is_loading {
+            self.release_head_lane_if_unreached(cx);
         }
     }
 
@@ -2578,6 +2959,7 @@ impl GitGraph {
             None => Some(display_idx),
         };
 
+        let head_sha = self.head_sha(cx);
         let remote = repository.as_ref().and_then(|repository| {
             let remote_url = repository.read(cx).default_remote_url()?;
             let provider_registry = GitHostingProviderRegistry::default_global(cx);
@@ -2666,6 +3048,7 @@ impl GitGraph {
                 }
 
                 let is_selected = self.selected_entry_idx == Some(idx);
+                let is_head = head_sha == Some(commit.data.sha);
                 let is_matched = self.search_state.matches.contains(&commit.data.sha);
                 let column_label = |label: SharedString| {
                     Label::new(label)
@@ -2706,6 +3089,14 @@ impl GitGraph {
                         .unwrap_or_default();
                     HighlightedLabel::from_ranges(subject, highlight_ranges)
                         .when(!is_selected, |c| c.color(Color::Muted))
+                        .when(is_head, |c| {
+                            c.color(Color::Default).weight(FontWeight::BOLD)
+                        })
+                        .truncate()
+                        .into_any_element()
+                } else if is_head {
+                    Label::new(subject)
+                        .weight(FontWeight::BOLD)
                         .truncate()
                         .into_any_element()
                 } else {
@@ -2962,6 +3353,137 @@ impl GitGraph {
             Some(indices) => indices.iter().position(|&i| i == absolute_idx),
             None => Some(absolute_idx),
         }
+    }
+
+    /// Branch filters narrow the whole-repository view; a graph opened on one
+    /// branch, commit, or file already has a fixed scope.
+    fn supports_branch_filters(&self) -> bool {
+        matches!(
+            self.log_source,
+            LogSource::All | LogSource::LocalBranches | LogSource::Branches(_)
+        )
+    }
+
+    fn set_log_source(&mut self, log_source: LogSource, cx: &mut Context<Self>) {
+        if self.log_source == log_source {
+            return;
+        }
+        self.log_source = log_source;
+        self.head_missing_from_log = None;
+        self.invalidate_state(cx);
+    }
+
+    fn toggle_local_branches_only(
+        &mut self,
+        _: &ToggleLocalBranchesOnly,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.supports_branch_filters() {
+            return;
+        }
+        let log_source = if self.log_source == LogSource::LocalBranches {
+            LogSource::All
+        } else {
+            LogSource::LocalBranches
+        };
+        self.set_log_source(log_source, cx);
+    }
+
+    fn set_selected_branches(
+        &mut self,
+        selected_ref_names: BTreeSet<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.supports_branch_filters() {
+            return;
+        }
+        let log_source = if selected_ref_names.is_empty() {
+            LogSource::All
+        } else {
+            LogSource::Branches(selected_ref_names.into_iter().collect())
+        };
+        self.set_log_source(log_source, cx);
+    }
+
+    fn select_branches(&mut self, _: &SelectBranches, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.supports_branch_filters() {
+            return;
+        }
+        let Some(repository) = self.get_repository(cx) else {
+            return;
+        };
+        let mut branches = repository
+            .read(cx)
+            .branch_list
+            .iter()
+            .map(|branch| BranchFilterEntry {
+                ref_name: branch.ref_name.clone(),
+                name: SharedString::from(branch.name().to_string()),
+                is_remote: branch.is_remote(),
+                is_head: branch.is_head,
+            })
+            .collect::<Vec<_>>();
+        branches.sort_by(|left, right| {
+            right
+                .is_head
+                .cmp(&left.is_head)
+                .then(left.is_remote.cmp(&right.is_remote))
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        let selected_ref_names = match &self.log_source {
+            LogSource::Branches(ref_names) => ref_names.iter().cloned().collect(),
+            _ => BTreeSet::default(),
+        };
+        let graph = cx.weak_entity();
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.toggle_modal(window, cx, |window, cx| {
+                    BranchFilterPicker::new(graph, branches, selected_ref_names, window, cx)
+                });
+            })
+            .ok();
+    }
+
+    /// The checked-out commit the leftmost lane is held for. Selected branches
+    /// can reach `HEAD` without naming the checked-out branch (a remote branch
+    /// that contains it, say), so the lane is held for them too and released
+    /// by [`Self::release_head_lane_if_unreached`] once the log turns out not
+    /// to contain `HEAD`.
+    fn head_for_pinned_lane(&self, cx: &App) -> Option<Oid> {
+        if !GitGraphSettings::get_global(cx).current_branch_first || !self.supports_branch_filters()
+        {
+            return None;
+        }
+        let head = self.head_sha(cx)?;
+        (self.head_missing_from_log != Some(head)).then_some(head)
+    }
+
+    /// Lays the graph out again without the held lane when the fully loaded
+    /// log never reached `HEAD`, so the leftmost lane doesn't stay empty.
+    fn release_head_lane_if_unreached(&mut self, cx: &mut App) {
+        let Some(head) = self.graph_data.pinned_head else {
+            return;
+        };
+        self.head_missing_from_log = Some(head);
+        self.graph_data.clear();
+        self.configure_head_lane(cx);
+        self.fetch_initial_graph_data(cx);
+    }
+
+    fn head_sha(&self, cx: &App) -> Option<Oid> {
+        self.get_repository(cx)?
+            .read(cx)
+            .head_commit
+            .as_ref()?
+            .sha
+            .parse()
+            .ok()
+    }
+
+    fn configure_head_lane(&mut self, cx: &App) {
+        self.pinned_head_sha = self.head_for_pinned_lane(cx);
+        self.graph_data.pin_head_lane(self.pinned_head_sha);
     }
 
     fn toggle_filter_mode(
@@ -3664,7 +4186,84 @@ impl GitGraph {
         self.set_context_menu(context_menu, position, None, window, cx);
     }
 
+    fn render_branch_filter_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        let is_local_only = self.log_source == LogSource::LocalBranches;
+        let selector_label: SharedString = match &self.log_source {
+            LogSource::LocalBranches => "Local Branches".into(),
+            LogSource::Branches(ref_names) => match ref_names.as_ref() {
+                [ref_name] => ref_name
+                    .strip_prefix("refs/heads/")
+                    .or_else(|| ref_name.strip_prefix("refs/remotes/"))
+                    .unwrap_or(ref_name)
+                    .to_string()
+                    .into(),
+                ref_names => format!("{} Branches", ref_names.len()).into(),
+            },
+            _ => "All Branches".into(),
+        };
+        let has_selection = matches!(self.log_source, LogSource::Branches(_));
+
+        h_flex()
+            .flex_none()
+            .gap_1()
+            .child({
+                let focus_handle = self.focus_handle.clone();
+                Button::new("git-graph-branch-filter", selector_label)
+                    .label_size(LabelSize::Small)
+                    .truncate(true)
+                    .start_icon(Icon::new(IconName::GitBranch).size(IconSize::Small).color(
+                        if has_selection {
+                            Color::Accent
+                        } else {
+                            Color::Muted
+                        },
+                    ))
+                    .end_icon(
+                        Icon::new(IconName::ChevronDown)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .tooltip(move |_, cx| {
+                        Tooltip::for_action_in(
+                            "Choose Branches to Show",
+                            &SelectBranches,
+                            &focus_handle,
+                            cx,
+                        )
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.select_branches(&SelectBranches, window, cx);
+                    }))
+            })
+            .child({
+                let focus_handle = self.focus_handle.clone();
+                Button::new("git-graph-local-branches-only", "Local Only")
+                    .label_size(LabelSize::Small)
+                    .toggle_state(is_local_only)
+                    .selected_label_color(Color::Accent)
+                    .tooltip(move |_, cx| {
+                        Tooltip::for_action_in(
+                            if is_local_only {
+                                "Show Remote Branches and Tags"
+                            } else {
+                                "Hide Remote Branches and Tags"
+                            },
+                            &ToggleLocalBranchesOnly,
+                            &focus_handle,
+                            cx,
+                        )
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_local_branches_only(&ToggleLocalBranchesOnly, window, cx);
+                    }))
+            })
+            .into_any_element()
+    }
+
     fn render_search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let branch_filter_controls = self
+            .supports_branch_filters()
+            .then(|| self.render_branch_filter_controls(cx));
         let color = cx.theme().colors();
         let query_focus_handle = self
             .search_state
@@ -3683,6 +4282,7 @@ impl GitGraph {
             .gap_1p5()
             .border_b_1()
             .border_color(color.border_variant)
+            .children(branch_filter_controls)
             .child(
                 h_flex()
                     .h_8()
@@ -4445,6 +5045,7 @@ impl GitGraph {
             self.focus_handle.is_focused(window) || table_state.focus_handle.is_focused(window);
         let graph_canvas_bounds = self.graph_canvas_bounds.clone();
         let paint_ref_connectors = self.is_refs_column_visible();
+        let head_sha = self.head_sha(cx);
 
         gpui::canvas(
             move |_bounds, _window, _cx| {},
@@ -4494,6 +5095,8 @@ impl GitGraph {
                         }
                     }
 
+                    let mut head_node = None;
+
                     // Commit nodes are painted before the lines, which are drawn
                     // over the nodes' halos to meet their rings.
                     for (row_idx, row) in rows.into_iter().enumerate() {
@@ -4527,13 +5130,18 @@ impl GitGraph {
                             background
                         };
 
-                        draw_commit_circle(
-                            commit_x,
-                            row_y_center,
-                            row_color,
-                            node_background,
-                            window,
-                        );
+                        if head_sha == Some(row.data.sha) {
+                            draw_head_commit_halo(commit_x, row_y_center, node_background, window);
+                            head_node = Some((commit_x, row_y_center, row_color, node_background));
+                        } else {
+                            draw_commit_circle(
+                                commit_x,
+                                row_y_center,
+                                row_color,
+                                node_background,
+                                window,
+                            );
+                        }
                     }
 
                     for line in commit_lines {
@@ -4694,6 +5302,10 @@ impl GitGraph {
                                 window.paint_path(path, line_color);
                             }
                         }
+                    }
+
+                    if let Some((center_x, center_y, color, node_background)) = head_node {
+                        draw_head_commit_circle(center_x, center_y, color, node_background, window);
                     }
                 })
             },
@@ -5848,6 +6460,10 @@ impl GitGraph {
                 } else {
                     (0, false)
                 };
+                // A relayout of an already loaded log gets no `FullyLoaded` event.
+                if !is_loading {
+                    self.release_head_lane_if_unreached(cx);
+                }
 
                 (commit_count, is_loading)
             }
@@ -6455,6 +7071,8 @@ impl Render for GitGraph {
                 cx.notify();
             }))
             .on_action(cx.listener(Self::toggle_filter_mode))
+            .on_action(cx.listener(Self::toggle_local_branches_only))
+            .on_action(cx.listener(Self::select_branches))
             .child(
                 v_flex()
                     .size_full()
@@ -6755,7 +7373,7 @@ impl workspace::SerializableItem for GitGraph {
 }
 
 mod persistence {
-    use std::{path::PathBuf, str::FromStr};
+    use std::{path::PathBuf, str::FromStr, sync::Arc};
 
     use db::{
         query,
@@ -6808,6 +7426,12 @@ mod persistence {
     pub const LOG_SOURCE_BRANCH: i32 = 1;
     pub const LOG_SOURCE_SHA: i32 = 2;
     pub const LOG_SOURCE_PATH: i32 = 3;
+    pub const LOG_SOURCE_LOCAL_BRANCHES: i32 = 4;
+    pub const LOG_SOURCE_BRANCHES: i32 = 5;
+
+    /// Ref names can't contain a newline, so it safely separates the selected
+    /// branches within one text column.
+    const BRANCH_LIST_SEPARATOR: char = '\n';
 
     pub const LOG_ORDER_DATE: i32 = 0;
     pub const LOG_ORDER_TOPO: i32 = 1;
@@ -6817,6 +7441,8 @@ mod persistence {
     pub fn serialize_log_source_type(log_source: &LogSource) -> i32 {
         match log_source {
             LogSource::All => LOG_SOURCE_ALL,
+            LogSource::LocalBranches => LOG_SOURCE_LOCAL_BRANCHES,
+            LogSource::Branches(_) => LOG_SOURCE_BRANCHES,
             LogSource::Branch(_) => LOG_SOURCE_BRANCH,
             LogSource::Sha(_) => LOG_SOURCE_SHA,
             LogSource::Path(_) => LOG_SOURCE_PATH,
@@ -6825,7 +7451,14 @@ mod persistence {
 
     pub fn serialize_log_source_value(log_source: &LogSource) -> Option<String> {
         match log_source {
-            LogSource::All => None,
+            LogSource::All | LogSource::LocalBranches => None,
+            LogSource::Branches(ref_names) => Some(
+                ref_names
+                    .iter()
+                    .map(|ref_name| ref_name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(&BRANCH_LIST_SEPARATOR.to_string()),
+            ),
             LogSource::Branch(branch) => Some(branch.to_string()),
             LogSource::Sha(oid) => Some(oid.to_string()),
             LogSource::Path(path) => Some(path.as_unix_str().to_string()),
@@ -6844,6 +7477,20 @@ mod persistence {
     pub fn deserialize_log_source(state: &SerializedGitGraphState) -> LogSource {
         match state.log_source_type {
             Some(LOG_SOURCE_ALL) => LogSource::All,
+            Some(LOG_SOURCE_LOCAL_BRANCHES) => LogSource::LocalBranches,
+            Some(LOG_SOURCE_BRANCHES) => state
+                .log_source_value
+                .as_ref()
+                .map(|value| {
+                    value
+                        .split(BRANCH_LIST_SEPARATOR)
+                        .filter(|ref_name| !ref_name.is_empty())
+                        .map(|ref_name| ref_name.to_string().into())
+                        .collect::<Arc<[_]>>()
+                })
+                .filter(|ref_names| !ref_names.is_empty())
+                .map(LogSource::Branches)
+                .unwrap_or_default(),
             Some(LOG_SOURCE_BRANCH) => state
                 .log_source_value
                 .as_ref()
@@ -7633,15 +8280,72 @@ mod tests {
         Ok(())
     }
 
-    fn verify_keep_shared_parents_on_leftmost_lane(graph: &GraphData) -> Result<()> {
+    /// Returns whether `entry` is the pinned head, failing if it missed the leftmost lane.
+    fn verify_pinned_head_lane(
+        entry: &CommitEntry,
+        row: usize,
+        pinned_head: Option<Oid>,
+    ) -> Result<bool> {
+        if pinned_head != Some(entry.data.sha) {
+            return Ok(false);
+        }
+        if entry.lane != 0 {
+            bail!(
+                "pinned head {:?} at row {} uses lane {} instead of the leftmost lane",
+                entry.data.sha,
+                row,
+                entry.lane
+            );
+        }
+        Ok(true)
+    }
+
+    /// A commit several children wait on takes the leftmost of their lanes,
+    /// except the pinned head, which takes the leftmost lane of all.
+    fn expected_shared_parent_lane(pending_lanes: &[usize], is_pinned_head: bool) -> Option<usize> {
+        if is_pinned_head || pending_lanes.len() < 2 {
+            return None;
+        }
+        pending_lanes.iter().copied().min()
+    }
+
+    /// Mirrors `GraphData::first_empty_lane_idx`, including keeping the
+    /// leftmost lane free while it is held for the pinned head.
+    fn first_free_lane(
+        active_lane_parents: &mut Vec<Option<Oid>>,
+        is_head_lane_held: bool,
+    ) -> usize {
+        let first_candidate = usize::from(is_head_lane_held);
+        if active_lane_parents.len() < first_candidate {
+            active_lane_parents.resize(first_candidate, None);
+        }
+        match active_lane_parents
+            .iter()
+            .skip(first_candidate)
+            .position(Option::is_none)
+        {
+            Some(position) => position + first_candidate,
+            None => {
+                active_lane_parents.push(None);
+                active_lane_parents.len() - 1
+            }
+        }
+    }
+
+    fn verify_keep_shared_parents_on_leftmost_lane(
+        graph: &GraphData,
+        pinned_head: Option<Oid>,
+    ) -> Result<()> {
         let mut active_lane_parents: Vec<Option<Oid>> = Vec::new();
         let mut parent_to_lanes: HashMap<Oid, SmallVec<[usize; 1]>> = HashMap::default();
+        let mut is_head_lane_held = pinned_head.is_some();
 
         for (row, entry) in graph.commits.iter().enumerate() {
+            let is_pinned_head = verify_pinned_head_lane(entry, row, pinned_head)?;
+            is_head_lane_held &= !is_pinned_head;
             let pending_lanes = parent_to_lanes.remove(&entry.data.sha).unwrap_or_default();
 
-            if pending_lanes.len() > 1
-                && let Some(expected_lane) = pending_lanes.iter().copied().min()
+            if let Some(expected_lane) = expected_shared_parent_lane(&pending_lanes, is_pinned_head)
                 && entry.lane != expected_lane
             {
                 bail!(
@@ -7680,13 +8384,8 @@ mod tests {
             for (parent_index, parent) in entry.data.parents.iter().enumerate() {
                 let lane = if parent_index == 0 {
                     entry.lane
-                } else if let Some(empty_lane) =
-                    active_lane_parents.iter().position(Option::is_none)
-                {
-                    empty_lane
                 } else {
-                    active_lane_parents.push(None);
-                    active_lane_parents.len() - 1
+                    first_free_lane(&mut active_lane_parents, is_head_lane_held)
                 };
 
                 if lane >= active_lane_parents.len() {
@@ -7842,6 +8541,14 @@ mod tests {
         graph: &GraphData,
         commits: &[Arc<InitialGraphCommitData>],
     ) -> Result<()> {
+        verify_all_invariants_with_pinned_head(graph, commits, None)
+    }
+
+    fn verify_all_invariants_with_pinned_head(
+        graph: &GraphData,
+        commits: &[Arc<InitialGraphCommitData>],
+        pinned_head: Option<Oid>,
+    ) -> Result<()> {
         let oid_to_row = build_oid_to_row_map(graph);
 
         verify_commit_order(graph, commits).context("commit order")?;
@@ -7849,7 +8556,7 @@ mod tests {
         verify_column_correctness(graph, &oid_to_row).context("column correctness")?;
         verify_segment_continuity(graph).context("segment continuity")?;
         verify_merge_line_optimality(graph, &oid_to_row).context("merge line optimality")?;
-        verify_keep_shared_parents_on_leftmost_lane(graph)
+        verify_keep_shared_parents_on_leftmost_lane(graph, pinned_head)
             .context("keep shared parents on leftmost lane")?;
         verify_coverage(graph).context("coverage")?;
         verify_line_overlaps(graph).context("line overlaps")?;
@@ -7960,6 +8667,112 @@ mod tests {
                     seed, adversarial, num_commits, error
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_git_graph_pinned_head_random_commits() {
+        for seed in 0..100 {
+            let mut rng = StdRng::seed_from_u64(seed);
+
+            let adversarial = rng.random_bool(0.2);
+            let num_commits = if adversarial {
+                rng.random_range(10..100)
+            } else {
+                rng.random_range(5..50)
+            };
+            let commits = generate_random_commit_dag(&mut rng, num_commits, adversarial);
+            let head_row = rng.random_range(0..commits.len());
+            let head = commits[head_row].sha;
+
+            let mut graph_data = GraphData::new(8);
+            graph_data.pin_head_lane(Some(head));
+            // Commits stream in chunks, so the held lane has to survive across calls.
+            for chunk in commits.chunks(7) {
+                graph_data.add_commits(chunk);
+            }
+
+            if let Err(error) =
+                verify_all_invariants_with_pinned_head(&graph_data, &commits, Some(head))
+            {
+                panic!(
+                    "Graph invariant violation with pinned head (seed={seed}, head_row={head_row}):\n{error:#}"
+                );
+            }
+
+            for (row, entry) in graph_data.commits[..head_row].iter().enumerate() {
+                assert_ne!(
+                    entry.lane, 0,
+                    "seed={seed}: commit at row {row} took the lane held for HEAD at row {head_row}"
+                );
+            }
+
+            let oid_to_row = build_oid_to_row_map(&graph_data);
+            let mut first_parent_chain = Some(head);
+            while let Some(sha) = first_parent_chain
+                && let Some(&row) = oid_to_row.get(&sha)
+            {
+                let entry = &graph_data.commits[row];
+                assert_eq!(
+                    entry.lane, 0,
+                    "seed={seed}: HEAD's first-parent chain left the leftmost lane at row {row}"
+                );
+                first_parent_chain = entry.data.parents.first().copied();
+            }
+        }
+    }
+
+    #[test]
+    fn test_git_graph_pinned_head_behind_newer_branch() {
+        let mut rng = StdRng::seed_from_u64(42);
+
+        let feature_tip = Oid::random(&mut rng);
+        let head = Oid::random(&mut rng);
+        let base = Oid::random(&mut rng);
+
+        // `feature` has the newest commit, so without pinning it would take lane 0.
+        let commits = vec![
+            Arc::new(InitialGraphCommitData {
+                sha: feature_tip,
+                parents: smallvec![base],
+                ref_names: vec!["feature".into()],
+            }),
+            Arc::new(InitialGraphCommitData {
+                sha: head,
+                parents: smallvec![base],
+                ref_names: vec!["HEAD -> main".into()],
+            }),
+            Arc::new(InitialGraphCommitData {
+                sha: base,
+                parents: smallvec![],
+                ref_names: vec![],
+            }),
+        ];
+
+        let mut unpinned = GraphData::new(8);
+        unpinned.add_commits(&commits);
+        assert_eq!(
+            unpinned
+                .commits
+                .iter()
+                .map(|entry| entry.lane)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 0]
+        );
+
+        let mut pinned = GraphData::new(8);
+        pinned.pin_head_lane(Some(head));
+        pinned.add_commits(&commits);
+        assert_eq!(
+            pinned
+                .commits
+                .iter()
+                .map(|entry| entry.lane)
+                .collect::<Vec<_>>(),
+            vec![1, 0, 0]
+        );
+        if let Err(error) = verify_all_invariants_with_pinned_head(&pinned, &commits, Some(head)) {
+            panic!("Graph invariant violation with pinned head:\n{error:#}");
         }
     }
 
@@ -8076,6 +8889,119 @@ mod tests {
 
         assert_eq!(commit_count, 0);
         assert!(!is_loading, "empty graph data should stop loading");
+    }
+
+    struct SelectedBranchLayout {
+        lanes: Vec<usize>,
+        pinned_head: Option<Oid>,
+        head_missing_from_log: Option<Oid>,
+    }
+
+    /// Lays out a graph limited to a remote branch (not the checked-out one)
+    /// with `HEAD` at `head`, once loading settles. Returns the layout of that
+    /// graph and of a second one opened afterwards, which reads the log from
+    /// the repository's cache.
+    async fn selected_branch_graph_layouts(
+        commits: Vec<Arc<InitialGraphCommitData>>,
+        head: Oid,
+        cx: &mut TestAppContext,
+    ) -> [SelectedBranchLayout; 2] {
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({
+                ".git": {},
+                "file.txt": "content",
+            }),
+        )
+        .await;
+        fs.set_graph_commits(Path::new("/project/.git"), commits);
+        fs.set_head_for_repo(Path::new("/project/.git"), &[], head.to_string());
+
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("should have a repository")
+        });
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
+        let mut open_graph = || {
+            let git_graph = cx.new_window_entity(|window, cx| {
+                GitGraph::new(
+                    repository.read(cx).id,
+                    project.read(cx).git_store().clone(),
+                    workspace.clone(),
+                    Some(LogSource::Branches(Arc::from([SharedString::from(
+                        "refs/remotes/origin/main",
+                    )]))),
+                    window,
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+            git_graph.read_with(&*cx, |graph, _| SelectedBranchLayout {
+                lanes: graph
+                    .graph_data
+                    .commits
+                    .iter()
+                    .map(|entry| entry.lane)
+                    .collect(),
+                pinned_head: graph.graph_data.pinned_head,
+                head_missing_from_log: graph.head_missing_from_log,
+            })
+        };
+        let first = open_graph();
+        let reopened = open_graph();
+        [first, reopened]
+    }
+
+    #[gpui::test]
+    async fn test_selected_branches_hold_leftmost_lane_for_head(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let mut rng = StdRng::seed_from_u64(7);
+        let newer_tip = Oid::random(&mut rng);
+        let head = Oid::random(&mut rng);
+        let base = Oid::random(&mut rng);
+        let commits = vec![
+            Arc::new(InitialGraphCommitData {
+                sha: newer_tip,
+                parents: smallvec![base],
+                ref_names: vec!["origin/feature".into()],
+            }),
+            Arc::new(InitialGraphCommitData {
+                sha: head,
+                parents: smallvec![base],
+                ref_names: vec!["HEAD -> main".into(), "origin/main".into()],
+            }),
+            Arc::new(InitialGraphCommitData {
+                sha: base,
+                parents: smallvec![],
+                ref_names: vec![],
+            }),
+        ];
+
+        // Only `origin/main` is selected, not the checked-out `main`, but its
+        // history still reaches `HEAD`, which keeps the leftmost lane.
+        for layout in selected_branch_graph_layouts(commits.clone(), head, cx).await {
+            assert_eq!(layout.lanes, vec![1, 0, 0]);
+            assert_eq!(layout.head_missing_from_log, None);
+        }
+
+        // When the selected history never reaches `HEAD`, the held lane is
+        // released once the log is loaded instead of staying empty, including
+        // for a graph reopened over the already cached log.
+        let unreachable_head = Oid::random(&mut rng);
+        for layout in selected_branch_graph_layouts(commits, unreachable_head, cx).await {
+            assert_eq!(layout.lanes, vec![0, 1, 0]);
+            assert_eq!(layout.pinned_head, None);
+            assert_eq!(layout.head_missing_from_log, Some(unreachable_head));
+        }
     }
 
     #[gpui::test]
@@ -8894,6 +9820,44 @@ mod tests {
                 LogSource::Path(tracked_repo_path)
             );
         });
+    }
+
+    #[test]
+    fn test_branch_filter_log_sources_roundtrip() {
+        use persistence::SerializedGitGraphState;
+
+        let state_for = |log_source: &LogSource| SerializedGitGraphState {
+            log_source_type: Some(persistence::serialize_log_source_type(log_source)),
+            log_source_value: persistence::serialize_log_source_value(log_source),
+            log_order: None,
+            selected_sha: None,
+            search_query: None,
+            search_case_sensitive: None,
+            hidden_columns: None,
+        };
+
+        for log_source in [
+            LogSource::LocalBranches,
+            LogSource::Branches(Arc::from([SharedString::from("refs/heads/main")])),
+            LogSource::Branches(Arc::from([
+                SharedString::from("refs/heads/feature/one"),
+                SharedString::from("refs/remotes/origin/main"),
+            ])),
+        ] {
+            assert_eq!(
+                persistence::deserialize_log_source(&state_for(&log_source)),
+                log_source
+            );
+        }
+
+        let empty_selection = SerializedGitGraphState {
+            log_source_value: Some(String::new()),
+            ..state_for(&LogSource::Branches(Arc::from([])))
+        };
+        assert_eq!(
+            persistence::deserialize_log_source(&empty_selection),
+            LogSource::All
+        );
     }
 
     #[gpui::test]

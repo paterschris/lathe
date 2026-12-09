@@ -7308,6 +7308,7 @@ dependencies = [
  "file_icons",
  "fs",
  "futures 0.3.34",
+ "fuzzy",
  "git",
  "git_ui",
  "gpui",
