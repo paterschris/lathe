@@ -275,8 +275,9 @@ diagnostics; name fewer servers then.
 Changes are batched: the handler runs once things settle for half a second
 (or two seconds into a burst that doesn't settle), with the names of the
 servers whose diagnostics changed. It gets two seconds from when it starts,
-like file event handlers, and timing out three times in a row pauses the
-extension's events. Waiting for a command of yours that's still running
+like file event handlers. A handler that runs out of time is stopped and
+the extension reloaded, and the reloaded extension gets the changes it
+missed. Timing out three times in a row pauses the extension's events. Waiting for a command of yours that's still running
 doesn't count, and changes that arrive meanwhile come in one later call.
 
 `execute_language_server_command` sends `workspace/executeCommand` to your

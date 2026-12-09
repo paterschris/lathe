@@ -200,6 +200,11 @@ pub struct ExtensionStore {
     /// Extensions with a diagnostics change on its way, holding the servers
     /// that changed since, to send together once it returns.
     lathe_diagnostics_in_flight: HashMap<Arc<str>, BTreeSet<String>>,
+    /// Diagnostics changes an extension never handled because its handler
+    /// timed out, with the interrupted instance's handle, to resend once a
+    /// new instance has loaded.
+    lathe_diagnostics_after_reload:
+        HashMap<Arc<str>, (wasm_host::lathe::InterruptHandle, BTreeSet<String>)>,
     pub lathe_grants_path: PathBuf,
     /// Last seen `disabled_extensions`, to reload only when it changes.
     disabled_extensions: HashMap<Arc<str>, bool>,
@@ -473,6 +478,7 @@ impl ExtensionStore {
             git_checkouts_dir,
             lathe_event_strikes: HashMap::default(),
             lathe_diagnostics_in_flight: HashMap::default(),
+            lathe_diagnostics_after_reload: HashMap::default(),
             lathe_events_paused: HashSet::default(),
             lathe_grants_path,
             disabled_extensions: HashMap::default(),
@@ -1564,8 +1570,9 @@ impl ExtensionStore {
     /// its way; changes that arrive meanwhile are merged and sent once it
     /// returns. A handler gets [`LATHE_EVENT_TIMEOUT`] from when it starts,
     /// and timeouts count toward pausing the extension's events like buffer
-    /// events do. Resolves to the extensions that got paused, as `(id, name)`
-    /// pairs.
+    /// events do. The changes a timed-out handler never handled wait for
+    /// [`Self::redeliver_lathe_diagnostics`]. Resolves to the extensions that
+    /// got paused, as `(id, name)` pairs.
     pub fn dispatch_lathe_diagnostics_changed(
         &mut self,
         servers: BTreeSet<String>,
@@ -1607,7 +1614,6 @@ impl ExtensionStore {
         }
 
         let executor = cx.background_executor().clone();
-        let servers = servers.into_iter().collect::<Vec<_>>();
         let deliveries = targets
             .into_iter()
             .map(|(extension_id, extension)| {
@@ -1615,9 +1621,18 @@ impl ExtensionStore {
                 let executor = executor.clone();
                 async move {
                     let outcome = extension
-                        .dispatch_lathe_diagnostics_changed(servers, LATHE_EVENT_TIMEOUT, &executor)
+                        .dispatch_lathe_diagnostics_changed(
+                            servers.iter().cloned().collect(),
+                            LATHE_EVENT_TIMEOUT,
+                            &executor,
+                        )
                         .await;
-                    (extension_id, extension.lathe_interrupt.clone(), outcome)
+                    (
+                        extension_id,
+                        extension.lathe_interrupt.clone(),
+                        servers,
+                        outcome,
+                    )
                 }
             })
             .collect::<Vec<_>>();
@@ -1628,8 +1643,8 @@ impl ExtensionStore {
                 .update(cx, |this, cx| {
                     let mut paused = Vec::new();
                     let mut redeliveries = Vec::new();
-                    for (extension_id, interrupt, outcome) in outcomes {
-                        let waiting = this
+                    for (extension_id, interrupt, servers, outcome) in outcomes {
+                        let mut waiting = this
                             .lathe_diagnostics_in_flight
                             .remove(&extension_id)
                             .unwrap_or_default();
@@ -1639,6 +1654,13 @@ impl ExtensionStore {
                             // called again, so load the extension afresh.
                             interrupt.interrupt();
                             drop(this.reload(Some(extension_id.clone()), cx));
+                            // A pause from the strike below stops the resend.
+                            waiting.extend(servers);
+                            this.lathe_diagnostics_after_reload
+                                .entry(extension_id.clone())
+                                .or_insert_with(|| (interrupt, BTreeSet::new()))
+                                .1
+                                .extend(std::mem::take(&mut waiting));
                         }
                         paused.extend(this.record_lathe_event_outcome(
                             extension_id.clone(),
@@ -1666,6 +1688,47 @@ impl ExtensionStore {
             }
             paused
         })
+    }
+
+    /// Whether an extension that timed out still has diagnostics changes to
+    /// get once it reloads.
+    pub fn has_lathe_diagnostics_to_redeliver(&self) -> bool {
+        !self.lathe_diagnostics_after_reload.is_empty()
+    }
+
+    /// Resends the diagnostics changes that extensions missed by timing out,
+    /// to those whose new instance has loaded. Cheap when nothing is waiting,
+    /// so it can run whenever the store changes. Resolves like
+    /// [`Self::dispatch_lathe_diagnostics_changed`].
+    pub fn redeliver_lathe_diagnostics(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Task<Vec<(Arc<str>, Arc<str>)>> {
+        if self.lathe_diagnostics_after_reload.is_empty() {
+            return Task::ready(Vec::new());
+        }
+        let reloaded = self
+            .wasm_extensions
+            .iter()
+            .filter(|(manifest, extension)| {
+                self.lathe_diagnostics_after_reload
+                    .get(&manifest.id)
+                    .is_some_and(|(interrupted, _)| {
+                        !interrupted.is_same(&extension.lathe_interrupt)
+                    })
+            })
+            .map(|(manifest, _)| manifest.id.clone())
+            .collect::<Vec<_>>();
+        let redeliveries = reloaded
+            .into_iter()
+            .filter_map(|extension_id| {
+                let (_, servers) = self.lathe_diagnostics_after_reload.remove(&extension_id)?;
+                Some(self.dispatch_lathe_diagnostics_changed_to(servers, Some(&extension_id), cx))
+            })
+            .collect::<Vec<_>>();
+        cx.background_spawn(
+            async move { join_all(redeliveries).await.into_iter().flatten().collect() },
+        )
     }
 
     fn record_lathe_event_outcome(
@@ -2132,6 +2195,9 @@ impl ExtensionStore {
                     extension_store.install_origins.remove(&extension_id);
                     extension_store.lathe_events_paused.remove(&extension_id);
                     extension_store.lathe_event_strikes.remove(&extension_id);
+                    extension_store
+                        .lathe_diagnostics_after_reload
+                        .remove(&extension_id);
                     extension_store.save_install_origins(cx)
                 })?
                 .await

@@ -5605,8 +5605,12 @@ async fn test_lathe_extension_v0_2_diagnostics(cx: &mut TestAppContext) {
                 .iter()
                 .find(|(manifest, _)| manifest.id.as_ref() == "test-lathe-extension-v2")
                 .map(|(_, extension)| extension.lathe_commands.clone())
-                .expect("the extension is loaded")
         })
+    };
+    // Unloaded counts as not the same: reloading unloads first.
+    let is_same = |instance: Option<Arc<_>>, before: &Option<Arc<_>>| match (instance, before) {
+        (Some(instance), Some(before)) => Arc::ptr_eq(&instance, before),
+        _ => false,
     };
     let instance_before = instance(cx);
     let (release_command, gate) = futures::channel::oneshot::channel();
@@ -5632,7 +5636,7 @@ async fn test_lathe_extension_v0_2_diagnostics(cx: &mut TestAppContext) {
     assert!(first_change.await.is_empty());
     assert!(merged_change.await.is_empty());
     assert!(
-        Arc::ptr_eq(&instance(cx), &instance_before),
+        is_same(instance(cx), &instance_before),
         "waiting behind the command didn't time the extension out"
     );
     assert_eq!(
@@ -5642,6 +5646,54 @@ async fn test_lathe_extension_v0_2_diagnostics(cx: &mut TestAppContext) {
             "rust-analyzer src/main.rs 2:5 Severity::Error mismatched types".to_string(),
         ],
         "the change that arrived while one was on its way followed it"
+    );
+
+    // A handler that runs out of time is interrupted and the extension
+    // reloaded. Changes it never handled, including any that arrived while it
+    // ran, reach the new instance, not the trapped one.
+    let instance_before = instance(cx);
+    let hung = store.update(cx, |store, cx| {
+        store.dispatch_lathe_diagnostics_changed(servers(&["hang"]), cx)
+    });
+    let merged = store.update(cx, |store, cx| {
+        store.dispatch_lathe_diagnostics_changed(servers(&["codacy"]), cx)
+    });
+    cx.executor().advance_clock(crate::LATHE_EVENT_TIMEOUT);
+    assert!(hung.await.is_empty(), "one timeout doesn't pause events");
+    assert!(merged.await.is_empty());
+    for _ in 0..20 {
+        store.read_with(cx, |store, _| store.wasm_host.increment_epoch_for_test());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(store.read_with(cx, |store, _| store.has_lathe_diagnostics_to_redeliver()));
+    for _ in 0..1500 {
+        cx.run_until_parked();
+        cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION);
+        cx.run_until_parked();
+        let current = instance(cx);
+        if current.is_some() && !is_same(current, &instance_before) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let current = instance(cx);
+    assert!(
+        current.is_some() && !is_same(current, &instance_before),
+        "the extension was reloaded"
+    );
+    ui.views.lock().clear();
+    let paused = store
+        .update(cx, |store, cx| store.redeliver_lathe_diagnostics(cx))
+        .await;
+    assert!(paused.is_empty());
+    assert!(!store.read_with(cx, |store, _| store.has_lathe_diagnostics_to_redeliver()));
+    assert_eq!(
+        view_texts(),
+        vec![
+            "changed codacy,hang".to_string(),
+            "codacy src/app.js 2:5 Severity::Error unused".to_string(),
+        ],
+        "the reloaded extension got both changes it missed"
     );
 
     // Without the capability, the extension neither hears changes nor reads.

@@ -35,6 +35,22 @@ impl Global for LatheDiagnosticsState {}
 
 pub fn init(cx: &mut App) {
     cx.set_global(LatheDiagnosticsState::default());
+    // An extension whose handler timed out gets the changes it missed once
+    // it has been reloaded; the store notifies when that load finishes.
+    if let Some(store) = ExtensionStore::try_global(cx) {
+        cx.observe(&store, |store, cx| {
+            if !store.read(cx).has_lathe_diagnostics_to_redeliver() {
+                return;
+            }
+            let task = store.update(cx, |store, cx| store.redeliver_lathe_diagnostics(cx));
+            cx.spawn(async move |cx| {
+                let paused = task.await;
+                cx.update(|cx| crate::lathe_ui::show_paused_extensions(paused, cx));
+            })
+            .detach();
+        })
+        .detach();
+    }
     cx.observe_new(|project: &mut Project, _window, cx| {
         if !project.is_local() {
             return;

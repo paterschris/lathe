@@ -141,6 +141,12 @@ impl zed::Extension for TestLatheExtensionV2 {
         });
 
         lathe_extension_api::on_diagnostics_changed(|servers| {
+            if servers == ["hang"] {
+                // Never returns; the host must interrupt it.
+                loop {
+                    std::hint::spin_loop();
+                }
+            }
             let names = servers.iter().map(String::as_str).collect::<Vec<_>>();
             let files = lathe_extension_api::list_diagnostics(&names)?;
             let mut view = ViewBuilder::column();

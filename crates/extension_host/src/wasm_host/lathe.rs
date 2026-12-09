@@ -226,6 +226,11 @@ impl InterruptHandle {
         self.0.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Whether both handles belong to the same loaded instance.
+    pub fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub(super) fn take(&self) -> bool {
         self.0.swap(false, std::sync::atomic::Ordering::SeqCst)
     }
