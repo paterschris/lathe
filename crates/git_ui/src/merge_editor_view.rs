@@ -81,10 +81,6 @@ pub struct MergeEditorView {
     /// VCS), which drives the merge itself: the view offers "Done" to save
     /// and hand the file back, and never stages anything.
     merge_tool: bool,
-    /// Whether this view seeded choices and markers of its own, for a merge
-    /// tool's file that came without any. Markers can also be written later,
-    /// when a seeded choice is unchecked or reset.
-    seeded: bool,
     /// Opened by `lathe --merge --finish-on-close`: closing the tab or its
     /// window saves the result when nothing is left to resolve, and discards
     /// it otherwise.
@@ -926,7 +922,6 @@ impl MergeEditorView {
             stages,
             whole_file_conflict,
             merge_tool: false,
-            seeded: false,
             finish_on_close: false,
             aborted: false,
             opened_text: None,
@@ -1261,9 +1256,13 @@ impl MergeEditorView {
             choice.range = region_anchors(&snapshot, start, start + len);
             self.choices.push(choice);
         }
-        self.seeded = true;
         self.refresh_change_highlights(cx);
         cx.notify();
+    }
+
+    /// Whether this view was opened by `lathe --merge`.
+    pub fn is_merge_tool(&self) -> bool {
+        self.merge_tool
     }
 
     /// How closing this merge tool tab hands the file back.
@@ -2430,18 +2429,30 @@ impl MergeEditorView {
             .when(self.merge_tool, |header| {
                 let can_finish = total == 0 && !self.whole_file_conflict;
                 let finish_on_close = self.finish_on_close;
+                let done_tooltip = match (can_finish, finish_on_close) {
+                    (true, true) => {
+                        "Save the merged file and hand it back. Closing the tab does the same."
+                    }
+                    (true, false) => "Save the merged file and hand it back to git",
+                    (false, true) => {
+                        "Resolve every conflict first. Closing the tab now leaves the file unresolved."
+                    }
+                    (false, false) => {
+                        "Resolve every conflict first. Closing this tab instead leaves the file unresolved."
+                    }
+                };
                 header
                     .when(finish_on_close, |header| {
                         header.child(
-                        Button::new("merge-tool-abort", "Abort")
-                            .style(ButtonStyle::Subtle)
-                            .label_size(LabelSize::Small)
-                            .tooltip(Tooltip::text(
-                                "Close without saving and leave the file unresolved",
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.abort_merge_tool(cx);
-                            })),
+                            Button::new("merge-tool-abort", "Abort")
+                                .style(ButtonStyle::Subtle)
+                                .label_size(LabelSize::Small)
+                                .tooltip(Tooltip::text(
+                                    "Close without saving and leave the file unresolved",
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.abort_merge_tool(cx);
+                                })),
                         )
                     })
                     .child(
@@ -2449,12 +2460,7 @@ impl MergeEditorView {
                             .style(ButtonStyle::Filled)
                             .label_size(LabelSize::Small)
                             .disabled(!can_finish)
-                            .tooltip(Tooltip::text(match (can_finish, finish_on_close) {
-                                (true, true) => "Save the merged file and hand it back. Closing the tab does the same.",
-                                (true, false) => "Save the merged file and hand it back to git",
-                                (false, true) => "Resolve every conflict first. Closing the tab now leaves the file unresolved.",
-                                (false, false) => "Resolve every conflict first. Closing this tab instead leaves the file unresolved.",
-                            }))
+                            .tooltip(Tooltip::text(done_tooltip))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.finish_merge_tool(cx);
                             })),
@@ -3577,8 +3583,6 @@ fn main() {
         });
     }
 
-    /// In a freshly opened window the file's language can still be loading
-    /// when the side panes are built; they must take it once it arrives.
     /// Closing a merge tool's tab saves the result once nothing is left to
     /// resolve and discards it otherwise, so it never asks to save, but it
     /// asks before discarding changes made since the tab opened.
@@ -3688,6 +3692,8 @@ fn main() {
         });
     }
 
+    /// In a freshly opened window the file's language can still be loading
+    /// when the side panes are built; they must take it once it arrives.
     #[gpui::test]
     async fn test_side_panes_take_language_set_later(cx: &mut TestAppContext) {
         init_test(cx);

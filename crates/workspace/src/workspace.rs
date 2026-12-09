@@ -4459,15 +4459,23 @@ impl Workspace {
             }
 
             let confirmations = this.read_with(cx, |workspace, cx| {
-                workspace
-                    .panes
-                    .iter()
-                    .flat_map(|pane| pane.read(cx).items())
-                    .filter_map(|item| item.window_close_confirmation(cx))
-                    .collect::<Vec<_>>()
+                let mut confirmations = Vec::new();
+                for pane in &workspace.panes {
+                    for item in pane.read(cx).items() {
+                        if let Some(confirmation) = item.window_close_confirmation(cx) {
+                            confirmations.push((pane.clone(), item.boxed_clone(), confirmation));
+                        }
+                    }
+                }
+                confirmations
             })?;
-            for confirmation in confirmations {
-                let answer = cx.update(|window, cx| {
+            for (pane, item, confirmation) in confirmations {
+                // With several windows asking on quit, showing the item makes
+                // clear which one the prompt is about.
+                let answer = pane.update_in(cx, |pane, window, cx| {
+                    if let Some(index) = pane.index_for_item(item.as_ref()) {
+                        pane.activate_item(index, true, true, window, cx);
+                    }
                     window.prompt(
                         PromptLevel::Warning,
                         confirmation.message,

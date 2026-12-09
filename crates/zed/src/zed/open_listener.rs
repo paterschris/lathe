@@ -888,7 +888,9 @@ async fn open_conflicts_tab(
             git_store
                 .repositories()
                 .values()
-                .find(|repository| *repository.read(cx).work_directory_abs_path == *repository_root)
+                .find(|repository| {
+                    *repository.read(cx).work_directory_abs_path == *repository_root
+                })
                 .cloned()
         })
     };
@@ -1065,6 +1067,36 @@ async fn open_merge_tool(
     let buffer = project
         .update(cx, |project, cx| project.open_local_buffer(&merged, cx))
         .await?;
+    // `git mergetool` writes the file just before running the tool, so a
+    // buffer that was already open may still hold the text from before. The
+    // worktree may not have seen the write yet, so ask the file system.
+    let disk_mtime = fs
+        .metadata(&merged)
+        .await
+        .with_context(|| format!("reading {}", merged.display()))?
+        .map(|metadata| metadata.mtime);
+    let (has_unsaved_edits, is_stale) = buffer.read_with(cx, |buffer, _| {
+        let is_stale = buffer.has_conflict()
+            || disk_mtime.is_some_and(|mtime| buffer.saved_mtime() != Some(mtime));
+        (buffer.is_dirty(), is_stale)
+    });
+    if is_stale {
+        // Merging from the unsaved edits would ignore what was written, and
+        // reloading would throw the edits away.
+        if has_unsaved_edits {
+            anyhow::bail!(
+                "{} has unsaved edits in Lathe and was changed on disk since. \
+                Save or discard those edits, then run the merge again",
+                merged.display()
+            );
+        }
+        project
+            .update(cx, |project, cx| {
+                project.reload_buffers(HashSet::from_iter([buffer.clone()]), false, cx)
+            })
+            .await
+            .with_context(|| format!("reloading {}", merged.display()))?;
+    }
     // The file may already be open with unsaved edits, which the merge then
     // starts from. Discarding the merge puts those back rather than losing
     // them with a reload, unless a save during the merge replaced them.
@@ -1145,8 +1177,25 @@ async fn open_merge_tool(
             };
             if let Err(error) = saved {
                 let error = error.context(format!("saving {}", merged.display()));
-                show_unsaved_merge_result(window, &weak_workspace, buffer, &error, cx);
-                return Err(error);
+                if show_unsaved_merge_result(window, &weak_workspace, buffer.clone(), &error, cx) {
+                    return Err(error);
+                }
+                // With its window closed, the result would go with the
+                // project, so keep it next to the file for the user to find.
+                let mut sidecar = merged.clone().into_os_string();
+                sidecar.push(".lathe-merge");
+                let sidecar = PathBuf::from(sidecar);
+                let text = buffer.read_with(cx, |buffer, _| buffer.text());
+                return Err(match fs.atomic_write(sidecar.clone(), text).await {
+                    Ok(()) => anyhow!(
+                        "{error:#}. The merge result was written to {}",
+                        sidecar.display()
+                    ),
+                    Err(write_error) => error.context(format!(
+                        "writing the merge result to {} failed too, so it was lost: {write_error:#}",
+                        sidecar.display()
+                    )),
+                });
             }
         }
         Some(MergeToolClose::Unresolved | MergeToolClose::Abort) if is_dirty => {
@@ -1201,17 +1250,17 @@ async fn open_merge_tool(
 }
 
 /// After saving a finished merge fails, opens its result in an editor with the
-/// error, so the closed merge tab doesn't take the work with it. With the
-/// window closed too, there's nowhere left to show it.
+/// error, so the closed merge tab doesn't take the work with it. Returns
+/// whether it could, which it can't once the window is closed too.
 fn show_unsaved_merge_result(
     window: WindowHandle<MultiWorkspace>,
     workspace: &WeakEntity<Workspace>,
     buffer: Entity<Buffer>,
     error: &anyhow::Error,
     cx: &mut AsyncApp,
-) {
+) -> bool {
     let Some(workspace) = workspace.upgrade() else {
-        return;
+        return false;
     };
     let message = format!("{error:#}");
     let shown = window.update(cx, |multi_workspace, window, cx| {
@@ -1224,10 +1273,12 @@ fn show_unsaved_merge_result(
             workspace.show_error(message, cx);
         });
     });
-    if shown.log_err().is_some() {
-        // A quit waiting for this merge would close the editor just opened.
-        cx.update(crate::zed::cancel_merge_tool_quit);
+    if shown.log_err().is_none() {
+        return false;
     }
+    // A quit waiting for this merge would close the editor just opened.
+    cx.update(crate::zed::cancel_merge_tool_quit);
+    true
 }
 
 /// Resolves the CLI open behavior when no explicit open behavior flag was given.
@@ -1713,13 +1764,17 @@ mod tests {
         assert!(!looks_binary(b"fn main() {}\n"));
         let mut late_nul = vec![b'a'; 9000];
         late_nul.push(0);
-        assert!(!looks_binary(&late_nul), "git only looks at the first 8000 bytes");
+        assert!(
+            !looks_binary(&late_nul),
+            "git only looks at the first 8000 bytes"
+        );
     }
 
     /// With `--finish-on-close`, closing a `lathe --merge` tab, or its window,
     /// saves the result when nothing is left to resolve and the merge
-    /// succeeds, and with conflicts left it's discarded and the merge fails. Without it, closing leaves what wasn't saved out of the file and
-    /// fails the merge, and closing the window still ends the wait.
+    /// succeeds, and with conflicts left it's discarded and the merge fails.
+    /// Without it, closing leaves what wasn't saved out of the file and fails
+    /// the merge, and closing the window still ends the wait.
     #[gpui::test]
     async fn test_closing_merge_tool_finishes_the_merge(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
@@ -1737,6 +1792,7 @@ mod tests {
                     "one_sided.txt": "{{ x }}\na\nb\n",
                     "quit.txt": "{{ y }}\na\nb\n",
                     "changed.txt": "{{ z }}\na\nb\n",
+                    "changed_closed.txt": "{{ w }}\na\nb\n",
                     "conflicted.txt": "a\nb\n",
                     "marked.txt": "a\n<<<<<<< ours\nb\n=======\nB\n>>>>>>> theirs\n",
                     "edited.txt": "a\nb\n",
@@ -1892,6 +1948,40 @@ mod tests {
         cx.background_executor.run_until_parked();
         assert_eq!(poll!(&mut done), Poll::Ready(Ok(Ok(1))));
         assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), saved);
+
+        // git writes the file just before running the tool. With unsaved
+        // edits in the open buffer, the merge refuses to start rather than
+        // merge from the old text or throw the edits away.
+        buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "mine\n")], None, cx));
+        let edited = buffer.read_with(cx, |buffer, _| buffer.text());
+        app_state
+            .fs
+            .as_fake()
+            .insert_file(path!("/root/edited.txt"), b"a\nfrom git\n".to_vec())
+            .await;
+        let mut done = run_with(
+            cx,
+            "both.txt",
+            "edited.txt",
+            true,
+            cli::OpenBehavior::Default,
+        );
+        match poll!(&mut done) {
+            Poll::Ready(Ok(Err(error))) => assert!(
+                error.contains("has unsaved edits in Lathe and was changed on disk"),
+                "{error}"
+            ),
+            other => panic!("expected the merge to refuse to start, got {other:?}"),
+        }
+        assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), edited);
+        assert_eq!(
+            workspace.read_with(cx, |workspace, cx| workspace
+                .active_pane()
+                .read(cx)
+                .items_of_type::<git_ui::merge_editor_view::MergeEditorView>()
+                .count()),
+            0
+        );
         drop((workspace, merge_workspace, project, buffer));
 
         // Only theirs changed: the change opens unchecked, so take it by
@@ -2126,6 +2216,56 @@ mod tests {
         assert_eq!(
             editor.read_with(cx, |editor, cx| editor.text(cx)),
             "{{ z }}\na\nB\n"
+        );
+
+        // The same with the window closed, which leaves nowhere to show the
+        // result, so it's written next to the file instead.
+        let mut done = run(cx, "base.txt", "changed_closed.txt", true);
+        let (window, workspace) = active_workspace(cx);
+        let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/root/changed_closed.txt"), cx)
+            })
+            .await
+            .unwrap();
+        drop((workspace, project));
+        buffer.update(cx, |buffer, cx| buffer.edit([(10..11, "B")], None, cx));
+        drop(buffer);
+        app_state
+            .fs
+            .save(
+                Path::new(path!("/root/changed_closed.txt")),
+                &"changed elsewhere\n".into(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        cx.background_executor.run_until_parked();
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.background_executor.run_until_parked();
+        let Poll::Ready(Ok(Err(error))) = poll!(&mut done) else {
+            panic!("the merge should fail");
+        };
+        assert!(error.contains("changed on disk"), "{error}");
+        assert!(error.contains("changed_closed.txt.lathe-merge"), "{error}");
+        assert_eq!(
+            app_state
+                .fs
+                .load(Path::new(path!("/root/changed_closed.txt")))
+                .await
+                .unwrap(),
+            "changed elsewhere\n",
+        );
+        assert_eq!(
+            app_state
+                .fs
+                .load(Path::new(path!("/root/changed_closed.txt.lathe-merge")))
+                .await
+                .unwrap(),
+            "{{ w }}\na\nB\n",
         );
     }
 

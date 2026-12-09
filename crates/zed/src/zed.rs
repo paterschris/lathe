@@ -387,7 +387,25 @@ pub fn end_merge_tool_wait(cx: &mut App) {
     }
     let quit_requested = std::mem::take(&mut waits.quit_requested);
     let quit_deferred = std::mem::take(&mut waits.quit_deferred);
-    if quit_requested || (quit_deferred && cx.windows().is_empty()) {
+    if quit_requested {
+        // Closing the merge tabs changed buffers after the quit saved them
+        // for hot exit, and other windows may have been edited meanwhile, so
+        // prepare the windows again rather than quit with what was saved.
+        cx.spawn(async move |cx| {
+            let workspace_windows = cx.update(|cx| {
+                cx.windows()
+                    .into_iter()
+                    .filter_map(|window| window.downcast::<MultiWorkspace>())
+                    .collect::<Vec<_>>()
+            });
+            if workspace::prepare_windows_to_quit(&workspace_windows, cx).await
+                && !cx.update(close_merge_tools_before_quit)
+            {
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+    } else if quit_deferred && cx.windows().is_empty() {
         cx.quit();
     }
 }
@@ -422,6 +440,7 @@ pub(crate) fn close_merge_tools_before_quit(cx: &mut App) -> bool {
                     pane.update(cx, |pane, cx| {
                         let merge_tools = pane
                             .items_of_type::<git_ui::merge_editor_view::MergeEditorView>()
+                            .filter(|item| item.read(cx).is_merge_tool())
                             .map(|item| item.entity_id())
                             .collect::<Vec<_>>();
                         for item_id in merge_tools {
