@@ -1253,12 +1253,23 @@ impl MergeEditorView {
     }
 
     /// Remembers the conflict a checkbox choice stood in for, now that the
-    /// choice is gone and the conflict is at `range`: back in markers, or
+    /// choice is gone and the conflict is where the choice was: back in markers, or
     /// resolved in the result by an edit that made the choice stale.
-    fn remember_choice_conflict(&mut self, choice: &ConflictChoice, range: Range<Anchor>) {
+    fn remember_choice_conflict(&mut self, choice: &ConflictChoice, snapshot: &BufferSnapshot) {
         if choice.persistent {
             return;
         }
+        // An empty choice's anchors face out so that typing there makes it
+        // stale. A remembered conflict must not grow like that, or markers
+        // typed or pasted next to it would join it.
+        let start = choice.range.start.to_offset(snapshot);
+        let end = choice.range.end.to_offset(snapshot);
+        let range = if start == end {
+            let anchor = snapshot.anchor_before(start);
+            anchor..anchor
+        } else {
+            region_anchors(snapshot, start, end)
+        };
         self.seen_conflicts.push(SeenConflict {
             range,
             ours: choice.ours.clone(),
@@ -2215,7 +2226,7 @@ impl MergeEditorView {
                 let expected = choice.text();
                 let current: String = snapshot.text_for_range(choice.range.clone()).collect();
                 if expected.as_deref() != Some(current.as_str()) {
-                    self.remember_choice_conflict(&choice, choice.range.clone());
+                    self.remember_choice_conflict(&choice, &snapshot);
                     self.refresh_change_highlights(cx);
                     return;
                 }
@@ -2247,7 +2258,7 @@ impl MergeEditorView {
         if new_text.is_some() || choice.persistent {
             self.choices.push(choice);
         } else {
-            self.remember_choice_conflict(&choice, choice.range.clone());
+            self.remember_choice_conflict(&choice, &snapshot);
             if choice.opened_take_ours || choice.opened_take_theirs {
                 self.unchecked_opened_choices.push(choice);
             }
@@ -3028,7 +3039,7 @@ impl MergeEditorView {
             if expected.as_deref() != Some(current.as_str()) {
                 // Markers edited by hand are still a conflict in the file.
                 if is_choice {
-                    self.remember_choice_conflict(&choice, choice.range.clone());
+                    self.remember_choice_conflict(&choice, &snapshot);
                 }
                 continue;
             }
@@ -3084,7 +3095,7 @@ impl MergeEditorView {
             if choice.text().is_some() {
                 self.choices.push(choice);
             } else {
-                self.remember_choice_conflict(&choice, choice.range.clone());
+                self.remember_choice_conflict(&choice, &snapshot);
             }
         }
         self.refresh_change_highlights(cx);
@@ -3892,15 +3903,24 @@ fn main() {
             "a\nB1\nc\nd\nB1\ne\n",
             "a\nB2\nc\nd\nB2\ne\n",
         );
+        let empty_side = ("a\nb\nc\n", "a\nc\n", "a\nB1\nc\n");
         let files = [
             ("edited.txt", one),
             ("edited_reset.txt", one),
             ("twins.txt", twins),
+            ("empty_side.txt", empty_side),
+            ("deleted.txt", one),
         ];
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(
             path!("/scratch"),
-            json!({ "edited.txt": one.0, "edited_reset.txt": one.0, "twins.txt": twins.0 }),
+            json!({
+                "edited.txt": one.0,
+                "edited_reset.txt": one.0,
+                "twins.txt": twins.0,
+                "empty_side.txt": empty_side.0,
+                "deleted.txt": one.0,
+            }),
         )
         .await;
         let project = Project::test(fs.clone(), [Path::new(path!("/scratch"))], cx).await;
@@ -4029,6 +4049,69 @@ fn main() {
                 view.stops(cx).len(),
                 2,
                 "the conflict resolved by hand should keep its stop"
+            );
+        });
+
+        // Text typed where an empty choice was, then dropped by Reset, keeps
+        // markers typed right after it out of its conflict.
+        let (buffer, view) = &views[3];
+        let target = conflict(view, 0, cx);
+        view.update(cx, |view, cx| {
+            view.toggle_side(&target, ConflictSide::Ours, cx)
+        });
+        settle(cx);
+        assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), "a\nc\n");
+        buffer.update(cx, |buffer, cx| buffer.edit([(2..2, "hand\n")], None, cx));
+        view.update(cx, |view, cx| view.reset_choices(cx));
+        settle(cx);
+        assert_eq!(stops(view, cx), 1);
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit(
+                [(7..7, "<<<<<<< ours\nX\n=======\nY\n>>>>>>> theirs\n")],
+                None,
+                cx,
+            )
+        });
+        settle(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.conflict_set.read(cx).snapshot.conflicts.len(), 1);
+            assert_eq!(
+                view.stops(cx).len(),
+                2,
+                "typed markers should be a stop of their own"
+            );
+        });
+
+        // A choice whose text was deleted by hand, then dropped by Reset,
+        // keeps markers typed where it was out of its conflict.
+        let (buffer, view) = &views[4];
+        let target = conflict(view, 0, cx);
+        view.update(cx, |view, cx| {
+            view.toggle_side(&target, ConflictSide::Ours, cx)
+        });
+        settle(cx);
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "a\nB1\nc\n"
+        );
+        buffer.update(cx, |buffer, cx| buffer.edit([(2..5, "")], None, cx));
+        view.update(cx, |view, cx| view.reset_choices(cx));
+        settle(cx);
+        assert_eq!(stops(view, cx), 1);
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit(
+                [(2..2, "<<<<<<< ours\nX\n=======\nY\n>>>>>>> theirs\n")],
+                None,
+                cx,
+            )
+        });
+        settle(cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.conflict_set.read(cx).snapshot.conflicts.len(), 1);
+            assert_eq!(
+                view.stops(cx).len(),
+                2,
+                "typed markers should be a stop of their own"
             );
         });
     }
