@@ -13458,6 +13458,31 @@ impl LspStore {
         }
     }
 
+    /// Stops the language servers `servers` selects because the adapter that
+    /// provides them was removed, such as when their extension is reloaded or
+    /// uninstalled. Unlike [`Self::stop_language_servers_for_buffers`], this
+    /// doesn't remember them as stopped by the user, so they start again on
+    /// their own once a buffer needs them and an adapter for them is
+    /// registered.
+    pub fn shut_down_language_servers(
+        &mut self,
+        servers: HashSet<LanguageServerSelector>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        if self.upstream_client().is_some() {
+            // A remote or collab host runs its own extension host, which shuts
+            // these servers down when it reloads or removes the extension.
+            // Sending a stop would make the host treat them as stopped by the
+            // user and never start them again.
+            return Task::ready(Ok(()));
+        }
+        let (_, task) = self.stop_local_language_servers_for_buffers(&[], servers, cx);
+        cx.background_spawn(async move {
+            task.await;
+            Ok(())
+        })
+    }
+
     fn restart_local_language_servers_for_buffers(
         &mut self,
         buffers: Vec<Entity<Buffer>>,

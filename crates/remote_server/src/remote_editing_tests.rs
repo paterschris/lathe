@@ -41,7 +41,7 @@ use language::{
 };
 use lsp::{
     CompletionContext, CompletionResponse, CompletionTriggerKind, DEFAULT_LSP_REQUEST_TIMEOUT,
-    LanguageServerId, LanguageServerName,
+    LanguageServerId, LanguageServerName, LanguageServerSelector,
 };
 #[cfg(not(windows))]
 use project::{
@@ -1523,6 +1523,84 @@ async fn test_remote_local_settings_survive_new_worktree(
         0
     );
     assert_eq!(buffer_settings(cx), (2, true, 42));
+}
+
+#[gpui::test]
+async fn test_remote_shut_down_language_servers_leaves_host_servers_running(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(path!("/code/project"), json!({ "lib.rs": "fn one() {}" }))
+        .await;
+    let (project, headless) = init_test(&fs, cx, server_cx).await;
+    project.update(cx, |project, _| {
+        project.languages().add(rust_lang());
+        project.languages().register_fake_lsp_adapter(
+            "Rust",
+            FakeLspAdapter {
+                name: "rust-analyzer",
+                ..FakeLspAdapter::default()
+            },
+        );
+    });
+    let mut fake_servers = server_cx.update(|cx| {
+        headless.read(cx).languages.register_fake_lsp_server(
+            LanguageServerName(SharedString::from("rust-analyzer")),
+            lsp::ServerCapabilities::default(),
+            None,
+        )
+    });
+    let worktree_id = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project"), true, cx)
+        })
+        .await
+        .expect("worktree should open")
+        .0
+        .read_with(cx, |worktree, _| worktree.id());
+    let (_buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_buffer_with_lsp((worktree_id, rel_path("lib.rs")), cx)
+        })
+        .await
+        .expect("buffer should open with LSP");
+    fake_servers.next().await.expect("LSP should start");
+    cx.run_until_parked();
+    server_cx.run_until_parked();
+
+    // The client's extension host shuts down an extension's servers when it
+    // unloads the extension. The remote host reloads its own copy of the
+    // extension, so the client must not stop the host's servers, which the
+    // host would record as stopped by the user.
+    project
+        .update(cx, |project, cx| {
+            project.lsp_store().update(cx, |lsp_store, cx| {
+                lsp_store.shut_down_language_servers(
+                    HashSet::from_iter([LanguageServerSelector::Name(LanguageServerName(
+                        SharedString::from("rust-analyzer"),
+                    ))]),
+                    cx,
+                )
+            })
+        })
+        .await
+        .expect("shutting down language servers should succeed");
+    cx.run_until_parked();
+    server_cx.run_until_parked();
+
+    server_cx.read(|cx| {
+        assert_eq!(
+            headless
+                .read(cx)
+                .lsp_store
+                .read(cx)
+                .language_server_statuses()
+                .count(),
+            1,
+            "the host's language server should still be running"
+        );
+    });
 }
 
 #[gpui::test]
