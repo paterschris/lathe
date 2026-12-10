@@ -767,23 +767,54 @@ impl ExtensionViewHost {
         // rows get one extra indent step to make room for it; otherwise a
         // top-level row's arrow lands outside the row.
         let in_tree = *disclosure != Disclosure::None || *indent > 0;
+        let indent_levels = *indent as usize + usize::from(in_tree);
         let mut item = ListItem::new(element_id(&self.view_id, id))
             .spacing(ListItemSpacing::Sparse)
             .toggle_state(*selected)
             .disabled(*disabled)
-            .indent_level(*indent as usize + usize::from(in_tree))
+            .indent_level(indent_levels)
             .indent_step_size(TREE_INDENT_STEP)
             .start_slot::<Icon>(
                 icon.as_deref()
                     .and_then(icon_name)
                     .map(|icon| Icon::new(icon).size(IconSize::Small).color(Color::Muted)),
             )
-            .child(Label::new(label.to_string()))
-            .end_slot::<Label>(detail.as_ref().map(|detail| {
-                Label::new(detail.to_string())
-                    .size(LabelSize::Small)
-                    .color(Color::Muted)
-            }))
+            // The detail is laid out with the label rather than in
+            // `ListItem`'s end slot, which is the part that gets clipped when
+            // the row is too narrow. Here the label gives way, with an
+            // ellipsis, and the detail (often a count) always shows whole.
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .justify_between()
+                    // `ListItem` is full width and also shifted right by its
+                    // indent, so an indented row sticks out past its parent
+                    // by the indent. Keep the detail clear of that part.
+                    .pr(TREE_INDENT_STEP * indent_levels as f32)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(Label::new(label.to_string()).truncate()),
+                    )
+                    .children(detail.as_ref().map(|detail| {
+                        div()
+                            .debug_selector({
+                                let id = id.clone();
+                                move || format!("lathe-view-detail-{id}")
+                            })
+                            .flex_none()
+                            .child(
+                                Label::new(detail.to_string())
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted)
+                                    .single_line(),
+                            )
+                    })),
+            )
             .on_click(cx.listener({
                 let id = id.clone();
                 move |this, _, _, cx| this.emit(id.clone(), ViewEvent::Clicked, cx)
@@ -1210,6 +1241,56 @@ mod tests {
         assert_eq!(
             short_row.size.width, long_row.size.width,
             "short rows stretch to the widest row, so highlights line up"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_detail_stays_whole_when_the_label_is_too_long(cx: &mut TestAppContext) {
+        init_test(cx);
+        let long = "psscriptanalyzer_psavoidusingwritehost_and_then_some_more_words".repeat(3);
+        let view = validate(vec![
+            Node {
+                kind: NodeKind::Column,
+                children: vec![1],
+            },
+            leaf(NodeKind::ListItem {
+                id: "rule".into(),
+                label: long.into(),
+                detail: Some("PSScriptAnalyzer · Best Practice · 36".into()),
+                icon: None,
+                tooltip: None,
+                selected: false,
+                disabled: false,
+                indent: 0,
+                disclosure: Disclosure::Collapsed,
+                menu: Vec::new(),
+            }),
+        ])
+        .expect("valid view");
+        let (_host, _views, _recorded, cx) = open(view, cx);
+        cx.simulate_resize(gpui::size(px(420.), px(300.)));
+        cx.run_until_parked();
+        let row = cx
+            .debug_bounds("lathe-view-element-rule")
+            .expect("rule row");
+        let detail = cx
+            .debug_bounds("lathe-view-detail-rule")
+            .expect("detail label");
+        assert!(
+            row.size.width <= px(420.),
+            "the row fits the panel ({:?})",
+            row.size.width
+        );
+        assert!(
+            detail.right() <= row.right() + px(0.5),
+            "the detail ends inside the row: detail {:?}, row {:?}",
+            detail,
+            row
+        );
+        assert!(
+            detail.size.width > px(150.),
+            "the detail keeps its full width ({:?}); the label is what shrinks",
+            detail.size.width
         );
     }
 
