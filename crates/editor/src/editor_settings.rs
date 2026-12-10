@@ -333,7 +333,7 @@ impl Settings for EditorSettings {
             horizontal_scroll_margin: editor.horizontal_scroll_margin.unwrap(),
             scroll_sensitivity: editor.scroll_sensitivity.unwrap(),
             mouse_wheel_zoom: editor.mouse_wheel_zoom.unwrap(),
-            mouse_wheel_zoom_scope: editor.mouse_wheel_zoom_scope.unwrap(),
+            mouse_wheel_zoom_scope: editor.mouse_wheel_zoom_scope.unwrap_or_default(),
             fast_scroll_sensitivity: editor.fast_scroll_sensitivity.unwrap(),
             sticky_scroll: StickyScroll {
                 enabled: sticky_scroll.enabled.unwrap(),
