@@ -17,9 +17,10 @@ use theme::{Appearance, DEFAULT_ICON_THEME_NAME, SyntaxTheme, Theme, UiDensity};
 mod font_size_overrides;
 pub use font_size_overrides::{
     AgentBufferFontSize, AgentUiFontSize, GitCommitBufferFontSize, adjust_agent_buffer_font_size,
-    adjust_agent_ui_font_size, adjust_all_font_sizes, adjust_buffer_font_size,
-    adjust_git_commit_buffer_font_size, adjust_ui_font_size, adjusted_font_size,
-    clear_window_font_overrides, observe_buffer_font_size_adjustment, reset_agent_buffer_font_size,
+    adjust_agent_ui_font_size, adjust_all_buffer_font_sizes, adjust_all_font_sizes,
+    adjust_all_ui_font_sizes, adjust_buffer_font_size, adjust_git_commit_buffer_font_size,
+    adjust_ui_font_size, adjusted_font_size, clear_window_font_overrides,
+    observe_buffer_font_size_adjustment, reset_agent_buffer_font_size,
     reset_agent_buffer_font_size_for_all_windows, reset_agent_ui_font_size,
     reset_agent_ui_font_size_for_all_windows, reset_all_font_sizes, reset_buffer_font_size,
     reset_buffer_font_size_for_all_windows, reset_git_commit_buffer_font_size,

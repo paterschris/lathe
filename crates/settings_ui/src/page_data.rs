@@ -2091,7 +2091,7 @@ fn editor_page() -> SettingsPage {
         ]
     }
 
-    fn scrolling_section() -> [SettingsPageItem; 9] {
+    fn scrolling_section() -> [SettingsPageItem; 10] {
         [
             SettingsPageItem::SectionHeader("Scrolling"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -2165,6 +2165,22 @@ fn editor_page() -> SettingsPage {
                     pick: |settings_content| settings_content.editor.mouse_wheel_zoom.as_ref(),
                     write: |settings_content, value, _| {
                         settings_content.editor.mouse_wheel_zoom = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Mouse Wheel Zoom Scope",
+                description: "Which font sizes the mouse wheel zoom changes: everything, only the buffer (editor and terminal), or only the UI.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("mouse_wheel_zoom_scope"),
+                    pick: |settings_content| {
+                        settings_content.editor.mouse_wheel_zoom_scope.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content.editor.mouse_wheel_zoom_scope = value;
                     },
                 }),
                 metadata: None,

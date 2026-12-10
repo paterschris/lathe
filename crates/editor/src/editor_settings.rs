@@ -1,14 +1,14 @@
 use core::num;
 
-use gpui::App;
+use gpui::{App, Window, px};
 use language::CursorShape;
 use project::project_settings::DiagnosticSeverity;
 pub use settings::{
     CodeLens, CompletionDetailAlignment, CompletionMenuItemKind, CurrentLineHighlight, DelayMs,
     DiffViewStyle, DisplayIn, DocumentColorsRenderMode, DoubleClickInMultibuffer, GitGutterWidth,
     GoToDefinitionFallback, GoToDefinitionScrollStrategy, MinimapThumb, MinimapThumbBorder,
-    MultiCursorModifier, OpenResultsIn, ScrollBeyondLastLine, ScrollbarDiagnostics,
-    SeedQuerySetting, ShowMinimap, SnippetSortOrder,
+    MouseWheelZoomScope, MultiCursorModifier, OpenResultsIn, ScrollBeyondLastLine,
+    ScrollbarDiagnostics, SeedQuerySetting, ShowMinimap, SnippetSortOrder,
 };
 use settings::{RegisterSetting, RelativeLineNumbers, Settings};
 use ui::scrollbars::ShowScrollbar;
@@ -38,6 +38,7 @@ pub struct EditorSettings {
     pub horizontal_scroll_margin: f32,
     pub scroll_sensitivity: f32,
     pub mouse_wheel_zoom: bool,
+    pub mouse_wheel_zoom_scope: MouseWheelZoomScope,
     pub fast_scroll_sensitivity: f32,
     pub sticky_scroll: StickyScroll,
     pub relative_line_numbers: RelativeLineNumbers,
@@ -224,6 +225,26 @@ pub struct SearchSettings {
 }
 
 impl EditorSettings {
+    /// Zooms the font sizes picked by `mouse_wheel_zoom_scope` one step in the
+    /// direction of a mouse wheel scroll.
+    pub fn zoom_with_mouse_wheel(scroll_delta_y: f32, window: &mut Window, cx: &mut App) {
+        let step = if scroll_delta_y > 0.0 {
+            px(1.0)
+        } else if scroll_delta_y < 0.0 {
+            px(-1.0)
+        } else {
+            return;
+        };
+
+        match EditorSettings::get_global(cx).mouse_wheel_zoom_scope {
+            MouseWheelZoomScope::All => theme_settings::adjust_all_font_sizes(window, cx, step),
+            MouseWheelZoomScope::Buffer => {
+                theme_settings::adjust_all_buffer_font_sizes(window, cx, step)
+            }
+            MouseWheelZoomScope::Ui => theme_settings::adjust_all_ui_font_sizes(window, cx, step),
+        }
+    }
+
     pub fn jupyter_enabled(cx: &App) -> bool {
         EditorSettings::get_global(cx).jupyter.enabled
     }
@@ -312,6 +333,7 @@ impl Settings for EditorSettings {
             horizontal_scroll_margin: editor.horizontal_scroll_margin.unwrap(),
             scroll_sensitivity: editor.scroll_sensitivity.unwrap(),
             mouse_wheel_zoom: editor.mouse_wheel_zoom.unwrap(),
+            mouse_wheel_zoom_scope: editor.mouse_wheel_zoom_scope.unwrap(),
             fast_scroll_sensitivity: editor.fast_scroll_sensitivity.unwrap(),
             sticky_scroll: StickyScroll {
                 enabled: sticky_scroll.enabled.unwrap(),

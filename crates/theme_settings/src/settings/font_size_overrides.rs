@@ -174,28 +174,53 @@ pub fn reset_buffer_font_size_for_all_windows(cx: &mut App) {
 /// editor, terminal, docks and panels, agent panel, and git surfaces all scale
 /// together.
 ///
-/// The agent and git commit sizes are read before the base sizes move because
-/// they fall back to the base sizes when no override exists; applying `delta`
-/// on top of an already-adjusted base would zoom them twice. The markdown
+/// The buffer-derived and UI-derived sizes don't fall back to each other, so
+/// zooming the two families one after the other is the same as zooming them
+/// together.
+pub fn adjust_all_font_sizes(window: &mut Window, cx: &mut App, delta: Pixels) {
+    adjust_all_buffer_font_sizes(window, cx, delta);
+    adjust_all_ui_font_sizes(window, cx, delta);
+}
+
+/// Zooms the buffer font size and the sizes that fall back to it (agent
+/// messages and the git commit message) by `delta`, leaving the UI alone.
+///
+/// The agent and git commit sizes are read before the buffer size moves
+/// because they fall back to it when no override exists; applying `delta` on
+/// top of an already-adjusted buffer size would zoom them twice.
+pub fn adjust_all_buffer_font_sizes(window: &mut Window, cx: &mut App, delta: Pixels) {
+    let (agent_buffer, git_commit) = {
+        let theme_settings = ThemeSettings::get_global(cx);
+        (
+            theme_settings.agent_buffer_font_size_in_window(window, cx),
+            theme_settings.git_commit_buffer_font_size_in_window(window, cx),
+        )
+    };
+
+    adjust_buffer_font_size(window, cx, |size| size + delta);
+    adjust_agent_buffer_font_size(window, cx, |_| agent_buffer + delta);
+    adjust_git_commit_buffer_font_size(window, cx, |_| git_commit + delta);
+}
+
+/// Zooms the UI font size and the sizes that fall back to it (agent panel UI
+/// and markdown preview) by `delta`, leaving the buffer alone.
+///
+/// The agent UI size is read before the UI size moves for the same
+/// double-zoom reason as [`adjust_all_buffer_font_sizes`]. The markdown
 /// preview override is app-wide rather than per-window, so it is only nudged
 /// when it is explicitly set and otherwise follows the window's UI size.
-pub fn adjust_all_font_sizes(window: &mut Window, cx: &mut App, delta: Pixels) {
-    let (agent_ui, agent_buffer, git_commit, markdown_preview_is_explicit) = {
+pub fn adjust_all_ui_font_sizes(window: &mut Window, cx: &mut App, delta: Pixels) {
+    let (agent_ui, markdown_preview_is_explicit) = {
         let theme_settings = ThemeSettings::get_global(cx);
         (
             theme_settings.agent_ui_font_size_in_window(window, cx),
-            theme_settings.agent_buffer_font_size_in_window(window, cx),
-            theme_settings.git_commit_buffer_font_size_in_window(window, cx),
             cx.has_global::<MarkdownPreviewFontSize>()
                 || theme_settings.markdown_preview_font_size.is_some(),
         )
     };
 
-    adjust_buffer_font_size(window, cx, |size| size + delta);
     adjust_ui_font_size(window, cx, |size| size + delta);
     adjust_agent_ui_font_size(window, cx, |_| agent_ui + delta);
-    adjust_agent_buffer_font_size(window, cx, |_| agent_buffer + delta);
-    adjust_git_commit_buffer_font_size(window, cx, |_| git_commit + delta);
     if markdown_preview_is_explicit {
         adjust_markdown_preview_font_size(cx, |size| size + delta);
     }
