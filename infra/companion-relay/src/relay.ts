@@ -493,8 +493,10 @@ export class Relay {
         const key = `device:${attachment.id}`;
         const device = await this.state.storage.get<DeviceRecord>(key);
         if (device) {
-          const { push_kinds: _, ...rest } = device;
-          await this.state.storage.put(key, { ...rest, push_token: token, ...(kinds ? { push_kinds: kinds as string[] } : {}) });
+          const updated: DeviceRecord = { ...device, push_token: token };
+          if (kinds) updated.push_kinds = kinds as string[];
+          else delete updated.push_kinds;
+          await this.state.storage.put(key, updated);
         }
         return;
       }
@@ -582,8 +584,9 @@ export class Relay {
     for (const [index, ticket] of tickets.entries()) {
       const device = devices[index];
       if (device && ticket.status === "error" && ticket.details?.error === "DeviceNotRegistered") {
-        const { push_token: _, ...rest } = device;
-        await this.state.storage.put(`device:${device.device_id}`, rest);
+        const updated: DeviceRecord = { ...device };
+        delete updated.push_token;
+        await this.state.storage.put(`device:${device.device_id}`, updated);
       }
     }
   }
