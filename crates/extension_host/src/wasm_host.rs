@@ -122,6 +122,8 @@ pub struct WasmExtension {
     /// Whether the extension implements `diagnostics-handler` and asked for
     /// it to be called.
     pub lathe_listens_for_diagnostics: bool,
+    /// Whether the extension implements `window-handler`.
+    pub lathe_listens_for_windows: bool,
     /// Lathe capabilities the extension may use: those declared in
     /// `lathe_capabilities` in `extension.toml` that the user has granted.
     pub lathe_capabilities: Arc<collections::BTreeSet<lathe::LatheCapability>>,
@@ -153,6 +155,7 @@ impl WasmExtension {
         &self,
         command_id: Arc<str>,
         editor: Option<Arc<dyn lathe::LatheEditorDelegate>>,
+        window: Option<gpui::AnyWindowHandle>,
     ) -> Result<()> {
         if self.lathe_api_version.is_none() {
             bail!("extension {} does not use the Lathe API", self.manifest.id);
@@ -168,7 +171,7 @@ impl WasmExtension {
             );
         }
         self.call(move |_extension, store| {
-            async move { lathe::run_command(store, &command_id, editor).await }.boxed()
+            async move { lathe::run_command(store, &command_id, editor, window).await }.boxed()
         })
         .await?
     }
@@ -179,6 +182,7 @@ impl WasmExtension {
         &self,
         event: lathe::LatheSurfaceEvent,
         buffer: Option<Arc<dyn lathe::LatheEditorDelegate>>,
+        window: Option<gpui::AnyWindowHandle>,
     ) -> Result<()> {
         let capability = event.capability();
         if !self.lathe_capabilities.contains(&capability) {
@@ -189,7 +193,7 @@ impl WasmExtension {
             );
         }
         self.call(move |_extension, store| {
-            async move { lathe::dispatch_surface_event(store, event, buffer).await }.boxed()
+            async move { lathe::dispatch_surface_event(store, event, buffer, window).await }.boxed()
         })
         .await?
     }
@@ -231,6 +235,7 @@ impl WasmExtension {
         view_id: Arc<str>,
         element_id: Arc<str>,
         event: lathe_views::ViewEvent,
+        window: Option<gpui::AnyWindowHandle>,
     ) -> Result<()> {
         if !self
             .lathe_capabilities
@@ -242,8 +247,10 @@ impl WasmExtension {
             );
         }
         self.call(move |_extension, store| {
-            async move { lathe::dispatch_view_event(store, &view_id, &element_id, event).await }
-                .boxed()
+            async move {
+                lathe::dispatch_view_event(store, &view_id, &element_id, event, window).await
+            }
+            .boxed()
         })
         .await?
     }
@@ -271,6 +278,42 @@ impl WasmExtension {
             .call(move |_extension, store| {
                 started_tx.send(()).ok();
                 async move { lathe::dispatch_diagnostics_changed(store, servers).await }.boxed()
+            })
+            .fuse();
+        futures::pin_mut!(delivery);
+        let mut started_rx = started_rx.fuse();
+        futures::select_biased! {
+            result = delivery => return Some(result.and_then(|result| result)),
+            _ = started_rx => {}
+        }
+        let mut timer = executor.timer(timeout).fuse();
+        futures::select_biased! {
+            result = delivery => Some(result.and_then(|result| result)),
+            _ = timer => None,
+        }
+    }
+
+    /// Tells the extension the user switched Lathe windows. Like
+    /// [`Self::dispatch_lathe_diagnostics_changed`], resolves to `None` when
+    /// the handler runs longer than `timeout` once started.
+    pub async fn dispatch_lathe_window_changed(
+        &self,
+        timeout: Duration,
+        executor: &BackgroundExecutor,
+    ) -> Option<Result<()>> {
+        if !self.lathe_listens_for_windows
+            || self.lathe_panels.is_empty()
+            || !self
+                .lathe_capabilities
+                .contains(&lathe::LatheCapability::UiViews)
+        {
+            return Some(Ok(()));
+        }
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let delivery = self
+            .call(move |_extension, store| {
+                started_tx.send(()).ok();
+                async move { lathe::dispatch_window_changed(store).await }.boxed()
             })
             .fuse();
         futures::pin_mut!(delivery);
@@ -1017,6 +1060,7 @@ impl WasmHost {
                     )),
                     store.data().lathe.diagnostics_handler.is_some()
                         && store.data().lathe.listens_for_diagnostics,
+                    store.data().lathe.window_handler.is_some(),
                 );
 
                 let (tx, mut rx) = mpsc::unbounded::<ExtensionCall>();
@@ -1051,7 +1095,12 @@ impl WasmHost {
                 zed_api_version,
                 lathe_api_version,
                 lathe_commands,
-                (lathe_panels, lathe_previews, lathe_listens_for_diagnostics),
+                (
+                    lathe_panels,
+                    lathe_previews,
+                    lathe_listens_for_diagnostics,
+                    lathe_listens_for_windows,
+                ),
             ) = gpui_tokio::Tokio::spawn(
                 cx,
                 load_extension(zed_api_version, lathe_api_version, component),
@@ -1073,6 +1122,7 @@ impl WasmHost {
                 lathe_panels,
                 lathe_previews,
                 lathe_listens_for_diagnostics,
+                lathe_listens_for_windows,
                 lathe_capabilities: lathe_capabilities_for_handle,
                 lathe_declared_capabilities,
                 lathe_interrupt,

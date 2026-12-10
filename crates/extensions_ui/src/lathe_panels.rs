@@ -370,6 +370,7 @@ impl<S: Side> ExtensionPanels<S> {
                 let views = views.0.clone();
                 Some(cx.new(|cx| {
                     ExtensionViewHost::for_extension(extension_id, panel_id, views, window, cx)
+                        .follow_active_window(window, cx)
                 }))
             }
             _ => None,
@@ -512,7 +513,11 @@ impl<S: Side> Panel for ExtensionPanels<S> {
     }
 
     fn icon_tooltip(&self, _: &Window, _: &App) -> Option<&'static str> {
-        Some("Extension Panels")
+        match self.panels.as_slice() {
+            // Named for the one panel it opens, like the icon.
+            [only] => Some(interned_tooltip(&only.panel.title)),
+            _ => Some("Extension Panels"),
+        }
     }
 
     fn toggle_action(&self) -> Box<dyn Action> {
@@ -532,6 +537,21 @@ impl<S: Side> Panel for ExtensionPanels<S> {
     fn enabled(&self, _: &App) -> bool {
         !self.panels.is_empty()
     }
+}
+
+/// The dock asks for a `&'static str` tooltip, but panel titles come from
+/// extensions at runtime. Each distinct title is leaked once and reused, so
+/// the leak is bounded by the titles extensions have ever registered.
+fn interned_tooltip(title: &str) -> &'static str {
+    static TOOLTIPS: std::sync::LazyLock<parking_lot::Mutex<collections::HashSet<&'static str>>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut tooltips = TOOLTIPS.lock();
+    if let Some(tooltip) = tooltips.get(title) {
+        return tooltip;
+    }
+    let tooltip: &'static str = Box::leak(title.to_owned().into_boxed_str());
+    tooltips.insert(tooltip);
+    tooltip
 }
 
 #[cfg(test)]
@@ -647,6 +667,21 @@ mod tests {
         })
     }
 
+    fn tooltip(
+        container: &Entity<ExtensionPanels<RightSide>>,
+        cx: &mut VisualTestContext,
+    ) -> Option<&'static str> {
+        cx.update(|window, cx| container.read(cx).icon_tooltip(window, cx))
+    }
+
+    #[test]
+    fn test_interned_tooltips_are_reused() {
+        let first = interned_tooltip("Codacy");
+        let second = interned_tooltip(&String::from("Codacy"));
+        assert_eq!(first, "Codacy");
+        assert!(std::ptr::eq(first, second), "one leak per distinct title");
+    }
+
     fn right_dock_open(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
         workspace.read_with(cx, |workspace, cx| {
             workspace.right_dock().read(cx).is_open()
@@ -668,6 +703,20 @@ mod tests {
             icon_and_enabled(&container, cx),
             (Some(IconName::ListTree), true)
         );
+        assert_eq!(
+            tooltip(&container, cx),
+            Some("Counter"),
+            "a side with one extension panel is named for it"
+        );
+        fake.set(
+            vec![
+                panel("counter", "Counter", LatheDockSide::Right),
+                panel("notes", "Notes", LatheDockSide::Right),
+            ],
+            cx,
+        );
+        assert_eq!(tooltip(&container, cx), Some("Extension Panels"));
+        fake.set(vec![panel("counter", "Counter", LatheDockSide::Right)], cx);
         workspace.read_with(cx, |workspace, cx| {
             let left = workspace.panel::<ExtensionPanels<LeftSide>>(cx).unwrap();
             assert!(

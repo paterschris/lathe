@@ -275,6 +275,15 @@ interface surfaces {
     /// Shows the extension's status item; none hides it.
     set-status-item: func(item: option<status-item>) -> result<_, string>;
 
+    /// The folders open in the Lathe window the user is working in, as
+    /// absolute paths: none when no window is open, or when the window's
+    /// folders aren't on this machine. An extension's panel is one view
+    /// shared by every window, so a panel that shows something per folder
+    /// draws it for these, and redraws when `window-handler.on-window-changed`
+    /// says the user switched windows. A window that isn't active keeps
+    /// showing what the panel last drew while it was. Needs `ui:views`.
+    window-folders: func() -> result<list<string>, string>;
+
     record preview-file {
         preview-id: string,
         /// The view the preview shows. Fill it in with `views.update-view`.
@@ -405,6 +414,27 @@ interface language-servers {
     execute-command: func(server: string, command: string, arguments: string) -> result<u32, string>;
 }
 
+/// Agent threads. Needs the `agent:threads` capability.
+interface agents {
+    /// Asks the user which agent to use (Lathe's own, or one of their
+    /// external agents), then opens a new agent thread with it that starts
+    /// with `prompt`, in the window the user is working in. The picker names
+    /// the extension and `title`, and nothing starts if the user dismisses
+    /// it. Only allowed while handling something the user did: a command, a
+    /// view event or a status item click. `title` is up to 100 characters,
+    /// `prompt` up to 100,000.
+    start-thread: func(title: string, prompt: string) -> result<_, string>;
+}
+
+/// Implemented by the extension to hear when the user switches to another
+/// Lathe window, so its panels can redraw for that window's folders (see
+/// `surfaces.window-folders`). Sent to extensions that registered a panel and
+/// are allowed `ui:views`. Extensions built before this existed don't
+/// implement it and still load.
+interface window-handler {
+    on-window-changed: func() -> result<_, string>;
+}
+
 /// Implemented by the extension to hear when diagnostics change. Sent to
 /// extensions with `diagnostics:read` that called
 /// `diagnostics.listen-for-changes`, after changes pause for a moment, so a
@@ -473,6 +503,7 @@ world extension {
     import decorations;
     import diagnostics;
     import language-servers;
+    import agents;
     export view-handler;
     export file-handler;
 }
@@ -483,8 +514,16 @@ world optional-exports {
     export diagnostics-handler;
 }
 
+/// Looked up on its own, apart from `optional-exports`, so that extensions
+/// built with 0.2.0-alpha.2, which have the diagnostics handler but not this,
+/// keep their diagnostics handler.
+world window-exports {
+    export window-handler;
+}
+
 /// The world `lathe_extension_api` builds extensions against.
 world guest {
     include extension;
     include optional-exports;
+    include window-exports;
 }

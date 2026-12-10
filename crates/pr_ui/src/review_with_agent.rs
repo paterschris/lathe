@@ -1,4 +1,5 @@
-//! Picks an agent to review a pull request in a new agent thread.
+//! Picks an agent for a new agent thread: reviewing a pull request, or any
+//! task an extension asks for with `agent::StartThreadWithChosenAgent`.
 
 use std::sync::Arc;
 
@@ -9,7 +10,7 @@ use picker::{Picker, PickerDelegate};
 use project::{AgentRegistryStore, Project};
 use ui::{ListItem, ListItemSpacing, prelude::*};
 use workspace::{ModalView, Workspace};
-use zed_actions::agent::ReviewPullRequestWithAgent;
+use zed_actions::agent::{ReviewPullRequestWithAgent, StartThreadWithChosenAgent};
 
 /// What the review prompt says about the pull request.
 pub struct PullRequestToReview {
@@ -60,6 +61,16 @@ impl PullRequestToReview {
     }
 }
 
+/// What the thread is for, once an agent is picked.
+struct ThreadRequest {
+    title: SharedString,
+    prompt: String,
+    placeholder: SharedString,
+    /// Who asked, shown with the title above the agents. Not set for pull
+    /// request reviews, which the user starts themselves.
+    requested_by: Option<SharedString>,
+}
+
 /// Opens the agent picker for reviewing `pull_request`.
 pub fn open(
     workspace: &mut Workspace,
@@ -67,9 +78,38 @@ pub fn open(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    let request = ThreadRequest {
+        title: format!("Review #{}", pull_request.number).into(),
+        placeholder: format!("Review #{} with an agent…", pull_request.number).into(),
+        prompt: pull_request.prompt(),
+        requested_by: None,
+    };
+    open_picker(workspace, request, window, cx);
+}
+
+pub fn register(workspace: &mut Workspace) {
+    workspace.register_action(
+        |workspace, action: &StartThreadWithChosenAgent, window, cx| {
+            let request = ThreadRequest {
+                title: action.title.clone(),
+                prompt: action.prompt.clone(),
+                placeholder: "Pick an agent…".into(),
+                requested_by: Some(action.requested_by.clone()),
+            };
+            open_picker(workspace, request, window, cx);
+        },
+    );
+}
+
+fn open_picker(
+    workspace: &mut Workspace,
+    request: ThreadRequest,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     let project = workspace.project().clone();
     workspace.toggle_modal(window, cx, move |window, cx| {
-        ReviewWithAgentModal::new(pull_request, &project, window, cx)
+        ReviewWithAgentModal::new(request, &project, window, cx)
     });
 }
 
@@ -79,18 +119,27 @@ pub struct ReviewWithAgentModal {
 
 impl ReviewWithAgentModal {
     fn new(
-        pull_request: PullRequestToReview,
+        request: ThreadRequest,
         project: &Entity<Project>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let agents = available_agents(project, cx);
+        Self::with_agents(request, agents, window, cx)
+    }
+
+    fn with_agents(
+        request: ThreadRequest,
+        agents: Vec<AgentChoice>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let delegate = ReviewWithAgentDelegate {
             modal: cx.entity().downgrade(),
             filtered: (0..agents.len()).collect(),
             agents,
             selected_index: 0,
-            pull_request,
+            request,
         };
         let picker = cx.new(|cx| Picker::uniform_list(delegate, window, cx));
         Self { picker }
@@ -166,7 +215,7 @@ struct ReviewWithAgentDelegate {
     /// Indices into `agents` surviving the current filter.
     filtered: Vec<usize>,
     selected_index: usize,
-    pull_request: PullRequestToReview,
+    request: ThreadRequest,
 }
 
 impl PickerDelegate for ReviewWithAgentDelegate {
@@ -195,7 +244,41 @@ impl PickerDelegate for ReviewWithAgentDelegate {
     }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
-        format!("Review #{} with an agent…", self.pull_request.number).into()
+        self.request.placeholder.to_string().into()
+    }
+
+    // The picker hides its header when nothing matches, so the request is
+    // repeated there.
+    fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
+        Some(match &self.request.requested_by {
+            Some(requested_by) => format!(
+                "No agents match. {requested_by} asked for: {}",
+                self.request.title
+            )
+            .into(),
+            None => "No agents match".into(),
+        })
+    }
+
+    fn render_header(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Picker<Self>>,
+    ) -> Option<gpui::AnyElement> {
+        let requested_by = self.request.requested_by.as_ref()?;
+        Some(
+            div()
+                .debug_selector(|| "agent-thread-request".into())
+                .px_2()
+                .py_1()
+                .child(
+                    Label::new(format!("{requested_by}: {}", self.request.title))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .truncate(),
+                )
+                .into_any_element(),
+        )
     }
 
     fn update_matches(
@@ -229,8 +312,8 @@ impl PickerDelegate for ReviewWithAgentDelegate {
         };
         let action = ReviewPullRequestWithAgent {
             agent: agent.id.clone(),
-            title: format!("Review #{}", self.pull_request.number).into(),
-            prompt: self.pull_request.prompt(),
+            title: self.request.title.clone(),
+            prompt: self.request.prompt.clone(),
         };
         // Dispatched before the modal closes, while focus is still inside the
         // workspace that registers the handler.
@@ -269,6 +352,112 @@ impl PickerDelegate for ReviewWithAgentDelegate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::TestAppContext;
+    use std::{cell::RefCell, rc::Rc};
+
+    /// Holds the picker and records the threads it asks to start.
+    struct TestRoot {
+        modal: Entity<ReviewWithAgentModal>,
+        started: Rc<RefCell<Vec<Option<String>>>>,
+    }
+
+    impl Render for TestRoot {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let started = self.started.clone();
+            div()
+                .size_full()
+                .on_action(move |action: &ReviewPullRequestWithAgent, _, _| {
+                    started.borrow_mut().push(action.agent.clone());
+                })
+                .child(self.modal.clone())
+        }
+    }
+
+    #[gpui::test]
+    async fn picker_starts_the_chosen_agent_and_keeps_the_request_in_view(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let started = Rc::new(RefCell::new(Vec::new()));
+        let (root, cx) = cx.add_window_view({
+            let started = started.clone();
+            move |window, cx| {
+                let request = ThreadRequest {
+                    title: "Fix 3 issues in panel.rs".into(),
+                    prompt: "Fix them.".into(),
+                    placeholder: "Pick an agent…".into(),
+                    requested_by: Some("Codacy for Lathe".into()),
+                };
+                let agents = vec![
+                    AgentChoice {
+                        id: None,
+                        name: "Lathe Agent".into(),
+                        icon: None,
+                    },
+                    AgentChoice {
+                        id: Some("claude-acp".into()),
+                        name: "Claude Agent".into(),
+                        icon: None,
+                    },
+                ];
+                let modal =
+                    cx.new(|cx| ReviewWithAgentModal::with_agents(request, agents, window, cx));
+                TestRoot { modal, started }
+            }
+        });
+        let picker = root.read_with(cx, |root, cx| root.modal.read(cx).picker.clone());
+        cx.update(|window, cx| picker.focus_handle(cx).focus(window, cx));
+        cx.run_until_parked();
+
+        // The built-in agent is first.
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        assert_eq!(started.borrow().clone(), vec![None]);
+
+        // Filtering for an external agent keeps who asked, and for what, in
+        // view.
+        cx.update(|window, cx| {
+            picker.update(cx, |picker, cx| picker.set_query("claude", window, cx))
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("agent-thread-request").is_some(),
+            "the request stays visible while filtering"
+        );
+        // With no agent left, the picker drops its header, and the empty
+        // state says who asked instead.
+        cx.update(|window, cx| {
+            picker.update(cx, |picker, cx| {
+                picker.set_query("no such agent", window, cx)
+            })
+        });
+        cx.run_until_parked();
+        let empty = cx.update(|window, cx| {
+            picker.update(cx, |picker, cx| picker.delegate.no_matches_text(window, cx))
+        });
+        assert_eq!(
+            empty.as_deref(),
+            Some("No agents match. Codacy for Lathe asked for: Fix 3 issues in panel.rs")
+        );
+        cx.update(|window, cx| {
+            picker.update(cx, |picker, cx| picker.set_query("claude", window, cx))
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        assert_eq!(
+            started.borrow().clone(),
+            vec![None, Some("claude-acp".to_string())]
+        );
+
+        // Dismissing starts nothing.
+        cx.dispatch_action(menu::Cancel);
+        cx.run_until_parked();
+        assert_eq!(started.borrow().len(), 2);
+    }
 
     #[test]
     fn prompt_names_the_change_and_shortens_the_head() {

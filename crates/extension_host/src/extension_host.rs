@@ -32,8 +32,8 @@ use futures::{
     select_biased,
 };
 use gpui::{
-    App, AppContext as _, AsyncApp, Context, Entity, EntityId, EventEmitter, Global, Subscription,
-    Task, TaskExt, UpdateGlobal as _, WeakEntity, actions,
+    AnyWindowHandle, App, AppContext as _, AsyncApp, Context, Entity, EntityId, EventEmitter,
+    Global, Subscription, Task, TaskExt, UpdateGlobal as _, WeakEntity, actions,
 };
 use http_client::{AsyncBody, HttpClient, HttpClientWithUrl};
 use language::{
@@ -1364,12 +1364,14 @@ impl ExtensionStore {
     }
 
     /// Tells an extension where its UI appears. See
-    /// [`wasm_host::lathe::LatheSurfaceEvent`].
+    /// [`wasm_host::lathe::LatheSurfaceEvent`]. `window` is where a status
+    /// item was clicked.
     pub fn dispatch_lathe_surface_event(
         &self,
         extension_id: &str,
         event: wasm_host::lathe::LatheSurfaceEvent,
         buffer: Option<Arc<dyn wasm_host::lathe::LatheEditorDelegate>>,
+        window: Option<AnyWindowHandle>,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         let Some(extension) = self
@@ -1382,9 +1384,11 @@ impl ExtensionStore {
                 "extension {extension_id} is not installed or failed to load"
             )));
         };
-        cx.background_spawn(
-            async move { extension.dispatch_lathe_surface_event(event, buffer).await },
-        )
+        cx.background_spawn(async move {
+            extension
+                .dispatch_lathe_surface_event(event, buffer, window)
+                .await
+        })
     }
 
     /// Asks an extension for rows `start..start + count` of a virtual list.
@@ -1414,13 +1418,15 @@ impl ExtensionStore {
         })
     }
 
-    /// Delivers a click on an element of one of an extension's views.
+    /// Delivers a click on an element of one of an extension's views, made
+    /// in `window`.
     pub fn dispatch_lathe_view_event(
         &self,
         extension_id: &str,
         view_id: Arc<str>,
         element_id: Arc<str>,
         event: wasm_host::lathe_views::ViewEvent,
+        window: Option<AnyWindowHandle>,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         let Some(extension) = self
@@ -1435,17 +1441,19 @@ impl ExtensionStore {
         };
         cx.background_spawn(async move {
             extension
-                .dispatch_lathe_view_event(view_id, element_id, event)
+                .dispatch_lathe_view_event(view_id, element_id, event, window)
                 .await
         })
     }
 
-    /// Runs a command that an extension registered through the Lathe API.
+    /// Runs a command that an extension registered through the Lathe API,
+    /// run from `window`.
     pub fn run_lathe_command(
         &self,
         extension_id: &str,
         command_id: Arc<str>,
         editor: Option<Arc<dyn wasm_host::lathe::LatheEditorDelegate>>,
+        window: Option<AnyWindowHandle>,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         let Some(extension) = self
@@ -1458,7 +1466,11 @@ impl ExtensionStore {
                 "extension {extension_id} is not installed or failed to load"
             )));
         };
-        cx.background_spawn(async move { extension.run_lathe_command(command_id, editor).await })
+        cx.background_spawn(async move {
+            extension
+                .run_lathe_command(command_id, editor, window)
+                .await
+        })
     }
 
     /// Delivers a buffer event to every loaded extension that declared the
@@ -1734,6 +1746,57 @@ impl ExtensionStore {
         cx.background_spawn(async move {
             join_all(redeliveries).await;
         })
+    }
+
+    /// Tells every extension with a panel that the user switched Lathe
+    /// windows, so panels can redraw for that window's folders. Returns one
+    /// task per extension told, which finishes once its handler does. A
+    /// handler that runs longer than [`LATHE_EVENT_TIMEOUT`] is stopped and
+    /// its extension reloaded right away, without waiting for the others, and
+    /// counts toward pausing its events.
+    pub fn dispatch_lathe_window_changed(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Vec<(Arc<str>, Task<()>)> {
+        let executor = cx.background_executor().clone();
+        self.wasm_extensions
+            .iter()
+            .filter(|(manifest, extension)| {
+                extension.lathe_listens_for_windows
+                    && !extension.lathe_panels.is_empty()
+                    && extension.may_show_views()
+                    && !self.lathe_events_paused.contains(&manifest.id)
+            })
+            .map(|(manifest, extension)| (manifest.id.clone(), extension.clone()))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|(extension_id, extension)| {
+                let executor = executor.clone();
+                let task = cx.spawn({
+                    let extension_id = extension_id.clone();
+                    async move |this, cx| {
+                        let outcome = extension
+                            .dispatch_lathe_window_changed(LATHE_EVENT_TIMEOUT, &executor)
+                            .await;
+                        this.update(cx, |this, cx| {
+                            if outcome.is_none() {
+                                // A trapped instance can't be called again.
+                                extension.lathe_interrupt.interrupt();
+                                drop(this.reload(Some(extension_id.clone()), cx));
+                            }
+                            this.record_lathe_event_outcome(
+                                extension_id,
+                                "a window change",
+                                outcome,
+                                cx,
+                            );
+                        })
+                        .log_err();
+                    }
+                });
+                (extension_id, task)
+            })
+            .collect()
     }
 
     fn record_lathe_event_outcome(

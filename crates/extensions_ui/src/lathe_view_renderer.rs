@@ -20,9 +20,9 @@ use extension_host::wasm_host::lathe_views::{
     ViewEvent,
 };
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, IntoElement, ParentElement, Render,
-    SharedString, Styled, Subscription, Task, UniformListScrollHandle, Window, div, px,
-    uniform_list,
+    AnyElement, AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable, IntoElement,
+    ParentElement, Render, SharedString, Styled, Subscription, Task, UniformListScrollHandle,
+    Window, div, px, uniform_list,
 };
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
 use ui::{
@@ -73,22 +73,24 @@ struct VirtualListState {
     scroll: UniformListScrollHandle,
 }
 
-/// Where a view's events go. Production sends them to the extension; tests
-/// record them.
-pub type ViewEventSink = Arc<dyn Fn(Arc<str>, Arc<str>, Arc<str>, ViewEvent, &mut App)>;
+/// Where a view's events go, with the window they happened in. Production
+/// sends them to the extension; tests record them.
+pub type ViewEventSink =
+    Arc<dyn Fn(Arc<str>, Arc<str>, Arc<str>, ViewEvent, AnyWindowHandle, &mut App)>;
 
 fn send_to_extension(
     extension_id: Arc<str>,
     view_id: Arc<str>,
     element_id: Arc<str>,
     event: ViewEvent,
+    window: AnyWindowHandle,
     cx: &mut App,
 ) {
     let Some(store) = ExtensionStore::try_global(cx) else {
         return;
     };
     let task = store.update(cx, |store, cx| {
-        store.dispatch_lathe_view_event(&extension_id, view_id, element_id, event, cx)
+        store.dispatch_lathe_view_event(&extension_id, view_id, element_id, event, Some(window), cx)
     });
     cx.background_spawn(async move { task.await.log_err() })
         .detach();
@@ -122,8 +124,17 @@ pub struct ExtensionViewHost {
     markdown: HashMap<u32, Entity<Markdown>>,
     /// Set at the start of each render, for markdown nodes.
     markdown_style: Option<MarkdownStyle>,
+    /// The window this host draws in, sent with its events.
+    window: AnyWindowHandle,
     _views_subscription: Subscription,
     _release_subscription: Subscription,
+    /// Set for panels: while the window isn't active, keep showing the view
+    /// as it was when the window last was. A panel's view is shared by every
+    /// window, and extensions draw it for the active window's folders.
+    follows_active_window: bool,
+    /// What this host last showed while its window was active.
+    last_active_view: Option<LatheView>,
+    _activation_subscription: Option<Subscription>,
 }
 
 impl ExtensionViewHost {
@@ -151,7 +162,7 @@ impl ExtensionViewHost {
         view_id: Arc<str>,
         views: Entity<ExtensionViews>,
         sink: ViewEventSink,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let subscription = cx.observe(&views, |_, _, cx| cx.notify());
@@ -179,9 +190,22 @@ impl ExtensionViewHost {
             element_focus: HashMap::default(),
             markdown: HashMap::default(),
             markdown_style: None,
+            window: window.window_handle(),
             _views_subscription: subscription,
             _release_subscription: release_subscription,
+            follows_active_window: false,
+            last_active_view: None,
+            _activation_subscription: None,
         }
+    }
+
+    /// Shows the shared view only while the host's window is active, and
+    /// keeps the last one it showed otherwise. See `follows_active_window`.
+    pub fn follow_active_window(mut self, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        self.follows_active_window = true;
+        self._activation_subscription =
+            Some(cx.observe_window_activation(window, |_, _, cx| cx.notify()));
+        self
     }
 
     /// (extension id, view id) of the view this host shows.
@@ -373,6 +397,7 @@ impl ExtensionViewHost {
             self.view_id.clone(),
             element_id,
             event,
+            self.window,
             cx,
         );
     }
@@ -767,23 +792,58 @@ impl ExtensionViewHost {
         // rows get one extra indent step to make room for it; otherwise a
         // top-level row's arrow lands outside the row.
         let in_tree = *disclosure != Disclosure::None || *indent > 0;
+        let indent_levels = *indent as usize + usize::from(in_tree);
         let mut item = ListItem::new(element_id(&self.view_id, id))
             .spacing(ListItemSpacing::Sparse)
             .toggle_state(*selected)
             .disabled(*disabled)
-            .indent_level(*indent as usize + usize::from(in_tree))
+            .indent_level(indent_levels)
             .indent_step_size(TREE_INDENT_STEP)
             .start_slot::<Icon>(
                 icon.as_deref()
                     .and_then(icon_name)
                     .map(|icon| Icon::new(icon).size(IconSize::Small).color(Color::Muted)),
             )
-            .child(Label::new(label.to_string()))
-            .end_slot::<Label>(detail.as_ref().map(|detail| {
-                Label::new(detail.to_string())
-                    .size(LabelSize::Small)
-                    .color(Color::Muted)
-            }))
+            // The detail is laid out with the label rather than in
+            // `ListItem`'s end slot, which is the part that gets clipped when
+            // the row is too narrow. Here the label gives way, with an
+            // ellipsis, and the detail (often a count) always shows whole.
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .justify_between()
+                    // `ListItem` is full width and also shifted right by its
+                    // indent, so an indented row sticks out past its parent
+                    // by the indent. Keep the detail clear of that part.
+                    .pr(TREE_INDENT_STEP * indent_levels as f32)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(Label::new(label.to_string()).truncate()),
+                    )
+                    .children(detail.as_ref().map(|detail| {
+                        div()
+                            .debug_selector({
+                                let id = id.clone();
+                                move || format!("lathe-view-detail-{id}")
+                            })
+                            // The label's basis is zero, so it gives up all
+                            // its room before the detail shrinks; the detail
+                            // only shortens when it alone is wider than the row.
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(
+                                Label::new(detail.to_string())
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted)
+                                    .truncate(),
+                            )
+                    })),
+            )
             .on_click(cx.listener({
                 let id = id.clone();
                 move |this, _, _, cx| this.emit(id.clone(), ViewEvent::Clicked, cx)
@@ -905,7 +965,26 @@ impl Focusable for ExtensionViewHost {
 
 impl Render for ExtensionViewHost {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let view = self.current_view(cx);
+        // Right after the user switches to this window, the shared view is
+        // still drawn for the previous one until the extension redraws, so
+        // keep this window's own until then.
+        let keep_own = self.follows_active_window
+            && (!window.is_window_active()
+                || self
+                    .views
+                    .read(cx)
+                    .awaiting_window_redraw(&self.extension_id));
+        let view = if keep_own {
+            self.last_active_view
+                .clone()
+                .or_else(|| self.current_view(cx))
+        } else {
+            let view = self.current_view(cx);
+            if self.follows_active_window {
+                self.last_active_view = view.clone();
+            }
+            view
+        };
         if let Some(view) = &view {
             self.prepare(view, window, cx);
         }
@@ -1123,16 +1202,24 @@ mod tests {
             cx.notify();
         });
         let recorded = Recorded::default();
+        // Events say which window they happened in, so an extension acts there
+        // even if the user switches windows while it works.
+        let host_window = Arc::new(Mutex::new(None::<AnyWindowHandle>));
         let sink: ViewEventSink = {
             let recorded = recorded.clone();
-            Arc::new(move |extension_id, view_id, element_id, event, _cx| {
-                assert_eq!((&*extension_id, &*view_id), ("ext", "main"));
-                recorded.lock().push((element_id.to_string(), event));
-            })
+            let host_window = host_window.clone();
+            Arc::new(
+                move |extension_id, view_id, element_id, event, window, _cx| {
+                    assert_eq!((&*extension_id, &*view_id), ("ext", "main"));
+                    assert_eq!(Some(window), *host_window.lock());
+                    recorded.lock().push((element_id.to_string(), event));
+                },
+            )
         };
         let (host, cx) = cx.add_window_view({
             let views = views.clone();
             move |window, cx| {
+                *host_window.lock() = Some(window.window_handle());
                 ExtensionViewHost::with_sink("ext".into(), "main".into(), views, sink, window, cx)
             }
         });
@@ -1210,6 +1297,166 @@ mod tests {
         assert_eq!(
             short_row.size.width, long_row.size.width,
             "short rows stretch to the widest row, so highlights line up"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_detail_stays_whole_when_the_label_is_too_long(cx: &mut TestAppContext) {
+        init_test(cx);
+        let long = "psscriptanalyzer_psavoidusingwritehost_and_then_some_more_words".repeat(3);
+        let view = validate(vec![
+            Node {
+                kind: NodeKind::Column,
+                children: vec![1],
+            },
+            leaf(NodeKind::ListItem {
+                id: "rule".into(),
+                label: long.into(),
+                detail: Some("PSScriptAnalyzer · Best Practice · 36".into()),
+                icon: None,
+                tooltip: None,
+                selected: false,
+                disabled: false,
+                indent: 0,
+                disclosure: Disclosure::Collapsed,
+                menu: Vec::new(),
+            }),
+        ])
+        .expect("valid view");
+        let (_host, _views, _recorded, cx) = open(view, cx);
+        cx.simulate_resize(gpui::size(px(420.), px(300.)));
+        cx.run_until_parked();
+        let row = cx
+            .debug_bounds("lathe-view-element-rule")
+            .expect("rule row");
+        let detail = cx
+            .debug_bounds("lathe-view-detail-rule")
+            .expect("detail label");
+        assert!(
+            row.size.width <= px(420.),
+            "the row fits the panel ({:?})",
+            row.size.width
+        );
+        assert!(
+            detail.right() <= row.right() + px(0.5),
+            "the detail ends inside the row: detail {:?}, row {:?}",
+            detail,
+            row
+        );
+        assert!(
+            detail.size.width > px(150.),
+            "the detail keeps its full width ({:?}); the label is what shrinks",
+            detail.size.width
+        );
+    }
+
+    #[gpui::test]
+    async fn test_panel_keeps_its_view_until_the_extension_redraws_for_its_window(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let row = |id: &str| {
+            validate(vec![
+                Node {
+                    kind: NodeKind::Column,
+                    children: vec![1],
+                },
+                leaf(NodeKind::ListItem {
+                    id: id.into(),
+                    label: id.into(),
+                    detail: None,
+                    icon: None,
+                    tooltip: None,
+                    selected: false,
+                    disabled: false,
+                    indent: 0,
+                    disclosure: Disclosure::None,
+                    menu: Vec::new(),
+                }),
+            ])
+            .expect("valid view")
+        };
+        let views = cx.new(|_| ExtensionViews::default());
+        views.update(cx, |views, cx| {
+            views.set_view("ext".into(), "main".into(), row("this-window"));
+            cx.notify();
+        });
+        let (_host, cx) = cx.add_window_view({
+            let views = views.clone();
+            move |window, cx| {
+                ExtensionViewHost::with_sink(
+                    "ext".into(),
+                    "main".into(),
+                    views,
+                    Arc::new(|_, _, _, _, _, _| {}),
+                    window,
+                    cx,
+                )
+                .follow_active_window(window, cx)
+            }
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| window.is_window_active()));
+        assert!(cx.debug_bounds("lathe-view-element-this-window").is_some());
+
+        // The user switched here, and the shared view still shows the window
+        // they left while the extension's handler runs.
+        views.update(cx, |views, cx| {
+            views.start_window_redraw("ext".into());
+            views.set_view("ext".into(), "main".into(), row("other-window"));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("lathe-view-element-this-window").is_some());
+        assert!(cx.debug_bounds("lathe-view-element-other-window").is_none());
+
+        // Once the handler is done, what it drew is this window's.
+        views.update(cx, |views, cx| {
+            views.set_view("ext".into(), "main".into(), row("redrawn"));
+            views.finish_window_redraw(&Arc::from("ext"));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("lathe-view-element-redrawn").is_some());
+    }
+
+    #[gpui::test]
+    async fn test_detail_wider_than_the_row_shortens_inside_it(cx: &mut TestAppContext) {
+        init_test(cx);
+        let view = validate(vec![
+            Node {
+                kind: NodeKind::Column,
+                children: vec![1],
+            },
+            leaf(NodeKind::ListItem {
+                id: "rule".into(),
+                label: "rule".into(),
+                detail: Some("PSScriptAnalyzer · Best Practice · ".repeat(8).into()),
+                icon: None,
+                tooltip: None,
+                selected: false,
+                disabled: false,
+                indent: 0,
+                disclosure: Disclosure::Collapsed,
+                menu: Vec::new(),
+            }),
+        ])
+        .expect("valid view");
+        let (_host, _views, _recorded, cx) = open(view, cx);
+        cx.simulate_resize(gpui::size(px(420.), px(300.)));
+        cx.run_until_parked();
+        let row = cx
+            .debug_bounds("lathe-view-element-rule")
+            .expect("rule row");
+        let detail = cx
+            .debug_bounds("lathe-view-detail-rule")
+            .expect("detail label");
+        assert!(
+            detail.right() <= row.right() + px(0.5),
+            "the detail ends inside the row: detail {:?}, row {:?}",
+            detail,
+            row
         );
     }
 
@@ -1501,7 +1748,7 @@ mod node_tests {
         let recorded = Recorded::default();
         let sink: ViewEventSink = {
             let recorded = recorded.clone();
-            Arc::new(move |_, _, element_id, event, _| {
+            Arc::new(move |_, _, element_id, event, _, _| {
                 recorded.lock().push((element_id.to_string(), event))
             })
         };
@@ -1626,7 +1873,7 @@ mod node_tests {
             std::mem::take(&mut *surfaces.lock()),
             vec![LatheSurfaceEvent::ViewShown("main".into())]
         );
-        let sink: ViewEventSink = Arc::new(|_, _, _, _, _| {});
+        let sink: ViewEventSink = Arc::new(|_, _, _, _, _, _| {});
         let new_host = |cx: &mut VisualTestContext| {
             cx.update(|window, cx| {
                 let views = views.clone();
@@ -1747,7 +1994,7 @@ mod virtual_list_tests {
         let recorded = Arc::new(Mutex::new(Vec::new()));
         let sink: ViewEventSink = {
             let recorded = recorded.clone();
-            Arc::new(move |_, _, element_id, event, _| {
+            Arc::new(move |_, _, element_id, event, _, _| {
                 recorded.lock().push((element_id.to_string(), event))
             })
         };
@@ -1845,7 +2092,7 @@ mod virtual_list_tests {
                 Task::ready(Err(anyhow::anyhow!("extension trapped")))
             })
         };
-        let sink: ViewEventSink = Arc::new(|_, _, _, _, _| {});
+        let sink: ViewEventSink = Arc::new(|_, _, _, _, _, _| {});
         let (_host, cx) = cx.add_window_view({
             let views = views.clone();
             move |window, cx| {

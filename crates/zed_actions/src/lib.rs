@@ -686,6 +686,23 @@ pub mod agent {
         pub prompt: String,
     }
 
+    /// Asks which agent should handle a task, then opens a new agent thread
+    /// with that agent that starts with `prompt`. Used by extensions, which
+    /// can't see the available agents themselves.
+    #[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
+    #[action(namespace = agent)]
+    #[serde(deny_unknown_fields)]
+    pub struct StartThreadWithChosenAgent {
+        /// The thread's title.
+        pub title: SharedString,
+        /// The first message of the thread.
+        pub prompt: String,
+        /// Who asked for the thread, such as an extension's name. The picker
+        /// shows it with the title above the agents, where filtering doesn't
+        /// hide it.
+        pub requested_by: SharedString,
+    }
+
     /// A single merge conflict region extracted from a file.
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
     pub struct ConflictContent {

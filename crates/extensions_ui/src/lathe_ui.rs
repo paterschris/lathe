@@ -41,7 +41,9 @@ pub fn init(cx: &mut App) {
     cx.set_global(GlobalExtensionStatusTexts(status_texts.clone()));
 
     let views = cx.new(|_| ExtensionViews {
-        surface_sink: Some(Arc::new(send_surface_event)),
+        surface_sink: Some(Arc::new(|extension_id, event, cx| {
+            send_surface_event(extension_id, event, None, cx)
+        })),
         ..ExtensionViews::default()
     });
     cx.set_global(GlobalExtensionViews(views.clone()));
@@ -97,6 +99,50 @@ pub fn init(cx: &mut App) {
     let edited_by_extensions = ExtensionEditedBuffers::default();
     crate::lathe_preview::init(edited_by_extensions.clone(), cx);
     crate::lathe_panels::init(cx);
+    // Panels are shared by every window and drawn for the active one's
+    // folders, so extensions redraw them when the user switches windows.
+    cx.observe_new(|_: &mut Workspace, window, cx| {
+        let Some(window) = window else {
+            return;
+        };
+        cx.observe_window_activation(window, |_, window, cx| {
+            if !window.is_window_active() {
+                return;
+            }
+            let Some(store) = ExtensionStore::try_global(cx) else {
+                return;
+            };
+            let deliveries = store.update(cx, |store, cx| store.dispatch_lathe_window_changed(cx));
+            let Some(views) = cx
+                .try_global::<GlobalExtensionViews>()
+                .map(|views| views.0.clone())
+            else {
+                for (_, delivery) in deliveries {
+                    delivery.detach();
+                }
+                return;
+            };
+            for (extension_id, delivery) in deliveries {
+                views.update(cx, |views, cx| {
+                    views.start_window_redraw(extension_id.clone());
+                    cx.notify();
+                });
+                cx.spawn({
+                    let views = views.clone();
+                    async move |_, cx| {
+                        delivery.await;
+                        views.update(cx, |views, cx| {
+                            views.finish_window_redraw(&extension_id);
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
+        })
+        .detach();
+    })
+    .detach();
     let edited_by_extensions_for_catch_up = edited_by_extensions.clone();
     let edited_by_extensions_for_tabs = edited_by_extensions.clone();
     let open_tabs = crate::lathe_tabs::init(
@@ -322,6 +368,9 @@ fn capability_description(capability: LatheCapability) -> &'static str {
         LatheCapability::DiagnosticsRead => {
             "read the errors and warnings language servers report in your projects"
         }
+        LatheCapability::AgentThreads => {
+            "start agent threads with prompts it writes, after you pick which agent to use"
+        }
     }
 }
 
@@ -454,10 +503,11 @@ fn render_status_entry(extension_id: &Arc<str>, entry: &StatusEntry) -> AnyEleme
                 .tooltip(Tooltip::text(tooltip))
                 .on_click({
                     let extension_id = extension_id.clone();
-                    move |_, _, cx| {
+                    move |_, window, cx| {
                         send_surface_event(
                             extension_id.clone(),
                             LatheSurfaceEvent::StatusItemClicked,
+                            Some(window.window_handle()),
                             cx,
                         )
                     }
@@ -475,12 +525,17 @@ fn render_status_entry(extension_id: &Arc<str>, entry: &StatusEntry) -> AnyEleme
 }
 
 /// Sends a surface event to an extension, logging failures.
-fn send_surface_event(extension_id: Arc<str>, event: LatheSurfaceEvent, cx: &mut App) {
+fn send_surface_event(
+    extension_id: Arc<str>,
+    event: LatheSurfaceEvent,
+    window: Option<gpui::AnyWindowHandle>,
+    cx: &mut App,
+) {
     let Some(store) = ExtensionStore::try_global(cx) else {
         return;
     };
     let task = store.update(cx, |store, cx| {
-        store.dispatch_lathe_surface_event(&extension_id, event, None, cx)
+        store.dispatch_lathe_surface_event(&extension_id, event, None, window, cx)
     });
     cx.background_spawn(async move { task.await.log_err() })
         .detach();
@@ -519,6 +574,9 @@ pub struct ExtensionViews {
     /// How many surfaces show each view.
     shown: HashMap<(Arc<str>, Arc<str>), usize>,
     surface_sink: Option<SurfaceEventSink>,
+    /// Extensions told about a window switch whose handler hasn't finished,
+    /// counted in case switches overlap.
+    window_redraws: HashMap<Arc<str>, usize>,
 }
 
 impl ExtensionViews {
@@ -559,6 +617,29 @@ impl ExtensionViews {
                 sink(extension_id, LatheSurfaceEvent::ViewHidden(view_id), cx);
             }
         }
+    }
+
+    /// Records that `extension_id` is redrawing its panels for a newly
+    /// active window. Callers notify.
+    pub(crate) fn start_window_redraw(&mut self, extension_id: Arc<str>) {
+        *self.window_redraws.entry(extension_id).or_default() += 1;
+    }
+
+    /// Records that one of `extension_id`'s window switch handlers finished.
+    /// Callers notify.
+    pub(crate) fn finish_window_redraw(&mut self, extension_id: &Arc<str>) {
+        if let Some(count) = self.window_redraws.get_mut(extension_id) {
+            *count -= 1;
+            if *count == 0 {
+                self.window_redraws.remove(extension_id);
+            }
+        }
+    }
+
+    /// Whether `extension_id`'s panels may still be drawn for the previously
+    /// active window.
+    pub(crate) fn awaiting_window_redraw(&self, extension_id: &str) -> bool {
+        self.window_redraws.contains_key(extension_id)
     }
 
     /// Stores or replaces a view. Callers notify.
@@ -723,6 +804,56 @@ impl LatheUiDelegate for LatheUi {
             }
             cx.notify();
         });
+    }
+
+    fn window_folders(&self, cx: &mut AsyncApp) -> Vec<String> {
+        cx.update(|cx| {
+            let Some((_, workspace)) = active_workspace(cx) else {
+                return Vec::new();
+            };
+            let project = workspace.read(cx).project().read(cx);
+            if !project.is_local() {
+                return Vec::new();
+            }
+            project
+                .visible_worktrees(cx)
+                .map(|worktree| worktree.read(cx).abs_path().to_string_lossy().into_owned())
+                .collect()
+        })
+    }
+
+    fn start_agent_thread(
+        &self,
+        extension_name: Arc<str>,
+        title: String,
+        prompt: String,
+        window: Option<gpui::AnyWindowHandle>,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
+        cx.update(|cx| {
+            // The window the user acted in, not whichever is active now: the
+            // user may have switched windows while the extension worked.
+            let window = match window {
+                Some(window) => window
+                    .downcast::<MultiWorkspace>()
+                    .context("the window the request came from has no workspace")?,
+                None => {
+                    active_workspace(cx)
+                        .context("no open window to start the agent thread in")?
+                        .0
+                }
+            };
+            let action = zed_actions::agent::StartThreadWithChosenAgent {
+                requested_by: extension_name.to_string().into(),
+                title: title.into(),
+                prompt,
+            };
+            window
+                .update(cx, |_, window, cx| {
+                    window.dispatch_action(Box::new(action), cx);
+                })
+                .context("the window closed")
+        })
     }
 
     fn execute_language_server_command(

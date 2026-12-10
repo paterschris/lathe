@@ -128,6 +128,12 @@ impl zed::Extension for TestLatheExtensionV2 {
         .expect("registering decorate");
 
         lathe_extension_api::on_file_event(|event, file| {
+            // A file event isn't something the user did, so this must fail.
+            let agent_from_event =
+                match lathe_extension_api::start_agent_thread("From an event", "Do something.") {
+                    Ok(()) => "allowed",
+                    Err(_) => "refused",
+                };
             let mut view = ViewBuilder::column();
             view.text(
                 &format!(
@@ -135,6 +141,10 @@ impl zed::Extension for TestLatheExtensionV2 {
                     file.path.as_deref().unwrap_or("-"),
                     lathe_extension_api::active_buffer()?.is_some()
                 ),
+                TextStyle::Body,
+            )
+            .text(
+                &format!("agent_from_event={agent_from_event}"),
                 TextStyle::Body,
             );
             lathe_extension_api::update_view("file-events", &view.build())
@@ -181,6 +191,23 @@ impl zed::Extension for TestLatheExtensionV2 {
         })
         .expect("registering listen-late");
 
+        lathe_extension_api::on_window_changed(|| {
+            let folders = lathe_extension_api::window_folders()?;
+            let mut view = ViewBuilder::column();
+            view.text(&folders.join(", "), TextStyle::Body);
+            lathe_extension_api::update_view("window", &view.build())
+        });
+
+        lathe_extension_api::register_command("ask-agent", "Ask Agent", || {
+            lathe_extension_api::start_agent_thread("Fix the TODOs", "Find and fix every TODO.")
+        })
+        .expect("registering ask-agent");
+
+        lathe_extension_api::register_command("ask-agent-badly", "Ask Agent Badly", || {
+            lathe_extension_api::start_agent_thread("", "No title")
+        })
+        .expect("registering ask-agent-badly");
+
         lathe_extension_api::register_command("command-own-server", "Command Own Server", || {
             let accepted = lathe_extension_api::execute_language_server_command(
                 "test-lathe-server",
@@ -194,10 +221,18 @@ impl zed::Extension for TestLatheExtensionV2 {
         })
         .expect("registering command-own-server");
 
-        lathe_extension_api::register_command("command-other-server", "Command Other Server", || {
-            lathe_extension_api::execute_language_server_command("rust-analyzer", "test.run", "")
+        lathe_extension_api::register_command(
+            "command-other-server",
+            "Command Other Server",
+            || {
+                lathe_extension_api::execute_language_server_command(
+                    "rust-analyzer",
+                    "test.run",
+                    "",
+                )
                 .map(|_| ())
-        })
+            },
+        )
         .expect("registering command-other-server");
 
         lathe_extension_api::on_provide_rows(|view_id, list_id, start, count| {

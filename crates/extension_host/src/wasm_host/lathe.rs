@@ -75,6 +75,17 @@ pub mod v0_2_0 {
             world: "lathe:extension/optional-exports@0.2.0",
         });
     }
+
+    /// `window-handler`, looked up on its own for the same reason.
+    pub mod window_exports {
+        wasmtime::component::bindgen!({
+            exports: {
+                default: async,
+            },
+            path: "../lathe_extension_api/wit/since_v0.2.0",
+            world: "lathe:extension/window-exports@0.2.0",
+        });
+    }
 }
 
 /// The Lathe exports of a loaded extension, by the API version it was built with.
@@ -117,6 +128,8 @@ pub enum LatheCapability {
     UiDecorations,
     /// Read the diagnostics language servers report (API 0.2).
     DiagnosticsRead,
+    /// Start agent threads, after the user picks the agent (API 0.2).
+    AgentThreads,
 }
 
 impl LatheCapability {
@@ -133,6 +146,7 @@ impl LatheCapability {
             "ui:views" => Ok(Self::UiViews),
             "ui:decorations" => Ok(Self::UiDecorations),
             "diagnostics:read" => Ok(Self::DiagnosticsRead),
+            "agent:threads" => Ok(Self::AgentThreads),
             other => bail!("unknown Lathe capability {other:?}"),
         }
     }
@@ -150,6 +164,7 @@ impl LatheCapability {
             Self::UiViews => "ui:views",
             Self::UiDecorations => "ui:decorations",
             Self::DiagnosticsRead => "diagnostics:read",
+            Self::AgentThreads => "agent:threads",
         }
     }
 
@@ -167,6 +182,7 @@ impl LatheCapability {
             Self::UiViews => "Shows views",
             Self::UiDecorations => "Highlights text",
             Self::DiagnosticsRead => "Reads problems",
+            Self::AgentThreads => "Starts agent threads",
         }
     }
 
@@ -341,6 +357,24 @@ pub trait LatheUiDelegate: Send + Sync + 'static {
         items: Vec<PickItem>,
         cx: &mut AsyncApp,
     ) -> Result<futures::channel::oneshot::Receiver<Option<String>>>;
+    /// The folders open in the window the user is working in, as absolute
+    /// paths.
+    fn window_folders(&self, _cx: &mut AsyncApp) -> Vec<String> {
+        Vec::new()
+    }
+    /// Opens the agent picker in `window`, the window the user action came
+    /// from, or the active window when that isn't known; picking an agent
+    /// starts a thread with it that begins with `prompt`.
+    fn start_agent_thread(
+        &self,
+        _extension_name: Arc<str>,
+        _title: String,
+        _prompt: String,
+        _window: Option<gpui::AnyWindowHandle>,
+        _cx: &mut AsyncApp,
+    ) -> Result<()> {
+        bail!("agent threads are not available here")
+    }
     /// Sends `workspace/executeCommand` to every running instance of the
     /// named language server that `extension_id` started, and resolves to
     /// how many accepted it.
@@ -651,6 +685,8 @@ pub(super) async fn instantiate(
         store.data_mut().lathe.bindings = Some(load_bindings(store, &instance, lathe_api_version)?);
         store.data_mut().lathe.diagnostics_handler =
             load_optional_exports(store, &instance, lathe_api_version);
+        store.data_mut().lathe.window_handler =
+            load_window_exports(store, &instance, lathe_api_version);
         super::wit::Extension::V0_8_0(extension)
     } else if *zed_api_version >= since_v0_6_0::MIN_VERSION {
         let instance = linker_v0_6_0(executor)
@@ -663,6 +699,8 @@ pub(super) async fn instantiate(
         store.data_mut().lathe.bindings = Some(load_bindings(store, &instance, lathe_api_version)?);
         store.data_mut().lathe.diagnostics_handler =
             load_optional_exports(store, &instance, lathe_api_version);
+        store.data_mut().lathe.window_handler =
+            load_window_exports(store, &instance, lathe_api_version);
         super::wit::Extension::V0_6_0(extension)
     } else {
         bail!(
@@ -710,6 +748,41 @@ fn load_optional_exports(
 
 const DIAGNOSTICS_HANDLER_EXPORT: &str = "lathe:extension/diagnostics-handler@0.2.0";
 
+/// Loads `window-handler`, which extensions built before 0.2.0-alpha.3
+/// don't have.
+fn load_window_exports(
+    store: &mut Store<WasmState>,
+    instance: &wasmtime::component::Instance,
+    lathe_api_version: &Version,
+) -> Option<v0_2_0::window_exports::WindowExports> {
+    if lathe_api_version.minor < API_VERSION_V0_2.minor {
+        return None;
+    }
+    instance.get_export_index(&mut *store, None, WINDOW_HANDLER_EXPORT)?;
+    v0_2_0::window_exports::WindowExports::new(&mut *store, instance)
+        .map_err(anyhow::Error::from)
+        .context("binding window-handler")
+        .log_err()
+}
+
+const WINDOW_HANDLER_EXPORT: &str = "lathe:extension/window-handler@0.2.0";
+
+/// Tells the extension the user switched Lathe windows. Does nothing for
+/// extensions that don't implement `window-handler`.
+pub(super) async fn dispatch_window_changed(store: &mut Store<WasmState>) -> Result<()> {
+    let Some(handler) = store.data_mut().lathe.window_handler.take() else {
+        return Ok(());
+    };
+    let result = handler
+        .lathe_extension0_2_0_window_handler()
+        .call_on_window_changed(&mut *store)
+        .await;
+    store.data_mut().lathe.window_handler = Some(handler);
+    result
+        .map_err(anyhow::Error::from)?
+        .map_err(|error| anyhow!(error))
+}
+
 /// The 0.2 world includes every 0.1 import, so one linker serves extensions
 /// built against either version; a 0.1 extension simply doesn't import the
 /// 0.2 interfaces.
@@ -743,6 +816,8 @@ pub struct LatheState {
     pub(super) bindings: Option<LatheBindings>,
     /// Set when a 0.2 extension implements `diagnostics-handler`.
     pub(super) diagnostics_handler: Option<v0_2_0::optional::OptionalExports>,
+    /// Set when a 0.2 extension implements `window-handler`.
+    pub(super) window_handler: Option<v0_2_0::window_exports::WindowExports>,
     /// Whether the extension called `listen-for-changes` while it initialized.
     /// Every extension built with `lathe_extension_api` exports the handler,
     /// so the export alone doesn't say it wants the calls.
@@ -761,6 +836,9 @@ pub struct LatheState {
     /// Prompts are only allowed while a command runs, so an event can never
     /// open a dialog on its own.
     pub(super) running_command: bool,
+    /// The window the user action being handled came from. Extensions may
+    /// take a while to act, and the user may switch windows meanwhile.
+    pub(super) action_window: Option<gpui::AnyWindowHandle>,
 }
 
 impl LatheState {
@@ -917,6 +995,7 @@ pub(super) async fn run_command(
     store: &mut Store<WasmState>,
     command_id: &str,
     editor: Option<Arc<dyn LatheEditorDelegate>>,
+    window: Option<gpui::AnyWindowHandle>,
 ) -> Result<()> {
     let bindings = store
         .data_mut()
@@ -926,6 +1005,7 @@ pub(super) async fn run_command(
         .ok_or_else(|| anyhow!("extension does not use the Lathe API"))?;
     store.data_mut().lathe.editor = editor;
     store.data_mut().lathe.running_command = true;
+    store.data_mut().lathe.action_window = window;
     let result = match &bindings {
         LatheBindings::V0_1(bindings) => {
             bindings
@@ -941,6 +1021,7 @@ pub(super) async fn run_command(
         }
     };
     store.data_mut().lathe.running_command = false;
+    store.data_mut().lathe.action_window = None;
     store.data_mut().lathe.editor = None;
     store.data_mut().lathe.bindings = Some(bindings);
     result
@@ -1018,6 +1099,7 @@ pub(super) async fn dispatch_view_event(
     view_id: &str,
     element_id: &str,
     event: super::lathe_views::ViewEvent,
+    window: Option<gpui::AnyWindowHandle>,
 ) -> Result<()> {
     let bindings = store
         .data_mut()
@@ -1030,11 +1112,13 @@ pub(super) async fn dispatch_view_event(
         bail!("views need an extension built with lathe_extension_api 0.2");
     };
     store.data_mut().lathe.running_command = true;
+    store.data_mut().lathe.action_window = window;
     let result = v0_2
         .lathe_extension0_2_0_view_handler()
         .call_on_view_event(&mut *store, view_id, element_id, &to_wit_view_event(event))
         .await;
     store.data_mut().lathe.running_command = false;
+    store.data_mut().lathe.action_window = None;
     store.data_mut().lathe.bindings = Some(bindings);
     result
         .map_err(anyhow::Error::from)?
@@ -1091,6 +1175,7 @@ pub(super) async fn dispatch_surface_event(
     store: &mut Store<WasmState>,
     event: LatheSurfaceEvent,
     buffer: Option<Arc<dyn LatheEditorDelegate>>,
+    window: Option<gpui::AnyWindowHandle>,
 ) -> Result<()> {
     let bindings = store
         .data_mut()
@@ -1106,6 +1191,7 @@ pub(super) async fn dispatch_surface_event(
         store.data_mut().lathe.view_ids.remove(view_id);
     }
     store.data_mut().lathe.running_command = event.is_user_action();
+    store.data_mut().lathe.action_window = window.filter(|_| event.is_user_action());
     store.data_mut().lathe.editor = buffer;
     let result = v0_2
         .lathe_extension0_2_0_view_handler()
@@ -1113,6 +1199,7 @@ pub(super) async fn dispatch_surface_event(
         .await;
     store.data_mut().lathe.editor = None;
     store.data_mut().lathe.running_command = false;
+    store.data_mut().lathe.action_window = None;
     store.data_mut().lathe.bindings = Some(bindings);
     result
         .map_err(anyhow::Error::from)?
@@ -1167,6 +1254,62 @@ fn to_wit_file_diagnostics(
                 code_url: diagnostic.code_url,
             })
             .collect(),
+    }
+}
+
+/// Longest agent thread title, in characters.
+pub const MAX_AGENT_THREAD_TITLE_CHARS: usize = 100;
+/// Longest first message for an agent thread, in characters.
+pub const MAX_AGENT_THREAD_PROMPT_CHARS: usize = 100_000;
+
+pub(super) fn validate_agent_thread(title: &str, prompt: &str) -> Result<()> {
+    if title.trim().is_empty() {
+        bail!("an agent thread needs a title");
+    }
+    if prompt.trim().is_empty() {
+        bail!("an agent thread needs a prompt");
+    }
+    if title.chars().count() > MAX_AGENT_THREAD_TITLE_CHARS {
+        bail!("agent thread titles are at most {MAX_AGENT_THREAD_TITLE_CHARS} characters");
+    }
+    if prompt.chars().count() > MAX_AGENT_THREAD_PROMPT_CHARS {
+        bail!("agent thread prompts are at most {MAX_AGENT_THREAD_PROMPT_CHARS} characters");
+    }
+    Ok(())
+}
+
+impl v0_2_0::lathe::extension0_2_0::agents::Host for WasmState {
+    async fn start_thread(
+        &mut self,
+        title: String,
+        prompt: String,
+    ) -> wasmtime::Result<Result<(), String>> {
+        if let Err(error) = self.lathe.require(LatheCapability::AgentThreads) {
+            return Ok(Err(error.to_string()));
+        }
+        // Like opening files: an extension can only ask while handling a
+        // click or command, so a thread never starts on its own.
+        if !self.lathe.running_command {
+            return Ok(Err(
+                "agent threads can only be started while handling something the user did: \
+                 a command, a view event or a status item click"
+                    .into(),
+            ));
+        }
+        if let Err(error) = validate_agent_thread(&title, &prompt) {
+            return Ok(Err(error.to_string()));
+        }
+        let Some(ui) = self.host.lathe_ui() else {
+            return Ok(Err("agent threads are not available here".to_string()));
+        };
+        let extension_name: Arc<str> = self.manifest.name.as_str().into();
+        let window = self.lathe.action_window;
+        let result = self
+            .on_main_thread(async move |cx| {
+                ui.start_agent_thread(extension_name, title, prompt, window, cx)
+            })
+            .await;
+        Ok(result.map_err(|error| format!("{error:#}")))
     }
 }
 
@@ -1496,6 +1639,19 @@ impl v0_2_0::lathe::extension0_2_0::views::Host for WasmState {
 }
 
 impl v0_2_0::lathe::extension0_2_0::surfaces::Host for WasmState {
+    async fn window_folders(&mut self) -> wasmtime::Result<Result<Vec<String>, String>> {
+        if let Err(error) = self.lathe.require(LatheCapability::UiViews) {
+            return Ok(Err(error.to_string()));
+        }
+        let Some(ui) = self.host.lathe_ui() else {
+            return Ok(Ok(Vec::new()));
+        };
+        let folders = self
+            .on_main_thread(async move |cx| ui.window_folders(cx))
+            .await;
+        Ok(Ok(folders))
+    }
+
     async fn register_panel(
         &mut self,
         spec: v0_2_0::lathe::extension0_2_0::surfaces::PanelSpec,
@@ -2030,6 +2186,19 @@ mod tests {
         assert_eq!(truncate_chars("héllo", 10), "héllo");
         assert_eq!(truncate_chars("héllo", 2), "hé…");
         assert_eq!(truncate_chars("", 0), "");
+    }
+
+    #[test]
+    fn test_validate_agent_thread() {
+        assert!(validate_agent_thread("Fix it", "Please fix it").is_ok());
+        assert!(validate_agent_thread(" ", "Please fix it").is_err());
+        assert!(validate_agent_thread("Fix it", "\n").is_err());
+        let long_title = "x".repeat(MAX_AGENT_THREAD_TITLE_CHARS + 1);
+        assert!(validate_agent_thread(&long_title, "Please fix it").is_err());
+        let long_prompt = "é".repeat(MAX_AGENT_THREAD_PROMPT_CHARS + 1);
+        assert!(validate_agent_thread("Fix it", &long_prompt).is_err());
+        let longest_prompt = "é".repeat(MAX_AGENT_THREAD_PROMPT_CHARS);
+        assert!(validate_agent_thread("Fix it", &longest_prompt).is_ok());
     }
 
     #[test]

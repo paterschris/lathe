@@ -33,6 +33,7 @@ type SurfaceEventHandler = Rc<dyn Fn(&SurfaceEvent) -> Result<()>>;
 type FileEventHandler = Rc<dyn Fn(FileEvent, &FileRef) -> Result<()>>;
 type RowsHandler = Rc<dyn Fn(&str, &str, u32, u32) -> Result<Vec<ListItemNode>>>;
 type DiagnosticsHandler = Rc<dyn Fn(&[String]) -> Result<()>>;
+type WindowHandler = Rc<dyn Fn() -> Result<()>>;
 
 /// Tells Lathe which version of this API the extension was built against.
 #[cfg(target_arch = "wasm32")]
@@ -48,6 +49,7 @@ thread_local! {
     static ROWS_HANDLER: RefCell<Option<RowsHandler>> = const { RefCell::new(None) };
     static FILE_EVENT_HANDLER: RefCell<Option<FileEventHandler>> = const { RefCell::new(None) };
     static DIAGNOSTICS_HANDLER: RefCell<Option<DiagnosticsHandler>> = const { RefCell::new(None) };
+    static WINDOW_HANDLER: RefCell<Option<WindowHandler>> = const { RefCell::new(None) };
 }
 
 pub use wit::lathe::extension0_2_0::diagnostics::{Diagnostic, FileDiagnostics, Severity};
@@ -76,6 +78,32 @@ pub fn execute_language_server_command(
     arguments_json: &str,
 ) -> Result<u32> {
     wit::lathe::extension0_2_0::language_servers::execute_command(server, command, arguments_json)
+}
+
+/// The folders open in the Lathe window the user is working in, as absolute
+/// paths. A panel is shared by every window, so draw folder-specific content
+/// for these, and redraw from [`on_window_changed`]. A window that isn't
+/// active keeps showing what the panel last drew while it was. Needs
+/// `ui:views`.
+pub fn window_folders() -> Result<Vec<String>> {
+    wit::lathe::extension0_2_0::surfaces::window_folders()
+}
+
+/// Sets the handler that runs when the user switches to another Lathe
+/// window. Sent to extensions that registered a panel. A later call replaces
+/// it.
+pub fn on_window_changed(handler: impl Fn() -> Result<()> + 'static) {
+    WINDOW_HANDLER.with(|slot| *slot.borrow_mut() = Some(Rc::new(handler)));
+}
+
+/// Asks the user which agent to use, then opens a new agent thread with it
+/// that starts with `prompt`. The picker shows your extension's name and
+/// `title`; nothing starts if the user dismisses it. Only works while
+/// handling something the user did: a command, a view event or a status item
+/// click. Titles are up to 100 characters and prompts up to 100,000. Needs
+/// `agent:threads`.
+pub fn start_agent_thread(title: &str, prompt: &str) -> Result<()> {
+    wit::lathe::extension0_2_0::agents::start_thread(title, prompt)
 }
 
 /// Sets the handler that runs when diagnostics change, with the names of the
@@ -673,6 +701,16 @@ impl wit::exports::lathe::extension0_2_0::view_handler::Guest for Component {
     fn on_surface_event(event: SurfaceEvent) -> Result<()> {
         match SURFACE_EVENT_HANDLER.with(|slot| slot.borrow().clone()) {
             Some(handler) => handler(&event),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl wit::exports::lathe::extension0_2_0::window_handler::Guest for Component {
+    fn on_window_changed() -> Result<()> {
+        match WINDOW_HANDLER.with(|slot| slot.borrow().clone()) {
+            Some(handler) => handler(),
             None => Ok(()),
         }
     }
