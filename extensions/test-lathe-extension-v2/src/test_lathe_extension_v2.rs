@@ -143,7 +143,10 @@ impl zed::Extension for TestLatheExtensionV2 {
                 ),
                 TextStyle::Body,
             )
-            .text(&format!("agent_from_event={agent_from_event}"), TextStyle::Body);
+            .text(
+                &format!("agent_from_event={agent_from_event}"),
+                TextStyle::Body,
+            );
             lathe_extension_api::update_view("file-events", &view.build())
         });
 
@@ -188,6 +191,13 @@ impl zed::Extension for TestLatheExtensionV2 {
         })
         .expect("registering listen-late");
 
+        lathe_extension_api::on_window_changed(|| {
+            let folders = lathe_extension_api::window_folders()?;
+            let mut view = ViewBuilder::column();
+            view.text(&folders.join(", "), TextStyle::Body);
+            lathe_extension_api::update_view("window", &view.build())
+        });
+
         lathe_extension_api::register_command("ask-agent", "Ask Agent", || {
             lathe_extension_api::start_agent_thread("Fix the TODOs", "Find and fix every TODO.")
         })
@@ -211,10 +221,18 @@ impl zed::Extension for TestLatheExtensionV2 {
         })
         .expect("registering command-own-server");
 
-        lathe_extension_api::register_command("command-other-server", "Command Other Server", || {
-            lathe_extension_api::execute_language_server_command("rust-analyzer", "test.run", "")
+        lathe_extension_api::register_command(
+            "command-other-server",
+            "Command Other Server",
+            || {
+                lathe_extension_api::execute_language_server_command(
+                    "rust-analyzer",
+                    "test.run",
+                    "",
+                )
                 .map(|_| ())
-        })
+            },
+        )
         .expect("registering command-other-server");
 
         lathe_extension_api::on_provide_rows(|view_id, list_id, start, count| {

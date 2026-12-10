@@ -97,6 +97,26 @@ pub fn init(cx: &mut App) {
     let edited_by_extensions = ExtensionEditedBuffers::default();
     crate::lathe_preview::init(edited_by_extensions.clone(), cx);
     crate::lathe_panels::init(cx);
+    // Panels are shared by every window and drawn for the active one's
+    // folders, so extensions redraw them when the user switches windows.
+    cx.observe_new(|_: &mut Workspace, window, cx| {
+        let Some(window) = window else {
+            return;
+        };
+        cx.observe_window_activation(window, |_, window, cx| {
+            if !window.is_window_active() {
+                return;
+            }
+            let Some(store) = ExtensionStore::try_global(cx) else {
+                return;
+            };
+            store
+                .update(cx, |store, cx| store.dispatch_lathe_window_changed(cx))
+                .detach();
+        })
+        .detach();
+    })
+    .detach();
     let edited_by_extensions_for_catch_up = edited_by_extensions.clone();
     let edited_by_extensions_for_tabs = edited_by_extensions.clone();
     let open_tabs = crate::lathe_tabs::init(
@@ -726,6 +746,22 @@ impl LatheUiDelegate for LatheUi {
             }
             cx.notify();
         });
+    }
+
+    fn window_folders(&self, cx: &mut AsyncApp) -> Vec<String> {
+        cx.update(|cx| {
+            let Some((_, workspace)) = active_workspace(cx) else {
+                return Vec::new();
+            };
+            let project = workspace.read(cx).project().read(cx);
+            if !project.is_local() {
+                return Vec::new();
+            }
+            project
+                .visible_worktrees(cx)
+                .map(|worktree| worktree.read(cx).abs_path().to_string_lossy().into_owned())
+                .collect()
+        })
     }
 
     fn start_agent_thread(

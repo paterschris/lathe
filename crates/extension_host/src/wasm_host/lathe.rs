@@ -75,6 +75,17 @@ pub mod v0_2_0 {
             world: "lathe:extension/optional-exports@0.2.0",
         });
     }
+
+    /// `window-handler`, looked up on its own for the same reason.
+    pub mod window_exports {
+        wasmtime::component::bindgen!({
+            exports: {
+                default: async,
+            },
+            path: "../lathe_extension_api/wit/since_v0.2.0",
+            world: "lathe:extension/window-exports@0.2.0",
+        });
+    }
 }
 
 /// The Lathe exports of a loaded extension, by the API version it was built with.
@@ -346,6 +357,11 @@ pub trait LatheUiDelegate: Send + Sync + 'static {
         items: Vec<PickItem>,
         cx: &mut AsyncApp,
     ) -> Result<futures::channel::oneshot::Receiver<Option<String>>>;
+    /// The folders open in the window the user is working in, as absolute
+    /// paths.
+    fn window_folders(&self, _cx: &mut AsyncApp) -> Vec<String> {
+        Vec::new()
+    }
     /// Opens the agent picker in the active window; picking an agent starts
     /// a thread with it that begins with `prompt`.
     fn start_agent_thread(
@@ -667,6 +683,8 @@ pub(super) async fn instantiate(
         store.data_mut().lathe.bindings = Some(load_bindings(store, &instance, lathe_api_version)?);
         store.data_mut().lathe.diagnostics_handler =
             load_optional_exports(store, &instance, lathe_api_version);
+        store.data_mut().lathe.window_handler =
+            load_window_exports(store, &instance, lathe_api_version);
         super::wit::Extension::V0_8_0(extension)
     } else if *zed_api_version >= since_v0_6_0::MIN_VERSION {
         let instance = linker_v0_6_0(executor)
@@ -679,6 +697,8 @@ pub(super) async fn instantiate(
         store.data_mut().lathe.bindings = Some(load_bindings(store, &instance, lathe_api_version)?);
         store.data_mut().lathe.diagnostics_handler =
             load_optional_exports(store, &instance, lathe_api_version);
+        store.data_mut().lathe.window_handler =
+            load_window_exports(store, &instance, lathe_api_version);
         super::wit::Extension::V0_6_0(extension)
     } else {
         bail!(
@@ -726,6 +746,41 @@ fn load_optional_exports(
 
 const DIAGNOSTICS_HANDLER_EXPORT: &str = "lathe:extension/diagnostics-handler@0.2.0";
 
+/// Loads `window-handler`, which extensions built before 0.2.0-alpha.3
+/// don't have.
+fn load_window_exports(
+    store: &mut Store<WasmState>,
+    instance: &wasmtime::component::Instance,
+    lathe_api_version: &Version,
+) -> Option<v0_2_0::window_exports::WindowExports> {
+    if lathe_api_version.minor < API_VERSION_V0_2.minor {
+        return None;
+    }
+    instance.get_export_index(&mut *store, None, WINDOW_HANDLER_EXPORT)?;
+    v0_2_0::window_exports::WindowExports::new(&mut *store, instance)
+        .map_err(anyhow::Error::from)
+        .context("binding window-handler")
+        .log_err()
+}
+
+const WINDOW_HANDLER_EXPORT: &str = "lathe:extension/window-handler@0.2.0";
+
+/// Tells the extension the user switched Lathe windows. Does nothing for
+/// extensions that don't implement `window-handler`.
+pub(super) async fn dispatch_window_changed(store: &mut Store<WasmState>) -> Result<()> {
+    let Some(handler) = store.data_mut().lathe.window_handler.take() else {
+        return Ok(());
+    };
+    let result = handler
+        .lathe_extension0_2_0_window_handler()
+        .call_on_window_changed(&mut *store)
+        .await;
+    store.data_mut().lathe.window_handler = Some(handler);
+    result
+        .map_err(anyhow::Error::from)?
+        .map_err(|error| anyhow!(error))
+}
+
 /// The 0.2 world includes every 0.1 import, so one linker serves extensions
 /// built against either version; a 0.1 extension simply doesn't import the
 /// 0.2 interfaces.
@@ -759,6 +814,8 @@ pub struct LatheState {
     pub(super) bindings: Option<LatheBindings>,
     /// Set when a 0.2 extension implements `diagnostics-handler`.
     pub(super) diagnostics_handler: Option<v0_2_0::optional::OptionalExports>,
+    /// Set when a 0.2 extension implements `window-handler`.
+    pub(super) window_handler: Option<v0_2_0::window_exports::WindowExports>,
     /// Whether the extension called `listen-for-changes` while it initialized.
     /// Every extension built with `lathe_extension_api` exports the handler,
     /// so the export alone doesn't say it wants the calls.
@@ -1233,7 +1290,9 @@ impl v0_2_0::lathe::extension0_2_0::agents::Host for WasmState {
         };
         let extension_name: Arc<str> = self.manifest.name.as_str().into();
         let result = self
-            .on_main_thread(async move |cx| ui.start_agent_thread(extension_name, title, prompt, cx))
+            .on_main_thread(async move |cx| {
+                ui.start_agent_thread(extension_name, title, prompt, cx)
+            })
             .await;
         Ok(result.map_err(|error| format!("{error:#}")))
     }
@@ -1565,6 +1624,19 @@ impl v0_2_0::lathe::extension0_2_0::views::Host for WasmState {
 }
 
 impl v0_2_0::lathe::extension0_2_0::surfaces::Host for WasmState {
+    async fn window_folders(&mut self) -> wasmtime::Result<Result<Vec<String>, String>> {
+        if let Err(error) = self.lathe.require(LatheCapability::UiViews) {
+            return Ok(Err(error.to_string()));
+        }
+        let Some(ui) = self.host.lathe_ui() else {
+            return Ok(Ok(Vec::new()));
+        };
+        let folders = self
+            .on_main_thread(async move |cx| ui.window_folders(cx))
+            .await;
+        Ok(Ok(folders))
+    }
+
     async fn register_panel(
         &mut self,
         spec: v0_2_0::lathe::extension0_2_0::surfaces::PanelSpec,

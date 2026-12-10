@@ -124,6 +124,13 @@ pub struct ExtensionViewHost {
     markdown_style: Option<MarkdownStyle>,
     _views_subscription: Subscription,
     _release_subscription: Subscription,
+    /// Set for panels: while the window isn't active, keep showing the view
+    /// as it was when the window last was. A panel's view is shared by every
+    /// window, and extensions draw it for the active window's folders.
+    follows_active_window: bool,
+    /// What this host last showed while its window was active.
+    last_active_view: Option<LatheView>,
+    _activation_subscription: Option<Subscription>,
 }
 
 impl ExtensionViewHost {
@@ -181,7 +188,19 @@ impl ExtensionViewHost {
             markdown_style: None,
             _views_subscription: subscription,
             _release_subscription: release_subscription,
+            follows_active_window: false,
+            last_active_view: None,
+            _activation_subscription: None,
         }
+    }
+
+    /// Shows the shared view only while the host's window is active, and
+    /// keeps the last one it showed otherwise. See `follows_active_window`.
+    pub fn follow_active_window(mut self, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        self.follows_active_window = true;
+        self._activation_subscription =
+            Some(cx.observe_window_activation(window, |_, _, cx| cx.notify()));
+        self
     }
 
     /// (extension id, view id) of the view this host shows.
@@ -936,7 +955,17 @@ impl Focusable for ExtensionViewHost {
 
 impl Render for ExtensionViewHost {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let view = self.current_view(cx);
+        let view = if self.follows_active_window && !window.is_window_active() {
+            self.last_active_view
+                .clone()
+                .or_else(|| self.current_view(cx))
+        } else {
+            let view = self.current_view(cx);
+            if self.follows_active_window {
+                self.last_active_view = view.clone();
+            }
+            view
+        };
         if let Some(view) = &view {
             self.prepare(view, window, cx);
         }

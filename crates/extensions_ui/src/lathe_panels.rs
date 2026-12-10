@@ -370,6 +370,7 @@ impl<S: Side> ExtensionPanels<S> {
                 let views = views.0.clone();
                 Some(cx.new(|cx| {
                     ExtensionViewHost::for_extension(extension_id, panel_id, views, window, cx)
+                        .follow_active_window(window, cx)
                 }))
             }
             _ => None,
@@ -542,9 +543,8 @@ impl<S: Side> Panel for ExtensionPanels<S> {
 /// extensions at runtime. Each distinct title is leaked once and reused, so
 /// the leak is bounded by the titles extensions have ever registered.
 fn interned_tooltip(title: &str) -> &'static str {
-    static TOOLTIPS: std::sync::LazyLock<
-        parking_lot::Mutex<collections::HashSet<&'static str>>,
-    > = std::sync::LazyLock::new(Default::default);
+    static TOOLTIPS: std::sync::LazyLock<parking_lot::Mutex<collections::HashSet<&'static str>>> =
+        std::sync::LazyLock::new(Default::default);
     let mut tooltips = TOOLTIPS.lock();
     if let Some(tooltip) = tooltips.get(title) {
         return tooltip;

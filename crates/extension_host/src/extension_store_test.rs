@@ -5123,6 +5123,7 @@ struct FakeLatheUi {
     /// server would.
     server_command_gate: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
     agent_threads: Mutex<Vec<(Arc<str>, String, String)>>,
+    window_folders: Mutex<Vec<String>>,
 }
 
 impl FakeLatheUi {
@@ -5266,6 +5267,10 @@ impl crate::wasm_host::lathe::LatheUiDelegate for FakeLatheUi {
             }
             Ok(2)
         })
+    }
+
+    fn window_folders(&self, _cx: &mut gpui::AsyncApp) -> Vec<String> {
+        self.window_folders.lock().clone()
     }
 
     fn list_diagnostics(
@@ -5781,7 +5786,9 @@ async fn test_lathe_extension_v0_2_diagnostics(cx: &mut TestAppContext) {
 
     // A command may start an agent thread; the delegate learns which
     // extension asked, so the picker can say so.
-    run("ask-agent", cx).await.expect("starting an agent thread");
+    run("ask-agent", cx)
+        .await
+        .expect("starting an agent thread");
     assert_eq!(
         ui.agent_threads.lock().clone(),
         vec![(
@@ -5795,6 +5802,25 @@ async fn test_lathe_extension_v0_2_diagnostics(cx: &mut TestAppContext) {
         .expect_err("starting a thread without a title");
     assert!(format!("{error:#}").contains("needs a title"), "{error:#}");
     assert_eq!(ui.agent_threads.lock().len(), 1);
+
+    // Switching windows tells the extension, which reads the new window's
+    // folders.
+    *ui.window_folders.lock() = vec!["/work/app".to_string(), "/work/lib".to_string()];
+    store
+        .update(cx, |store, cx| store.dispatch_lathe_window_changed(cx))
+        .await;
+    let window_text = ui
+        .views
+        .lock()
+        .get(&(
+            Arc::<str>::from("test-lathe-extension-v2"),
+            Arc::<str>::from("window"),
+        ))
+        .and_then(|view| match &view.node(1).kind {
+            NodeKind::Text { text, .. } => Some(text.to_string()),
+            _ => None,
+        });
+    assert_eq!(window_text.as_deref(), Some("/work/app, /work/lib"));
 
     let error = run("listen-late", cx)
         .await
@@ -6379,13 +6405,18 @@ async fn test_lathe_extension_v0_2_views(cx: &mut TestAppContext) {
             .await;
         assert_eq!(file_event_text(&ui).as_deref(), Some(expected));
         // File events aren't something the user did.
-        let agent_from_event = ui.views.lock().get(&file_events_key).and_then(|view| {
-            match &view.node(2).kind {
-                NodeKind::Text { text, .. } => Some(text.to_string()),
-                _ => None,
-            }
-        });
-        assert_eq!(agent_from_event.as_deref(), Some("agent_from_event=refused"));
+        let agent_from_event =
+            ui.views
+                .lock()
+                .get(&file_events_key)
+                .and_then(|view| match &view.node(2).kind {
+                    NodeKind::Text { text, .. } => Some(text.to_string()),
+                    _ => None,
+                });
+        assert_eq!(
+            agent_from_event.as_deref(),
+            Some("agent_from_event=refused")
+        );
     }
     assert!(ui.agent_threads.lock().is_empty());
 

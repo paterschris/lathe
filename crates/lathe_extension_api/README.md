@@ -307,6 +307,25 @@ dismisses it. Like `open_location`, it only works while handling something the
 user did. Titles are up to 100 characters, prompts up to 100,000. Put
 everything the agent needs in the prompt: it starts with nothing else.
 
+## Panels and windows (API 0.2, alpha)
+
+A panel is one view shared by every Lathe window. To show something per
+folder (a project's issues, its setup), draw it for `window_folders()`, the
+absolute paths of the folders open in the window the user is working in, and
+redraw when the user switches windows:
+
+```rust
+lathe_extension_api::on_window_changed(|| {
+    let folders = lathe_extension_api::window_folders()?;
+    lathe_extension_api::update_view("main", &draw_for(&folders))
+});
+```
+
+A window that isn't active keeps showing what the panel last drew while it
+was, so each window shows its own folders. Window changes are sent to
+extensions that registered a panel. Both need `ui:views`. New in
+0.2.0-alpha.3.
+
 ## Testing
 
 The wasm exports are only compiled for `wasm32`, so `cargo test` runs your
