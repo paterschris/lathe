@@ -56,6 +56,7 @@ not declare, or the user did not allow, returns an error.
 | `ui:status` | `set_status_text`, `show_notification` |
 | `ui:prompt` | `prompt_input`, `quick_pick` (only while a command runs) |
 | `tasks:spawn` | `spawn_task`: run a command in a terminal tab |
+| `diagnostics:read` | `list_diagnostics`, `on_diagnostics_changed` (API 0.2) |
 
 ## API
 
@@ -85,7 +86,7 @@ not declare, or the user did not allow, returns an error.
 
 ## Views (API 0.2, alpha)
 
-0.2 is an alpha: try it with `lathe_extension_api = "=0.2.0-alpha.1"`. It can
+0.2 is an alpha: try it with `lathe_extension_api = "=0.2.0-alpha.2"`. It can
 still change between alphas, and an extension built against one alpha may
 need rebuilding for the next. It needs Lathe 1.20 beta or newer; 0.1 stays
 the stable choice.
@@ -236,6 +237,53 @@ buffer.set_decorations("todos", &todos)?;
 Each call replaces the layer you name; an empty list clears it. Limits:
 5,000 decorations per layer, 8 layers per file, 200-character messages.
 Decorating doesn't use up the snapshot, so you can still edit afterwards.
+
+## Diagnostics (API 0.2, alpha)
+
+Read the errors, warnings and hints language servers report, for every file
+in the folders open in Lathe (not only open tabs), and hear when they change.
+Needs `diagnostics:read`. New in 0.2.0-alpha.2; Lathe 1.28 and older won't
+load an extension that declares it.
+
+```rust
+use lathe_extension_api::Severity;
+
+// Call this from `Extension::new`, like `register_command`. Pass server
+// names (from `[language_servers.*]` in an extension.toml, or e.g.
+// "rust-analyzer") to read only theirs, or nothing for every server.
+lathe_extension_api::on_diagnostics_changed(|servers| {
+    if !servers.iter().any(|server| server == "my-linter") {
+        return Ok(());
+    }
+    for file in lathe_extension_api::list_diagnostics(&["my-linter"])? {
+        let errors = file
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+            .count();
+        // file.path, file.abs_path, file.project, file.server ...
+    }
+    Ok(())
+})?;
+```
+
+Lines and columns are 1-based. Columns count UTF-16 code units, the way
+language servers do, which matches `open_location`'s byte columns on ASCII
+lines. `list_diagnostics` fails rather than return more than 20,000
+diagnostics; name fewer servers then.
+
+Changes are batched: the handler runs once things settle for half a second
+(or two seconds into a burst that doesn't settle), with the names of the
+servers whose diagnostics changed. It gets two seconds from when it starts,
+like file event handlers. A handler that runs out of time is stopped and
+the extension reloaded, and the reloaded extension gets the changes it
+missed. Timing out three times in a row pauses the extension's events. Waiting for a command of yours that's still running
+doesn't count, and changes that arrive meanwhile come in one later call.
+
+`execute_language_server_command` sends `workspace/executeCommand` to your
+extension's own language servers, those under `[language_servers.*]` in its
+`extension.toml`. It needs no capability. Only servers your extension started
+get the command, even if another server has the same name.
 
 ## Testing
 

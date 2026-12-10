@@ -5117,6 +5117,11 @@ struct FakeLatheUi {
     views: Mutex<HashMap<(Arc<str>, Arc<str>), crate::wasm_host::lathe_views::LatheView>>,
     status_items: Mutex<HashMap<Arc<str>, crate::wasm_host::lathe::LatheStatusItem>>,
     opened: Mutex<Vec<crate::wasm_host::lathe::LatheLocation>>,
+    diagnostics: Mutex<Vec<crate::wasm_host::lathe::LatheFileDiagnostics>>,
+    server_commands: Mutex<Vec<(Arc<str>, String, String, Vec<serde_json::Value>)>>,
+    /// When set, the next language server command waits for it, like a slow
+    /// server would.
+    server_command_gate: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
 }
 
 impl FakeLatheUi {
@@ -5227,6 +5232,40 @@ impl crate::wasm_host::lathe::LatheUiDelegate for FakeLatheUi {
         let (sender, receiver) = futures::channel::oneshot::channel();
         sender.send(self.pick_answer.lock().clone()).ok();
         Ok(receiver)
+    }
+
+    fn execute_language_server_command(
+        &self,
+        extension_id: Arc<str>,
+        server: String,
+        command: String,
+        arguments: Vec<serde_json::Value>,
+        cx: &mut gpui::AsyncApp,
+    ) -> gpui::Task<anyhow::Result<u32>> {
+        self.server_commands
+            .lock()
+            .push((extension_id, server, command, arguments));
+        let gate = self.server_command_gate.lock().take();
+        cx.background_spawn(async move {
+            if let Some(gate) = gate {
+                gate.await.ok();
+            }
+            Ok(2)
+        })
+    }
+
+    fn list_diagnostics(
+        &self,
+        servers: Vec<String>,
+        _cx: &mut gpui::AsyncApp,
+    ) -> anyhow::Result<Vec<crate::wasm_host::lathe::LatheFileDiagnostics>> {
+        Ok(self
+            .diagnostics
+            .lock()
+            .iter()
+            .filter(|file| servers.is_empty() || servers.contains(&file.server))
+            .cloned()
+            .collect())
     }
 }
 
@@ -5567,6 +5606,356 @@ async fn test_store_notifies_when_extensions_load(cx: &mut TestAppContext) {
         notified.lock().contains(&true),
         "observers learn that extensions loaded, so a preview restored at \
          startup stops waiting"
+    );
+}
+
+#[gpui::test]
+async fn test_lathe_extension_v0_2_diagnostics(cx: &mut TestAppContext) {
+    use crate::wasm_host::lathe::{LatheDiagnostic, LatheDiagnosticSeverity, LatheFileDiagnostics};
+    use crate::wasm_host::lathe_views::NodeKind;
+
+    init_test(cx);
+    cx.executor().allow_parking();
+    let (store, _extensions_dir) =
+        install_lathe_test_extension("test-lathe-extension-v2", cx).await;
+    let ui = Arc::new(FakeLatheUi::default());
+    store.read_with(cx, |store, _| store.wasm_host.set_lathe_ui(ui.clone()));
+
+    let file = |server: &str, path: &str, message: &str| LatheFileDiagnostics {
+        path: path.to_string(),
+        abs_path: format!("/project/{path}"),
+        project: "project".to_string(),
+        server: server.to_string(),
+        diagnostics: vec![LatheDiagnostic {
+            line: 2,
+            column: 5,
+            end_line: 2,
+            end_column: 9,
+            severity: LatheDiagnosticSeverity::Error,
+            message: message.to_string(),
+            source: Some("ESLint".to_string()),
+            code: Some("no-unused-vars".to_string()),
+            code_url: None,
+        }],
+    };
+    *ui.diagnostics.lock() = vec![
+        file("codacy", "src/app.js", "unused"),
+        file("rust-analyzer", "src/main.rs", "mismatched types"),
+    ];
+
+    assert!(store.read_with(cx, |store, _| store.wants_lathe_diagnostics()));
+    let servers = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let is_paused = |cx: &mut TestAppContext| {
+        store.read_with(cx, |store, _| {
+            store.are_lathe_events_paused("test-lathe-extension-v2")
+        })
+    };
+    store
+        .update(cx, |store, cx| {
+            store.dispatch_lathe_diagnostics_changed(servers(&["codacy"]), cx)
+        })
+        .await;
+    assert!(!is_paused(cx));
+    let view_texts = || {
+        let views = ui.views.lock();
+        let view = views
+            .get(&(
+                Arc::<str>::from("test-lathe-extension-v2"),
+                Arc::<str>::from("diagnostics"),
+            ))
+            .expect("the handler draws a diagnostics view");
+        (0..view.len() as u32)
+            .filter_map(|index| match &view.node(index).kind {
+                NodeKind::Text { text, .. } => Some(text.to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        view_texts(),
+        vec![
+            "changed codacy".to_string(),
+            "codacy src/app.js 2:5 Severity::Error unused".to_string(),
+        ]
+    );
+
+    // Dropping the task doesn't cancel the delivery. A cancelled one would
+    // leave the extension marked busy and deaf to every later change.
+    ui.views.lock().clear();
+    drop(store.update(cx, |store, cx| {
+        store.dispatch_lathe_diagnostics_changed(servers(&["rust-analyzer"]), cx)
+    }));
+    let diagnostics_view = (
+        Arc::<str>::from("test-lathe-extension-v2"),
+        Arc::<str>::from("diagnostics"),
+    );
+    for _ in 0..1500 {
+        cx.run_until_parked();
+        if ui.views.lock().contains_key(&diagnostics_view) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        view_texts(),
+        vec![
+            "changed rust-analyzer".to_string(),
+            "rust-analyzer src/main.rs 2:5 Severity::Error mismatched types".to_string(),
+        ]
+    );
+    // If the dropped delivery hasn't finished yet, this change is merged
+    // and follows it, so wait for it rather than for this task.
+    drop(store.update(cx, |store, cx| {
+        store.dispatch_lathe_diagnostics_changed(servers(&["codacy"]), cx)
+    }));
+    for _ in 0..1500 {
+        cx.run_until_parked();
+        let in_flight = store.read_with(cx, |store, _| {
+            store
+                .lathe_diagnostics_in_flight
+                .contains_key("test-lathe-extension-v2")
+        });
+        if view_texts()[0] == "changed codacy" && !in_flight {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        view_texts()[0],
+        "changed codacy",
+        "later changes still arrive"
+    );
+    assert!(
+        !store.read_with(cx, |store, _| store
+            .lathe_diagnostics_in_flight
+            .contains_key("test-lathe-extension-v2")),
+        "the extension isn't left marked busy"
+    );
+
+    // An extension may command its own language servers, and only those.
+    let run = |command: &'static str, cx: &mut TestAppContext| {
+        store.update(cx, |store, cx| {
+            store.run_lathe_command("test-lathe-extension-v2", command.into(), None, cx)
+        })
+    };
+    run("command-own-server", cx)
+        .await
+        .expect("commanding the extension's own server");
+    assert_eq!(
+        ui.server_commands.lock().clone(),
+        vec![(
+            Arc::<str>::from("test-lathe-extension-v2"),
+            "test-lathe-server".to_string(),
+            "test.run".to_string(),
+            vec![serde_json::json!("a"), serde_json::json!(1)]
+        )],
+        "the delegate learns which extension asked, to skip servers it didn't start"
+    );
+    let error = run("command-other-server", cx)
+        .await
+        .expect_err("commanding a server the extension doesn't declare");
+    assert!(
+        format!("{error:#}").contains("not one of this extension's language servers"),
+        "{error:#}"
+    );
+    assert_eq!(ui.server_commands.lock().len(), 1);
+
+    let error = run("listen-late", cx)
+        .await
+        .expect_err("listening after initializing");
+    assert!(
+        format!("{error:#}").contains("while the extension initializes"),
+        "{error:#}"
+    );
+
+    // Calls run one at a time. A change that waits behind a slow command
+    // doesn't count toward the handler's time, and changes that pile up
+    // meanwhile arrive together once the first one returns.
+    let instance = |cx: &mut TestAppContext| {
+        store.read_with(cx, |store, _| {
+            store
+                .wasm_extensions
+                .iter()
+                .find(|(manifest, _)| manifest.id.as_ref() == "test-lathe-extension-v2")
+                .map(|(_, extension)| extension.lathe_commands.clone())
+        })
+    };
+    // Unloaded counts as not the same: reloading unloads first.
+    let is_same = |instance: Option<Arc<_>>, before: &Option<Arc<_>>| match (instance, before) {
+        (Some(instance), Some(before)) => Arc::ptr_eq(&instance, before),
+        _ => false,
+    };
+    let instance_before = instance(cx);
+    let (release_command, gate) = futures::channel::oneshot::channel();
+    *ui.server_command_gate.lock() = Some(gate);
+    let slow_command = run("command-own-server", cx);
+    for _ in 0..1500 {
+        if ui.server_commands.lock().len() == 2 {
+            break;
+        }
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(ui.server_commands.lock().len(), 2, "the command is waiting");
+    let first_change = store.update(cx, |store, cx| {
+        store.dispatch_lathe_diagnostics_changed(servers(&["codacy"]), cx)
+    });
+    let merged_change = store.update(cx, |store, cx| {
+        store.dispatch_lathe_diagnostics_changed(servers(&["rust-analyzer"]), cx)
+    });
+    cx.executor().advance_clock(crate::LATHE_EVENT_TIMEOUT * 3);
+    release_command.send(()).ok();
+    slow_command.await.expect("the slow command finishes");
+    first_change.await;
+    merged_change.await;
+    assert!(!is_paused(cx));
+    assert!(
+        is_same(instance(cx), &instance_before),
+        "waiting behind the command didn't time the extension out"
+    );
+    assert_eq!(
+        view_texts(),
+        vec![
+            "changed rust-analyzer".to_string(),
+            "rust-analyzer src/main.rs 2:5 Severity::Error mismatched types".to_string(),
+        ],
+        "the change that arrived while one was on its way followed it"
+    );
+
+    // A handler that runs out of time is interrupted and the extension
+    // reloaded. Changes it never handled, including any that arrived while it
+    // ran, reach the new instance, not the trapped one.
+    let instance_before = instance(cx);
+    let hung = store.update(cx, |store, cx| {
+        store.dispatch_lathe_diagnostics_changed(servers(&["hang"]), cx)
+    });
+    let merged = store.update(cx, |store, cx| {
+        store.dispatch_lathe_diagnostics_changed(servers(&["codacy"]), cx)
+    });
+    cx.executor().advance_clock(crate::LATHE_EVENT_TIMEOUT);
+    hung.await;
+    merged.await;
+    assert!(!is_paused(cx), "one timeout doesn't pause events");
+    for _ in 0..20 {
+        store.read_with(cx, |store, _| store.wasm_host.increment_epoch_for_test());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(store.read_with(cx, |store, _| store.has_lathe_diagnostics_to_redeliver()));
+    for _ in 0..1500 {
+        cx.run_until_parked();
+        cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION);
+        cx.run_until_parked();
+        let current = instance(cx);
+        if current.is_some() && !is_same(current, &instance_before) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let current = instance(cx);
+    assert!(
+        current.is_some() && !is_same(current, &instance_before),
+        "the extension was reloaded"
+    );
+    ui.views.lock().clear();
+    store
+        .update(cx, |store, cx| store.redeliver_lathe_diagnostics(cx))
+        .await;
+    assert!(!is_paused(cx));
+    assert!(!store.read_with(cx, |store, _| store.has_lathe_diagnostics_to_redeliver()));
+    assert_eq!(
+        view_texts(),
+        vec![
+            "changed codacy,hang".to_string(),
+            "codacy src/app.js 2:5 Severity::Error unused".to_string(),
+        ],
+        "the reloaded extension got both changes it missed"
+    );
+
+    // Without the capability, the extension neither hears changes nor reads.
+    store
+        .update(cx, |store, cx| {
+            store.revoke_lathe_capabilities("test-lathe-extension-v2".into(), cx)
+        })
+        .await
+        .expect("revoking capabilities");
+    settle_reload(&store, cx).await;
+    assert!(!store.read_with(cx, |store, _| store.wants_lathe_diagnostics()));
+    let error = run("list-diagnostics", cx)
+        .await
+        .expect_err("reading diagnostics without the capability");
+    assert!(
+        format!("{error:#}").contains("diagnostics:read"),
+        "{error:#}"
+    );
+}
+
+/// Extensions built with `lathe_extension_api` 0.2.0-alpha.1 don't export
+/// `diagnostics-handler`. They must keep loading and working, and never be
+/// sent diagnostics changes, even with `diagnostics:read` granted.
+#[gpui::test]
+async fn test_lathe_extension_v0_2_alpha1_still_loads(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.executor().allow_parking();
+    let (store, _extensions_dir) =
+        install_lathe_test_extension("test-lathe-extension-v2-alpha1", cx).await;
+    let ui = Arc::new(FakeLatheUi::default());
+    store.read_with(cx, |store, _| store.wasm_host.set_lathe_ui(ui.clone()));
+
+    let loaded = |cx: &mut TestAppContext| {
+        store.read_with(cx, |store, _| {
+            store
+                .wasm_extensions
+                .iter()
+                .find(|(manifest, _)| manifest.id.as_ref() == "test-lathe-extension-v2-alpha1")
+                .map(|(_, extension)| {
+                    (
+                        extension.lathe_commands.clone(),
+                        extension.lathe_listens_for_diagnostics,
+                        extension
+                            .lathe_capabilities
+                            .contains(&crate::wasm_host::lathe::LatheCapability::DiagnosticsRead),
+                    )
+                })
+                .expect("the alpha.1 extension loads")
+        })
+    };
+    let (commands, listens, can_read) = loaded(cx);
+    assert!(can_read, "dev extensions get what they declare");
+    assert!(!listens, "alpha.1 has no diagnostics handler");
+    assert!(!store.read_with(cx, |store, _| store.wants_lathe_diagnostics()));
+
+    store
+        .update(cx, |store, cx| {
+            store.dispatch_lathe_diagnostics_changed(
+                std::iter::once("codacy".to_string()).collect(),
+                cx,
+            )
+        })
+        .await;
+    assert!(
+        Arc::ptr_eq(&loaded(cx).0, &commands),
+        "a diagnostics change neither reaches nor reloads it"
+    );
+
+    store
+        .update(cx, |store, cx| {
+            store.run_lathe_command(
+                "test-lathe-extension-v2-alpha1",
+                "say-hello".into(),
+                None,
+                cx,
+            )
+        })
+        .await
+        .expect("running an alpha.1 command");
+    assert_eq!(
+        ui.status_text("test-lathe-extension-v2-alpha1"),
+        Some(("hello from alpha.1".to_string(), None))
     );
 }
 

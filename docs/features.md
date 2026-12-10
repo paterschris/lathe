@@ -59,7 +59,7 @@ Zed extensions run in Lathe exactly as they do in Zed. On top of that, Lathe has
 - **Terminal tasks.** Commands run as ordinary Lathe tasks in a terminal tab. Starting one with the same label as a task that's still running waits for it and reuses its tab, so saving three times doesn't stack up three terminals.
 - **Settings.** `extension_settings.<extension id>` holds an extension's own settings, which it reads as JSON. A project's `.zed/settings.json` can set them too, but only once you've trusted the project.
 
-API 0.2 is in Lathe 1.20 beta and 1.22 stable onward. It's still an alpha that can change between releases, so pin it exactly with `lathe_extension_api = "=0.2.0-alpha.1"`. It adds:
+API 0.2 is in Lathe 1.20 beta and 1.22 stable onward. It's still an alpha that can change between releases, so pin it exactly with `lathe_extension_api = "=0.2.0-alpha.2"`. It adds:
 
 - **Views**: an extension describes a small UI (text, buttons, list items and trees, text inputs, checkboxes, dropdowns, right-click menus, progress, markdown, and virtual lists that load rows as you scroll) and Lathe draws it with its own components so it follows the theme.
 - **File previews**: an extension can register a preview for file types (say `package.json`). On a matching file, click the extension button in the editor toolbar (or run "<Extension>: <Preview>" from the command palette) and the preview opens in a tab beside the editor, which stays open for editing. It redraws as you type, and comes back after a restart.
@@ -67,10 +67,11 @@ API 0.2 is in Lathe 1.20 beta and 1.22 stable onward. It's still an alpha that c
 - **Status bar items** that you can click.
 - **Opening files**: an extension can open a file at a line, but only while handling something you did (a command, a click in its view, or a click on its status item).
 - **Decorations**: highlights, underlines, gutter marks and short end-of-line messages in the editor, anchored to the text so they move with your edits.
+- **Diagnostics**: an extension can read the errors and warnings language servers report in your projects (all of them, or only from servers it names, such as its own) and hear when they change. It can also send commands to the language servers it provides itself, but not to anyone else's. Extensions built with `lathe_extension_api` 0.2.0-alpha.2 or newer get this; ones built with alpha.1 keep working without it.
 
 ### Permissions
 
-Each of those abilities is a separate capability the extension has to declare in `lathe_capabilities` in its `extension.toml`: `buffer:read`, `buffer:write`, `events:open`, `events:save`, `events:change`, `ui:status`, `ui:prompt`, and `tasks:spawn`, plus `ui:views` and `ui:decorations` for API 0.2. Lathe 1.19 and older won't load an extension that asks for those two. Installing from a registry or a URL asks you to allow them first, and the extension's card lists them with **Allow** and **Revoke** buttons, one at a time. Dev extensions are allowed automatically, since that folder is yours. Grants are kept in `lathe-grants.json`.
+Each of those abilities is a separate capability the extension has to declare in `lathe_capabilities` in its `extension.toml`: `buffer:read`, `buffer:write`, `events:open`, `events:save`, `events:change`, `ui:status`, `ui:prompt`, and `tasks:spawn`, plus `ui:views`, `ui:decorations` and `diagnostics:read` for API 0.2. Lathe 1.19 and older won't load an extension that asks for `ui:views` or `ui:decorations`, and Lathe 1.28 and older won't load one that asks for `diagnostics:read`. Installing from a registry or a URL asks you to allow them first, and the extension's card lists them with **Allow** and **Revoke** buttons, one at a time. Dev extensions are allowed automatically, since that folder is yours. Grants are kept in `lathe-grants.json`.
 
 ### Where extensions come from
 

@@ -119,6 +119,9 @@ pub struct WasmExtension {
     pub lathe_panels: Arc<[lathe::LathePanel]>,
     /// Previews the extension registered while it initialized.
     pub lathe_previews: Arc<[lathe::LathePreview]>,
+    /// Whether the extension implements `diagnostics-handler` and asked for
+    /// it to be called.
+    pub lathe_listens_for_diagnostics: bool,
     /// Lathe capabilities the extension may use: those declared in
     /// `lathe_capabilities` in `extension.toml` that the user has granted.
     pub lathe_capabilities: Arc<collections::BTreeSet<lathe::LatheCapability>>,
@@ -243,6 +246,44 @@ impl WasmExtension {
                 .boxed()
         })
         .await?
+    }
+
+    /// Tells the extension which language servers' diagnostics changed.
+    /// The handler gets `timeout` from the moment it starts: calls run one at
+    /// a time, and waiting behind another one, such as a command that is
+    /// waiting on the user or on a language server, doesn't count. Resolves
+    /// to `None` when the handler ran out of time.
+    pub async fn dispatch_lathe_diagnostics_changed(
+        &self,
+        servers: Vec<String>,
+        timeout: Duration,
+        executor: &BackgroundExecutor,
+    ) -> Option<Result<()>> {
+        if !self.lathe_listens_for_diagnostics
+            || !self
+                .lathe_capabilities
+                .contains(&lathe::LatheCapability::DiagnosticsRead)
+        {
+            return Some(Ok(()));
+        }
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let delivery = self
+            .call(move |_extension, store| {
+                started_tx.send(()).ok();
+                async move { lathe::dispatch_diagnostics_changed(store, servers).await }.boxed()
+            })
+            .fuse();
+        futures::pin_mut!(delivery);
+        let mut started_rx = started_rx.fuse();
+        futures::select_biased! {
+            result = delivery => return Some(result.and_then(|result| result)),
+            _ = started_rx => {}
+        }
+        let mut timer = executor.timer(timeout).fuse();
+        futures::select_biased! {
+            result = delivery => Some(result.and_then(|result| result)),
+            _ = timer => None,
+        }
     }
 
     /// Delivers a buffer event to the extension. While the handler runs,
@@ -974,6 +1015,8 @@ impl WasmHost {
                     Arc::<[lathe::LathePreview]>::from(std::mem::take(
                         &mut store.data_mut().lathe.previews,
                     )),
+                    store.data().lathe.diagnostics_handler.is_some()
+                        && store.data().lathe.listens_for_diagnostics,
                 );
 
                 let (tx, mut rx) = mpsc::unbounded::<ExtensionCall>();
@@ -1008,7 +1051,7 @@ impl WasmHost {
                 zed_api_version,
                 lathe_api_version,
                 lathe_commands,
-                (lathe_panels, lathe_previews),
+                (lathe_panels, lathe_previews, lathe_listens_for_diagnostics),
             ) = gpui_tokio::Tokio::spawn(
                 cx,
                 load_extension(zed_api_version, lathe_api_version, component),
@@ -1029,6 +1072,7 @@ impl WasmHost {
                 lathe_commands,
                 lathe_panels,
                 lathe_previews,
+                lathe_listens_for_diagnostics,
                 lathe_capabilities: lathe_capabilities_for_handle,
                 lathe_declared_capabilities,
                 lathe_interrupt,

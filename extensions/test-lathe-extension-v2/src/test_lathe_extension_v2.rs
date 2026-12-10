@@ -140,6 +140,66 @@ impl zed::Extension for TestLatheExtensionV2 {
             lathe_extension_api::update_view("file-events", &view.build())
         });
 
+        lathe_extension_api::on_diagnostics_changed(|servers| {
+            if servers == ["hang"] {
+                // Never returns; the host must interrupt it.
+                loop {
+                    std::hint::spin_loop();
+                }
+            }
+            let names = servers.iter().map(String::as_str).collect::<Vec<_>>();
+            let files = lathe_extension_api::list_diagnostics(&names)?;
+            let mut view = ViewBuilder::column();
+            view.text(&format!("changed {}", servers.join(",")), TextStyle::Body);
+            for file in &files {
+                for diagnostic in &file.diagnostics {
+                    view.text(
+                        &format!(
+                            "{} {} {}:{} {:?} {}",
+                            file.server,
+                            file.path,
+                            diagnostic.line,
+                            diagnostic.column,
+                            diagnostic.severity,
+                            diagnostic.message
+                        ),
+                        TextStyle::Body,
+                    );
+                }
+            }
+            lathe_extension_api::update_view("diagnostics", &view.build())
+        })
+        .expect("listening for diagnostics");
+
+        lathe_extension_api::register_command("list-diagnostics", "List Diagnostics", || {
+            lathe_extension_api::list_diagnostics(&[]).map(|_| ())
+        })
+        .expect("registering list-diagnostics");
+
+        lathe_extension_api::register_command("listen-late", "Listen Late", || {
+            lathe_extension_api::on_diagnostics_changed(|_| Ok(()))
+        })
+        .expect("registering listen-late");
+
+        lathe_extension_api::register_command("command-own-server", "Command Own Server", || {
+            let accepted = lathe_extension_api::execute_language_server_command(
+                "test-lathe-server",
+                "test.run",
+                r#"["a", 1]"#,
+            )?;
+            if accepted != 2 {
+                return Err(format!("expected 2 instances, got {accepted}"));
+            }
+            Ok(())
+        })
+        .expect("registering command-own-server");
+
+        lathe_extension_api::register_command("command-other-server", "Command Other Server", || {
+            lathe_extension_api::execute_language_server_command("rust-analyzer", "test.run", "")
+                .map(|_| ())
+        })
+        .expect("registering command-other-server");
+
         lathe_extension_api::on_provide_rows(|view_id, list_id, start, count| {
             if (view_id, list_id) != ("counter", "files") {
                 return Err(format!("unexpected list {view_id}/{list_id}"));

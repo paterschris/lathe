@@ -53,6 +53,16 @@ pub fn init(cx: &mut App) {
     });
     store.read(cx).wasm_host.set_lathe_ui(delegate);
     crate::lathe_decorations::init(cx);
+    crate::lathe_diagnostics::init(cx);
+
+    // Buffer and diagnostics events both pause extensions; tell the user from
+    // one place, whichever path did it.
+    cx.subscribe(&store, |_, event, cx| {
+        if let extension_host::Event::LatheEventsPaused { extension_id, name } = event {
+            show_paused_extension(extension_id, name, cx);
+        }
+    })
+    .detach();
 
     // Drop status text of extensions that were unloaded.
     cx.observe(&store, move |store, cx| {
@@ -309,6 +319,9 @@ fn capability_description(capability: LatheCapability) -> &'static str {
         LatheCapability::TasksSpawn => "run commands in a terminal on your machine",
         LatheCapability::UiViews => "show its own views inside Lathe",
         LatheCapability::UiDecorations => "highlight and annotate text in the editor",
+        LatheCapability::DiagnosticsRead => {
+            "read the errors and warnings language servers report in your projects"
+        }
     }
 }
 
@@ -712,6 +725,27 @@ impl LatheUiDelegate for LatheUi {
         });
     }
 
+    fn execute_language_server_command(
+        &self,
+        extension_id: Arc<str>,
+        server: String,
+        command: String,
+        arguments: Vec<serde_json::Value>,
+        cx: &mut AsyncApp,
+    ) -> Task<Result<u32>> {
+        cx.update(|cx| {
+            crate::lathe_diagnostics::execute_command(extension_id, server, command, arguments, cx)
+        })
+    }
+
+    fn list_diagnostics(
+        &self,
+        servers: Vec<String>,
+        cx: &mut AsyncApp,
+    ) -> Result<Vec<extension_host::wasm_host::lathe::LatheFileDiagnostics>> {
+        cx.update(|cx| crate::lathe_diagnostics::list(&servers, cx))
+    }
+
     fn open_location(&self, location: LatheLocation, cx: &mut AsyncApp) -> Result<()> {
         cx.update(|cx| {
             let (window, workspace) =
@@ -1104,39 +1138,37 @@ fn dispatch_to(
     let task = store.update(cx, |store, cx| {
         store.dispatch_lathe_buffer_event_to(event, delegate, only.as_deref(), cx)
     });
-    cx.spawn(async move |cx| {
-        let paused = task.await;
-        if paused.is_empty() {
-            return;
-        }
-        cx.update(|cx| {
-            let Some((_, workspace)) = active_workspace(cx) else {
-                return;
-            };
-            for (extension_id, extension_name) in paused {
-                workspace.update(cx, |workspace, cx| {
-                    workspace.show_notification(
-                        NotificationId::composite::<ExtensionNotification>(SharedString::from(
-                            format!("paused-{extension_id}"),
-                        )),
-                        cx,
-                        |cx| {
-                            cx.new(|cx| {
-                                MessageNotification::new(
-                                    format!(
-                                        "{extension_name} kept taking too long to respond to file events. \
-                                         Its events are paused until it is reloaded."
-                                    ),
-                                    cx,
-                                )
-                            })
-                        },
-                    );
-                });
-            }
-        });
+    // The store reports pauses through `Event::LatheEventsPaused`.
+    cx.background_spawn(async move {
+        task.await;
     })
     .detach();
+}
+
+/// Tells the user an extension's events were paused for taking too long.
+fn show_paused_extension(extension_id: &str, extension_name: &str, cx: &mut App) {
+    let Some((_, workspace)) = active_workspace(cx) else {
+        return;
+    };
+    workspace.update(cx, |workspace, cx| {
+        workspace.show_notification(
+            NotificationId::composite::<ExtensionNotification>(SharedString::from(format!(
+                "paused-{extension_id}"
+            ))),
+            cx,
+            |cx| {
+                cx.new(|cx| {
+                    MessageNotification::new(
+                        format!(
+                            "{extension_name} kept taking too long to respond to events. \
+                             Its events are paused until it is reloaded."
+                        ),
+                        cx,
+                    )
+                })
+            },
+        );
+    });
 }
 
 pub fn watch_project_buffers(project: &mut Project, sink: EventSink, cx: &mut Context<Project>) {

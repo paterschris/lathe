@@ -2,6 +2,7 @@ mod components;
 mod extension_suggestions;
 mod extension_version_selector;
 mod lathe_decorations;
+mod lathe_diagnostics;
 mod lathe_editor;
 mod lathe_panels;
 mod lathe_preview;
