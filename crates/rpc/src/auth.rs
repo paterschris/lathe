@@ -3,12 +3,12 @@ use base64::prelude::*;
 use rand::prelude::*;
 use rsa::pkcs1::{DecodeRsaPublicKey, EncodeRsaPublicKey};
 use rsa::traits::PaddingScheme;
-use rsa::{Oaep, RsaPrivateKey, RsaPublicKey};
-use sha2::Sha256;
-use std::convert::TryFrom;
+use rsa::sha2::Sha256;
+use rsa::{Oaep, PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
+use std::convert::{Infallible, TryFrom};
 
 fn oaep_sha256_padding() -> impl PaddingScheme {
-    Oaep::new::<Sha256>()
+    Oaep::<Sha256>::new()
 }
 
 pub struct PublicKey(RsaPublicKey);
@@ -54,9 +54,10 @@ impl PrivateKey {
         let encrypted_bytes = BASE64_URL_SAFE
             .decode(encrypted_string)
             .context("failed to base64-decode encrypted string")?;
+        let mut rng = RsaRngCompat::new();
         let bytes = self
             .0
-            .decrypt(oaep_sha256_padding(), &encrypted_bytes)
+            .decrypt_blinded(&mut rng, oaep_sha256_padding(), &encrypted_bytes)
             .context("failed to decrypt string with private key")?;
         let string = String::from_utf8(bytes).context("decrypted content was not valid utf8")?;
         Ok(string)
@@ -86,7 +87,7 @@ impl TryFrom<String> for PublicKey {
     }
 }
 
-// TODO: remove once we rsa v0.10 is released.
+// rsa uses rand_core 0.10 while the workspace is still on rand 0.9.
 struct RsaRngCompat(rand::rngs::ThreadRng);
 
 impl RsaRngCompat {
@@ -95,26 +96,24 @@ impl RsaRngCompat {
     }
 }
 
-impl rsa::signature::rand_core::RngCore for RsaRngCompat {
-    fn next_u32(&mut self) -> u32 {
-        self.0.next_u32()
+impl rsa::rand_core::TryRng for RsaRngCompat {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+        Ok(self.0.next_u32())
     }
 
-    fn next_u64(&mut self) -> u64 {
-        self.0.next_u64()
+    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+        Ok(self.0.next_u64())
     }
 
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Infallible> {
         self.0.fill_bytes(dest);
-    }
-
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rsa::signature::rand_core::Error> {
-        self.fill_bytes(dest);
         Ok(())
     }
 }
 
-impl rsa::signature::rand_core::CryptoRng for RsaRngCompat {}
+impl rsa::rand_core::TryCryptoRng for RsaRngCompat {}
 
 #[cfg(test)]
 mod tests {

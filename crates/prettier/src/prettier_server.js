@@ -23,14 +23,6 @@ fs.stat(prettierContainerPath, (err, stats) => {
 });
 const prettierPath = path.join(prettierContainerPath, "node_modules/prettier");
 
-class Prettier {
-  constructor(path, prettier, config) {
-    this.path = path;
-    this.prettier = prettier;
-    this.config = config;
-  }
-}
-
 (async () => {
   let prettier;
   let config;
@@ -43,7 +35,7 @@ class Prettier {
   }
   process.stderr.write(`Prettier at path '${prettierPath}' loaded successfully, config: ${JSON.stringify(config)}\n`);
   process.stdin.resume();
-  handleBuffer(new Prettier(prettierPath, prettier, config));
+  handleBuffer({ path: prettierPath, prettier, config });
 })();
 
 async function handleBuffer(prettier) {
