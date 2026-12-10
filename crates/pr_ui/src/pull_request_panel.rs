@@ -292,6 +292,16 @@ impl RepoSection {
         }
     }
 
+    fn is_authored(&self, number: u32) -> bool {
+        match &self.state {
+            LoadState::Loaded(loaded) => loaded
+                .authored
+                .iter()
+                .any(|summary| summary.number == number),
+            _ => false,
+        }
+    }
+
     fn reviewers_for(&self, number: u32) -> Option<&Vec<PullRequestReviewer>> {
         self.reviewers.get(&number).map(|(_, reviewers)| reviewers)
     }
@@ -2039,7 +2049,10 @@ impl PullRequestPanel {
                                         ),
                                 )
                             })
-                            .when(self.reviewing, |this| {
+                            // Your own PRs are listed in review mode too, but
+                            // you are not a reviewer on them, so "awaiting"
+                            // would be wrong.
+                            .when(self.reviewing && !section.is_authored(number), |this| {
                                 let (verdict_label, verdict_color) =
                                     match section.my_verdict(number) {
                                         Some(PullRequestReviewVerdict::Approve) => {
