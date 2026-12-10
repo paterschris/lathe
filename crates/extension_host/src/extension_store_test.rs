@@ -4829,7 +4829,7 @@ async fn test_lathe_extension_commands(cx: &mut TestAppContext) {
 
     let run = |command: &'static str, cx: &mut TestAppContext| {
         store.update(cx, |store, cx| {
-            store.run_lathe_command("test-lathe-extension", command.into(), None, cx)
+            store.run_lathe_command("test-lathe-extension", command.into(), None, None, cx)
         })
     };
 
@@ -4852,7 +4852,7 @@ async fn test_lathe_extension_commands(cx: &mut TestAppContext) {
 
     let error = store
         .update(cx, |store, cx| {
-            store.run_lathe_command("not-installed", "count-runs".into(), None, cx)
+            store.run_lathe_command("not-installed", "count-runs".into(), None, None, cx)
         })
         .await
         .expect_err("unknown extension");
@@ -4894,6 +4894,7 @@ async fn test_lathe_extension_commands(cx: &mut TestAppContext) {
                 "test-lathe-extension",
                 "upcase-selections".into(),
                 Some(editor.clone()),
+                None,
                 cx,
             )
         })
@@ -4931,6 +4932,7 @@ async fn test_lathe_extension_commands(cx: &mut TestAppContext) {
                 "test-lathe-extension",
                 "run-task".into(),
                 Some(editor.clone()),
+                None,
                 cx,
             )
         })
@@ -5071,6 +5073,7 @@ async fn test_lathe_extension_commands(cx: &mut TestAppContext) {
                 "test-lathe-extension",
                 "upcase-selections".into(),
                 Some(editor.clone()),
+                None,
                 cx,
             )
         })
@@ -5098,6 +5101,7 @@ async fn test_lathe_extension_commands(cx: &mut TestAppContext) {
                 "test-lathe-extension",
                 "upcase-selections".into(),
                 Some(editor.clone()),
+                None,
                 cx,
             )
         })
@@ -5123,6 +5127,7 @@ struct FakeLatheUi {
     /// server would.
     server_command_gate: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
     agent_threads: Mutex<Vec<(Arc<str>, String, String)>>,
+    agent_thread_windows: Mutex<Vec<Option<gpui::AnyWindowHandle>>>,
     window_folders: Mutex<Vec<String>>,
 }
 
@@ -5241,11 +5246,13 @@ impl crate::wasm_host::lathe::LatheUiDelegate for FakeLatheUi {
         extension_name: Arc<str>,
         title: String,
         prompt: String,
+        window: Option<gpui::AnyWindowHandle>,
         _cx: &mut gpui::AsyncApp,
     ) -> anyhow::Result<()> {
         self.agent_threads
             .lock()
             .push((extension_name, title, prompt));
+        self.agent_thread_windows.lock().push(window);
         Ok(())
     }
 
@@ -5759,7 +5766,7 @@ async fn test_lathe_extension_v0_2_diagnostics(cx: &mut TestAppContext) {
     // An extension may command its own language servers, and only those.
     let run = |command: &'static str, cx: &mut TestAppContext| {
         store.update(cx, |store, cx| {
-            store.run_lathe_command("test-lathe-extension-v2", command.into(), None, cx)
+            store.run_lathe_command("test-lathe-extension-v2", command.into(), None, None, cx)
         })
     };
     run("command-own-server", cx)
@@ -5802,6 +5809,28 @@ async fn test_lathe_extension_v0_2_diagnostics(cx: &mut TestAppContext) {
         .expect_err("starting a thread without a title");
     assert!(format!("{error:#}").contains("needs a title"), "{error:#}");
     assert_eq!(ui.agent_threads.lock().len(), 1);
+
+    // The thread starts in the window the command ran from, which the user
+    // may have left by the time the extension asks.
+    let window = cx
+        .add_empty_window()
+        .update(|window, _| window.window_handle());
+    store
+        .update(cx, |store, cx| {
+            store.run_lathe_command(
+                "test-lathe-extension-v2",
+                "ask-agent".into(),
+                None,
+                Some(window),
+                cx,
+            )
+        })
+        .await
+        .expect("starting an agent thread from a window");
+    assert_eq!(
+        ui.agent_thread_windows.lock().clone(),
+        vec![None, Some(window)]
+    );
 
     // Switching windows tells the extension, which reads the new window's
     // folders.
@@ -6005,6 +6034,7 @@ async fn test_lathe_extension_v0_2_alpha1_still_loads(cx: &mut TestAppContext) {
                 "test-lathe-extension-v2-alpha1",
                 "say-hello".into(),
                 None,
+                None,
                 cx,
             )
         })
@@ -6059,7 +6089,7 @@ async fn test_lathe_extension_v0_2_views(cx: &mut TestAppContext) {
     let status = |ui: &FakeLatheUi| texts(ui).last().cloned().unwrap_or_default();
     let run = |command: &'static str, cx: &mut TestAppContext| {
         store.update(cx, |store, cx| {
-            store.run_lathe_command("test-lathe-extension-v2", command.into(), None, cx)
+            store.run_lathe_command("test-lathe-extension-v2", command.into(), None, None, cx)
         })
     };
     let send = |element: &'static str, event: ViewEvent, cx: &mut TestAppContext| {
@@ -6069,6 +6099,7 @@ async fn test_lathe_extension_v0_2_views(cx: &mut TestAppContext) {
                 "counter".into(),
                 element.into(),
                 event,
+                None,
                 cx,
             )
         })
@@ -6076,7 +6107,7 @@ async fn test_lathe_extension_v0_2_views(cx: &mut TestAppContext) {
 
     let surface = |event: LatheSurfaceEvent, cx: &mut TestAppContext| {
         store.update(cx, |store, cx| {
-            store.dispatch_lathe_surface_event("test-lathe-extension-v2", event, None, cx)
+            store.dispatch_lathe_surface_event("test-lathe-extension-v2", event, None, None, cx)
         })
     };
 
@@ -6180,6 +6211,7 @@ async fn test_lathe_extension_v0_2_views(cx: &mut TestAppContext) {
                     abs_path: None,
                 },
                 Some(csv),
+                None,
                 cx,
             )
         })
@@ -6203,6 +6235,7 @@ async fn test_lathe_extension_v0_2_views(cx: &mut TestAppContext) {
                 "test-lathe-extension-v2",
                 LatheSurfaceEvent::PreviewChanged("preview-1".into()),
                 Some(edited),
+                None,
                 cx,
             )
         })
@@ -6301,6 +6334,7 @@ async fn test_lathe_extension_v0_2_views(cx: &mut TestAppContext) {
                 "test-lathe-extension-v2",
                 "decorate".into(),
                 Some(editor.clone()),
+                None,
                 cx,
             )
         })

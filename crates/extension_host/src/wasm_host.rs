@@ -155,6 +155,7 @@ impl WasmExtension {
         &self,
         command_id: Arc<str>,
         editor: Option<Arc<dyn lathe::LatheEditorDelegate>>,
+        window: Option<gpui::AnyWindowHandle>,
     ) -> Result<()> {
         if self.lathe_api_version.is_none() {
             bail!("extension {} does not use the Lathe API", self.manifest.id);
@@ -170,7 +171,7 @@ impl WasmExtension {
             );
         }
         self.call(move |_extension, store| {
-            async move { lathe::run_command(store, &command_id, editor).await }.boxed()
+            async move { lathe::run_command(store, &command_id, editor, window).await }.boxed()
         })
         .await?
     }
@@ -181,6 +182,7 @@ impl WasmExtension {
         &self,
         event: lathe::LatheSurfaceEvent,
         buffer: Option<Arc<dyn lathe::LatheEditorDelegate>>,
+        window: Option<gpui::AnyWindowHandle>,
     ) -> Result<()> {
         let capability = event.capability();
         if !self.lathe_capabilities.contains(&capability) {
@@ -191,7 +193,7 @@ impl WasmExtension {
             );
         }
         self.call(move |_extension, store| {
-            async move { lathe::dispatch_surface_event(store, event, buffer).await }.boxed()
+            async move { lathe::dispatch_surface_event(store, event, buffer, window).await }.boxed()
         })
         .await?
     }
@@ -233,6 +235,7 @@ impl WasmExtension {
         view_id: Arc<str>,
         element_id: Arc<str>,
         event: lathe_views::ViewEvent,
+        window: Option<gpui::AnyWindowHandle>,
     ) -> Result<()> {
         if !self
             .lathe_capabilities
@@ -244,8 +247,10 @@ impl WasmExtension {
             );
         }
         self.call(move |_extension, store| {
-            async move { lathe::dispatch_view_event(store, &view_id, &element_id, event).await }
-                .boxed()
+            async move {
+                lathe::dispatch_view_event(store, &view_id, &element_id, event, window).await
+            }
+            .boxed()
         })
         .await?
     }

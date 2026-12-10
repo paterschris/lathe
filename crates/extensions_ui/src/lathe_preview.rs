@@ -107,7 +107,7 @@ pub(crate) fn init(edited_by_extensions: ExtensionEditedBuffers, cx: &mut App) {
                 return Task::ready(Err(anyhow::anyhow!("extensions are not available")));
             };
             store.update(cx, |store, cx| {
-                store.dispatch_lathe_surface_event(&extension_id, event, buffer, cx)
+                store.dispatch_lathe_surface_event(&extension_id, event, buffer, None, cx)
             })
         }),
         observe: Arc::new(|callback, cx| {

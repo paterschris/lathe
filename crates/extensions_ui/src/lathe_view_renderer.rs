@@ -20,9 +20,9 @@ use extension_host::wasm_host::lathe_views::{
     ViewEvent,
 };
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, IntoElement, ParentElement, Render,
-    SharedString, Styled, Subscription, Task, UniformListScrollHandle, Window, div, px,
-    uniform_list,
+    AnyElement, AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable, IntoElement,
+    ParentElement, Render, SharedString, Styled, Subscription, Task, UniformListScrollHandle,
+    Window, div, px, uniform_list,
 };
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
 use ui::{
@@ -73,22 +73,24 @@ struct VirtualListState {
     scroll: UniformListScrollHandle,
 }
 
-/// Where a view's events go. Production sends them to the extension; tests
-/// record them.
-pub type ViewEventSink = Arc<dyn Fn(Arc<str>, Arc<str>, Arc<str>, ViewEvent, &mut App)>;
+/// Where a view's events go, with the window they happened in. Production
+/// sends them to the extension; tests record them.
+pub type ViewEventSink =
+    Arc<dyn Fn(Arc<str>, Arc<str>, Arc<str>, ViewEvent, AnyWindowHandle, &mut App)>;
 
 fn send_to_extension(
     extension_id: Arc<str>,
     view_id: Arc<str>,
     element_id: Arc<str>,
     event: ViewEvent,
+    window: AnyWindowHandle,
     cx: &mut App,
 ) {
     let Some(store) = ExtensionStore::try_global(cx) else {
         return;
     };
     let task = store.update(cx, |store, cx| {
-        store.dispatch_lathe_view_event(&extension_id, view_id, element_id, event, cx)
+        store.dispatch_lathe_view_event(&extension_id, view_id, element_id, event, Some(window), cx)
     });
     cx.background_spawn(async move { task.await.log_err() })
         .detach();
@@ -122,6 +124,8 @@ pub struct ExtensionViewHost {
     markdown: HashMap<u32, Entity<Markdown>>,
     /// Set at the start of each render, for markdown nodes.
     markdown_style: Option<MarkdownStyle>,
+    /// The window this host draws in, sent with its events.
+    window: AnyWindowHandle,
     _views_subscription: Subscription,
     _release_subscription: Subscription,
     /// Set for panels: while the window isn't active, keep showing the view
@@ -158,7 +162,7 @@ impl ExtensionViewHost {
         view_id: Arc<str>,
         views: Entity<ExtensionViews>,
         sink: ViewEventSink,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let subscription = cx.observe(&views, |_, _, cx| cx.notify());
@@ -186,6 +190,7 @@ impl ExtensionViewHost {
             element_focus: HashMap::default(),
             markdown: HashMap::default(),
             markdown_style: None,
+            window: window.window_handle(),
             _views_subscription: subscription,
             _release_subscription: release_subscription,
             follows_active_window: false,
@@ -392,6 +397,7 @@ impl ExtensionViewHost {
             self.view_id.clone(),
             element_id,
             event,
+            self.window,
             cx,
         );
     }
@@ -825,12 +831,16 @@ impl ExtensionViewHost {
                                 let id = id.clone();
                                 move || format!("lathe-view-detail-{id}")
                             })
-                            .flex_none()
+                            // The label's basis is zero, so it gives up all
+                            // its room before the detail shrinks; the detail
+                            // only shortens when it alone is wider than the row.
+                            .min_w_0()
+                            .overflow_hidden()
                             .child(
                                 Label::new(detail.to_string())
                                     .size(LabelSize::Small)
                                     .color(Color::Muted)
-                                    .single_line(),
+                                    .truncate(),
                             )
                     })),
             )
@@ -1183,16 +1193,24 @@ mod tests {
             cx.notify();
         });
         let recorded = Recorded::default();
+        // Events say which window they happened in, so an extension acts there
+        // even if the user switches windows while it works.
+        let host_window = Arc::new(Mutex::new(None::<AnyWindowHandle>));
         let sink: ViewEventSink = {
             let recorded = recorded.clone();
-            Arc::new(move |extension_id, view_id, element_id, event, _cx| {
-                assert_eq!((&*extension_id, &*view_id), ("ext", "main"));
-                recorded.lock().push((element_id.to_string(), event));
-            })
+            let host_window = host_window.clone();
+            Arc::new(
+                move |extension_id, view_id, element_id, event, window, _cx| {
+                    assert_eq!((&*extension_id, &*view_id), ("ext", "main"));
+                    assert_eq!(Some(window), *host_window.lock());
+                    recorded.lock().push((element_id.to_string(), event));
+                },
+            )
         };
         let (host, cx) = cx.add_window_view({
             let views = views.clone();
             move |window, cx| {
+                *host_window.lock() = Some(window.window_handle());
                 ExtensionViewHost::with_sink("ext".into(), "main".into(), views, sink, window, cx)
             }
         });
@@ -1320,6 +1338,45 @@ mod tests {
             detail.size.width > px(150.),
             "the detail keeps its full width ({:?}); the label is what shrinks",
             detail.size.width
+        );
+    }
+
+    #[gpui::test]
+    async fn test_detail_wider_than_the_row_shortens_inside_it(cx: &mut TestAppContext) {
+        init_test(cx);
+        let view = validate(vec![
+            Node {
+                kind: NodeKind::Column,
+                children: vec![1],
+            },
+            leaf(NodeKind::ListItem {
+                id: "rule".into(),
+                label: "rule".into(),
+                detail: Some("PSScriptAnalyzer · Best Practice · ".repeat(8).into()),
+                icon: None,
+                tooltip: None,
+                selected: false,
+                disabled: false,
+                indent: 0,
+                disclosure: Disclosure::Collapsed,
+                menu: Vec::new(),
+            }),
+        ])
+        .expect("valid view");
+        let (_host, _views, _recorded, cx) = open(view, cx);
+        cx.simulate_resize(gpui::size(px(420.), px(300.)));
+        cx.run_until_parked();
+        let row = cx
+            .debug_bounds("lathe-view-element-rule")
+            .expect("rule row");
+        let detail = cx
+            .debug_bounds("lathe-view-detail-rule")
+            .expect("detail label");
+        assert!(
+            detail.right() <= row.right() + px(0.5),
+            "the detail ends inside the row: detail {:?}, row {:?}",
+            detail,
+            row
         );
     }
 
@@ -1611,7 +1668,7 @@ mod node_tests {
         let recorded = Recorded::default();
         let sink: ViewEventSink = {
             let recorded = recorded.clone();
-            Arc::new(move |_, _, element_id, event, _| {
+            Arc::new(move |_, _, element_id, event, _, _| {
                 recorded.lock().push((element_id.to_string(), event))
             })
         };
@@ -1736,7 +1793,7 @@ mod node_tests {
             std::mem::take(&mut *surfaces.lock()),
             vec![LatheSurfaceEvent::ViewShown("main".into())]
         );
-        let sink: ViewEventSink = Arc::new(|_, _, _, _, _| {});
+        let sink: ViewEventSink = Arc::new(|_, _, _, _, _, _| {});
         let new_host = |cx: &mut VisualTestContext| {
             cx.update(|window, cx| {
                 let views = views.clone();
@@ -1857,7 +1914,7 @@ mod virtual_list_tests {
         let recorded = Arc::new(Mutex::new(Vec::new()));
         let sink: ViewEventSink = {
             let recorded = recorded.clone();
-            Arc::new(move |_, _, element_id, event, _| {
+            Arc::new(move |_, _, element_id, event, _, _| {
                 recorded.lock().push((element_id.to_string(), event))
             })
         };
@@ -1955,7 +2012,7 @@ mod virtual_list_tests {
                 Task::ready(Err(anyhow::anyhow!("extension trapped")))
             })
         };
-        let sink: ViewEventSink = Arc::new(|_, _, _, _, _| {});
+        let sink: ViewEventSink = Arc::new(|_, _, _, _, _, _| {});
         let (_host, cx) = cx.add_window_view({
             let views = views.clone();
             move |window, cx| {

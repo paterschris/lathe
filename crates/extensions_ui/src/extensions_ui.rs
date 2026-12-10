@@ -128,7 +128,13 @@ fn run_extension_command(
         )) as Arc<dyn extension_host::wasm_host::lathe::LatheEditorDelegate>
     });
     let run = ExtensionStore::global(cx).update(cx, |store, cx| {
-        store.run_lathe_command(&extension_id, command.as_str().into(), editor, cx)
+        store.run_lathe_command(
+            &extension_id,
+            command.as_str().into(),
+            editor,
+            Some(window.window_handle()),
+            cx,
+        )
     });
     cx.spawn(async move |workspace, cx| {
         if let Err(error) = run.await {

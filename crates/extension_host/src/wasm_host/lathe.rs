@@ -362,13 +362,15 @@ pub trait LatheUiDelegate: Send + Sync + 'static {
     fn window_folders(&self, _cx: &mut AsyncApp) -> Vec<String> {
         Vec::new()
     }
-    /// Opens the agent picker in the active window; picking an agent starts
-    /// a thread with it that begins with `prompt`.
+    /// Opens the agent picker in `window`, the window the user action came
+    /// from, or the active window when that isn't known; picking an agent
+    /// starts a thread with it that begins with `prompt`.
     fn start_agent_thread(
         &self,
         _extension_name: Arc<str>,
         _title: String,
         _prompt: String,
+        _window: Option<gpui::AnyWindowHandle>,
         _cx: &mut AsyncApp,
     ) -> Result<()> {
         bail!("agent threads are not available here")
@@ -834,6 +836,9 @@ pub struct LatheState {
     /// Prompts are only allowed while a command runs, so an event can never
     /// open a dialog on its own.
     pub(super) running_command: bool,
+    /// The window the user action being handled came from. Extensions may
+    /// take a while to act, and the user may switch windows meanwhile.
+    pub(super) action_window: Option<gpui::AnyWindowHandle>,
 }
 
 impl LatheState {
@@ -990,6 +995,7 @@ pub(super) async fn run_command(
     store: &mut Store<WasmState>,
     command_id: &str,
     editor: Option<Arc<dyn LatheEditorDelegate>>,
+    window: Option<gpui::AnyWindowHandle>,
 ) -> Result<()> {
     let bindings = store
         .data_mut()
@@ -999,6 +1005,7 @@ pub(super) async fn run_command(
         .ok_or_else(|| anyhow!("extension does not use the Lathe API"))?;
     store.data_mut().lathe.editor = editor;
     store.data_mut().lathe.running_command = true;
+    store.data_mut().lathe.action_window = window;
     let result = match &bindings {
         LatheBindings::V0_1(bindings) => {
             bindings
@@ -1014,6 +1021,7 @@ pub(super) async fn run_command(
         }
     };
     store.data_mut().lathe.running_command = false;
+    store.data_mut().lathe.action_window = None;
     store.data_mut().lathe.editor = None;
     store.data_mut().lathe.bindings = Some(bindings);
     result
@@ -1091,6 +1099,7 @@ pub(super) async fn dispatch_view_event(
     view_id: &str,
     element_id: &str,
     event: super::lathe_views::ViewEvent,
+    window: Option<gpui::AnyWindowHandle>,
 ) -> Result<()> {
     let bindings = store
         .data_mut()
@@ -1103,11 +1112,13 @@ pub(super) async fn dispatch_view_event(
         bail!("views need an extension built with lathe_extension_api 0.2");
     };
     store.data_mut().lathe.running_command = true;
+    store.data_mut().lathe.action_window = window;
     let result = v0_2
         .lathe_extension0_2_0_view_handler()
         .call_on_view_event(&mut *store, view_id, element_id, &to_wit_view_event(event))
         .await;
     store.data_mut().lathe.running_command = false;
+    store.data_mut().lathe.action_window = None;
     store.data_mut().lathe.bindings = Some(bindings);
     result
         .map_err(anyhow::Error::from)?
@@ -1164,6 +1175,7 @@ pub(super) async fn dispatch_surface_event(
     store: &mut Store<WasmState>,
     event: LatheSurfaceEvent,
     buffer: Option<Arc<dyn LatheEditorDelegate>>,
+    window: Option<gpui::AnyWindowHandle>,
 ) -> Result<()> {
     let bindings = store
         .data_mut()
@@ -1179,6 +1191,7 @@ pub(super) async fn dispatch_surface_event(
         store.data_mut().lathe.view_ids.remove(view_id);
     }
     store.data_mut().lathe.running_command = event.is_user_action();
+    store.data_mut().lathe.action_window = window.filter(|_| event.is_user_action());
     store.data_mut().lathe.editor = buffer;
     let result = v0_2
         .lathe_extension0_2_0_view_handler()
@@ -1186,6 +1199,7 @@ pub(super) async fn dispatch_surface_event(
         .await;
     store.data_mut().lathe.editor = None;
     store.data_mut().lathe.running_command = false;
+    store.data_mut().lathe.action_window = None;
     store.data_mut().lathe.bindings = Some(bindings);
     result
         .map_err(anyhow::Error::from)?
@@ -1289,9 +1303,10 @@ impl v0_2_0::lathe::extension0_2_0::agents::Host for WasmState {
             return Ok(Err("agent threads are not available here".to_string()));
         };
         let extension_name: Arc<str> = self.manifest.name.as_str().into();
+        let window = self.lathe.action_window;
         let result = self
             .on_main_thread(async move |cx| {
-                ui.start_agent_thread(extension_name, title, prompt, cx)
+                ui.start_agent_thread(extension_name, title, prompt, window, cx)
             })
             .await;
         Ok(result.map_err(|error| format!("{error:#}")))

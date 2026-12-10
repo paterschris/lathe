@@ -41,7 +41,9 @@ pub fn init(cx: &mut App) {
     cx.set_global(GlobalExtensionStatusTexts(status_texts.clone()));
 
     let views = cx.new(|_| ExtensionViews {
-        surface_sink: Some(Arc::new(send_surface_event)),
+        surface_sink: Some(Arc::new(|extension_id, event, cx| {
+            send_surface_event(extension_id, event, None, cx)
+        })),
         ..ExtensionViews::default()
     });
     cx.set_global(GlobalExtensionViews(views.clone()));
@@ -477,10 +479,11 @@ fn render_status_entry(extension_id: &Arc<str>, entry: &StatusEntry) -> AnyEleme
                 .tooltip(Tooltip::text(tooltip))
                 .on_click({
                     let extension_id = extension_id.clone();
-                    move |_, _, cx| {
+                    move |_, window, cx| {
                         send_surface_event(
                             extension_id.clone(),
                             LatheSurfaceEvent::StatusItemClicked,
+                            Some(window.window_handle()),
                             cx,
                         )
                     }
@@ -498,12 +501,17 @@ fn render_status_entry(extension_id: &Arc<str>, entry: &StatusEntry) -> AnyEleme
 }
 
 /// Sends a surface event to an extension, logging failures.
-fn send_surface_event(extension_id: Arc<str>, event: LatheSurfaceEvent, cx: &mut App) {
+fn send_surface_event(
+    extension_id: Arc<str>,
+    event: LatheSurfaceEvent,
+    window: Option<gpui::AnyWindowHandle>,
+    cx: &mut App,
+) {
     let Some(store) = ExtensionStore::try_global(cx) else {
         return;
     };
     let task = store.update(cx, |store, cx| {
-        store.dispatch_lathe_surface_event(&extension_id, event, None, cx)
+        store.dispatch_lathe_surface_event(&extension_id, event, None, window, cx)
     });
     cx.background_spawn(async move { task.await.log_err() })
         .detach();
@@ -769,13 +777,24 @@ impl LatheUiDelegate for LatheUi {
         extension_name: Arc<str>,
         title: String,
         prompt: String,
+        window: Option<gpui::AnyWindowHandle>,
         cx: &mut AsyncApp,
     ) -> Result<()> {
         cx.update(|cx| {
-            let (window, _) =
-                active_workspace(cx).context("no open window to start the agent thread in")?;
+            // The window the user acted in, not whichever is active now: the
+            // user may have switched windows while the extension worked.
+            let window = match window {
+                Some(window) => window
+                    .downcast::<MultiWorkspace>()
+                    .context("the window the request came from has no workspace")?,
+                None => {
+                    active_workspace(cx)
+                        .context("no open window to start the agent thread in")?
+                        .0
+                }
+            };
             let action = zed_actions::agent::StartThreadWithChosenAgent {
-                placeholder: format!("{extension_name}: {title}. Pick an agent…").into(),
+                requested_by: extension_name.to_string().into(),
                 title: title.into(),
                 prompt,
             };

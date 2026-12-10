@@ -697,9 +697,10 @@ pub mod agent {
         pub title: SharedString,
         /// The first message of the thread.
         pub prompt: String,
-        /// Shown in the agent picker's input, saying what the thread is for
-        /// and who asked for it.
-        pub placeholder: SharedString,
+        /// Who asked for the thread, such as an extension's name. The picker
+        /// shows it with the title above the agents, where filtering doesn't
+        /// hide it.
+        pub requested_by: SharedString,
     }
 
     /// A single merge conflict region extracted from a file.

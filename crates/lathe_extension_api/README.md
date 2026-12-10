@@ -304,7 +304,8 @@ lathe_extension_api::start_agent_thread(
 
 The picker names your extension and the title, and nothing starts if the user
 dismisses it. Like `open_location`, it only works while handling something the
-user did. Titles are up to 100 characters, prompts up to 100,000. Put
+user did, and the picker opens in the window where they did it, even if they
+have switched windows since. Titles are up to 100 characters, prompts up to 100,000. Put
 everything the agent needs in the prompt: it starts with nothing else.
 
 ## Panels and windows (API 0.2, alpha)
