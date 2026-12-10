@@ -840,9 +840,9 @@ impl MarkdownPreviewView {
         Some(ProjectPath::from_file(file.as_ref(), cx))
     }
 
-    fn line_scroll_amount(&self, cx: &App) -> Pixels {
+    fn line_scroll_amount(&self, window: &Window, cx: &App) -> Pixels {
         let settings = ThemeSettings::get_global(cx);
-        settings.markdown_preview_font_size(cx) * settings.buffer_line_height.value()
+        settings.markdown_preview_font_size(window, cx) * settings.buffer_line_height.value()
     }
 
     fn scroll_by_amount(&self, distance: Pixels) {
@@ -887,7 +887,7 @@ impl MarkdownPreviewView {
             let scroll_height = min(item_height, max_height);
             self.scroll_by_amount(-scroll_height);
         } else {
-            let scroll_height = self.line_scroll_amount(cx);
+            let scroll_height = self.line_scroll_amount(window, cx);
             if !scroll_height.is_zero() {
                 self.scroll_by_amount(-scroll_height);
             }
@@ -906,7 +906,7 @@ impl MarkdownPreviewView {
             let scroll_height = min(item_height, max_height);
             self.scroll_by_amount(scroll_height);
         } else {
-            let scroll_height = self.line_scroll_amount(cx);
+            let scroll_height = self.line_scroll_amount(window, cx);
             if !scroll_height.is_zero() {
                 self.scroll_by_amount(scroll_height);
             }

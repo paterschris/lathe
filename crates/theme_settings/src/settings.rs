@@ -3,29 +3,28 @@
 use crate::schema::{status_colors_refinement, syntax_overrides, theme_colors_refinement};
 use crate::{merge_accent_colors, merge_player_colors};
 use collections::HashMap;
-use gpui::{
-    App, Font, FontFallbacks, FontStyle, FontWeight, Global, Pixels, SharedString, Window, px,
-};
+use gpui::{App, Font, FontFallbacks, FontStyle, FontWeight, Pixels, SharedString, Window, px};
 use refineable::Refineable;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 pub use settings::{FontFamilyName, IconThemeName, ThemeAppearanceMode, ThemeName};
-use settings::{IntoGpui, RegisterSetting, Settings, SettingsContent};
+use settings::{IntoGpui, RegisterSetting, SettingsContent};
 use std::sync::Arc;
 use theme::{Appearance, DEFAULT_ICON_THEME_NAME, SyntaxTheme, Theme, UiDensity};
 
 mod font_size_overrides;
 pub use font_size_overrides::{
-    AgentBufferFontSize, AgentUiFontSize, GitCommitBufferFontSize, adjust_agent_buffer_font_size,
-    adjust_agent_ui_font_size, adjust_all_buffer_font_sizes, adjust_all_font_sizes,
-    adjust_all_ui_font_sizes, adjust_buffer_font_size, adjust_git_commit_buffer_font_size,
-    adjust_ui_font_size, adjusted_font_size, clear_window_font_overrides,
-    observe_buffer_font_size_adjustment, reset_agent_buffer_font_size,
-    reset_agent_buffer_font_size_for_all_windows, reset_agent_ui_font_size,
-    reset_agent_ui_font_size_for_all_windows, reset_all_font_sizes, reset_buffer_font_size,
-    reset_buffer_font_size_for_all_windows, reset_git_commit_buffer_font_size,
-    reset_git_commit_buffer_font_size_for_all_windows, reset_ui_font_size,
-    reset_ui_font_size_for_all_windows, setup_ui_font,
+    AgentBufferFontSize, AgentUiFontSize, GitCommitBufferFontSize, MarkdownPreviewFontSize,
+    adjust_agent_buffer_font_size, adjust_agent_ui_font_size, adjust_all_buffer_font_sizes,
+    adjust_all_font_sizes, adjust_all_ui_font_sizes, adjust_buffer_font_size,
+    adjust_git_commit_buffer_font_size, adjust_markdown_preview_font_size, adjust_ui_font_size,
+    adjusted_font_size, clear_window_font_overrides, observe_buffer_font_size_adjustment,
+    reset_agent_buffer_font_size, reset_agent_buffer_font_size_for_all_windows,
+    reset_agent_ui_font_size, reset_agent_ui_font_size_for_all_windows, reset_all_font_sizes,
+    reset_buffer_font_size, reset_buffer_font_size_for_all_windows,
+    reset_git_commit_buffer_font_size, reset_git_commit_buffer_font_size_for_all_windows,
+    reset_markdown_preview_font_size, reset_markdown_preview_font_size_for_all_windows,
+    reset_ui_font_size, reset_ui_font_size_for_all_windows, setup_ui_font,
 };
 
 const MIN_FONT_SIZE: Pixels = px(6.0);
@@ -123,12 +122,6 @@ pub fn default_theme(appearance: Appearance) -> &'static str {
         Appearance::Dark => settings::DEFAULT_DARK_THEME,
     }
 }
-
-/// In-memory override for the markdown preview font size.
-#[derive(Default)]
-pub struct MarkdownPreviewFontSize(Pixels);
-
-impl Global for MarkdownPreviewFontSize {}
 
 /// Represents the selection of a theme, which can be either static or dynamic.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -436,25 +429,21 @@ impl ThemeSettings {
         self.markdown_preview_heading_font_weight
     }
 
-    /// Returns the markdown preview font size.
+    /// Returns the markdown preview font size for the given window, honoring
+    /// that window's zoom of an explicitly set preview size.
     ///
-    /// Note: the fallback deliberately uses `self.ui_font_size` instead of `ui_font_size(cx)`,
-    /// so that temporary UI zoom does not also resize the markdown preview.
-    pub fn markdown_preview_font_size(&self, cx: &App) -> Pixels {
-        cx.try_global::<MarkdownPreviewFontSize>()
-            .map(|size| size.0)
-            .or(self.markdown_preview_font_size)
-            .map(clamp_font_size)
+    /// Note: the fallback deliberately uses `self.ui_font_size` instead of the
+    /// window's UI size, so that temporary UI zoom does not also resize the
+    /// markdown preview.
+    pub fn markdown_preview_font_size(&self, window: &Window, cx: &App) -> Pixels {
+        self.markdown_preview_font_size_override(window, cx)
             .unwrap_or_else(|| clamp_font_size(self.ui_font_size))
     }
 
     /// Returns the markdown preview font size for the given window. When no
     /// explicit preview size is set it follows the window's zoomed UI size.
     pub fn markdown_preview_font_size_in_window(&self, window: &Window, cx: &App) -> Pixels {
-        cx.try_global::<MarkdownPreviewFontSize>()
-            .map(|size| size.0)
-            .or(self.markdown_preview_font_size)
-            .map(clamp_font_size)
+        self.markdown_preview_font_size_override(window, cx)
             .unwrap_or_else(|| self.ui_font_size_in_window(window, cx))
     }
 
@@ -544,24 +533,6 @@ impl ThemeSettings {
             base_theme.styles.syntax.clone(),
             syntax_overrides(theme_overrides),
         );
-    }
-}
-
-/// Sets the adjusted font size of the markdown preview.
-pub fn adjust_markdown_preview_font_size(cx: &mut App, f: impl FnOnce(Pixels) -> Pixels) {
-    let markdown_preview_font_size = ThemeSettings::get_global(cx).markdown_preview_font_size(cx);
-    let adjusted_size = cx
-        .try_global::<MarkdownPreviewFontSize>()
-        .map_or(markdown_preview_font_size, |adjusted_size| adjusted_size.0);
-    cx.set_global(MarkdownPreviewFontSize(clamp_font_size(f(adjusted_size))));
-    cx.refresh_windows();
-}
-
-/// Resets the markdown preview font size to the default value.
-pub fn reset_markdown_preview_font_size(cx: &mut App) {
-    if cx.has_global::<MarkdownPreviewFontSize>() {
-        cx.remove_global::<MarkdownPreviewFontSize>();
-        cx.refresh_windows();
     }
 }
 

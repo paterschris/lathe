@@ -43,7 +43,7 @@ pub use crate::settings::{
 use crate::settings::{
     reset_agent_buffer_font_size_for_all_windows, reset_agent_ui_font_size_for_all_windows,
     reset_buffer_font_size_for_all_windows, reset_git_commit_buffer_font_size_for_all_windows,
-    reset_ui_font_size_for_all_windows,
+    reset_markdown_preview_font_size_for_all_windows, reset_ui_font_size_for_all_windows,
 };
 pub use theme::UiDensity;
 
@@ -156,7 +156,7 @@ pub fn init(themes_to_load: LoadThemes, cx: &mut App) {
 
         if markdown_preview_font_size_settings != prev_markdown_preview_font_size_settings {
             prev_markdown_preview_font_size_settings = markdown_preview_font_size_settings;
-            reset_markdown_preview_font_size(cx);
+            reset_markdown_preview_font_size_for_all_windows(cx);
         }
 
         if theme_name != prev_theme_name || theme_overrides != prev_theme_overrides {

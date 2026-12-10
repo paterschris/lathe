@@ -212,7 +212,7 @@ impl MarkdownStyle {
                 theme_settings.ui_font_size(cx),
             ),
             MarkdownFont::Preview => (
-                theme_settings.markdown_preview_font_size(cx),
+                theme_settings.markdown_preview_font_size(window, cx),
                 theme_settings.ui_font_size(cx),
             ),
         };
@@ -5444,7 +5444,7 @@ mod tests {
         Background, DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, LineLayout,
         Modifiers, NoopTextSystem, PlatformTextSystem, RenderGlyphParams, RenderImage, ScrollDelta,
         ScrollEvent, Size, TestAppContext, TestDispatcher, TextRenderingMode, TouchPhase,
-        UpdateGlobal, VisualTestContext, size,
+        UpdateGlobal, VisualTestContext, WindowHandle, size,
     };
     use language::{Language, LanguageConfig, LanguageMatcher};
     use std::borrow::Cow;
@@ -8113,7 +8113,7 @@ mod tests {
         // read the zoomed value via ui_font_size_in_window.
         let (_, cx) = cx.add_window_view(|_, _| TestWindow);
         cx.update(|window, cx| {
-            let before = ThemeSettings::get_global(cx).markdown_preview_font_size(cx);
+            let before = ThemeSettings::get_global(cx).markdown_preview_font_size(window, cx);
             assert_eq!(before, px(16.0));
 
             theme_settings::adjust_ui_font_size(window, cx, |size| size + px(3.0));
@@ -8123,7 +8123,7 @@ mod tests {
                 px(19.0)
             );
             assert_eq!(
-                ThemeSettings::get_global(cx).markdown_preview_font_size(cx),
+                ThemeSettings::get_global(cx).markdown_preview_font_size(window, cx),
                 before
             );
         });
@@ -8142,14 +8142,15 @@ mod tests {
             });
         });
         cx.run_until_parked();
-        cx.update(|cx| {
+        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
+        cx.update(|window, cx| {
             assert_eq!(
-                ThemeSettings::get_global(cx).markdown_preview_font_size(cx),
+                ThemeSettings::get_global(cx).markdown_preview_font_size(window, cx),
                 px(20.0)
             );
         });
 
-        cx.update(|cx| {
+        cx.update(|_, cx| {
             settings::SettingsStore::update_global(cx, |store, cx| {
                 store.update_user_settings(cx, |settings| {
                     settings.theme.ui_font_size = Some(24.0.into());
@@ -8157,12 +8158,53 @@ mod tests {
             });
         });
         cx.run_until_parked();
-        cx.update(|cx| {
+        cx.update(|window, cx| {
             assert_eq!(
-                ThemeSettings::get_global(cx).markdown_preview_font_size(cx),
+                ThemeSettings::get_global(cx).markdown_preview_font_size(window, cx),
                 px(24.0)
             );
         });
+    }
+
+    #[gpui::test]
+    fn test_markdown_preview_zoom_stays_in_its_window(cx: &mut TestAppContext) {
+        ensure_theme_initialized(cx);
+
+        cx.update(|cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.markdown_preview.get_or_insert_default().font_size = Some(18.0.into());
+                });
+            });
+        });
+        cx.run_until_parked();
+
+        let zoomed_window = cx.add_window(|_, _| TestWindow);
+        let other_window = cx.add_window(|_, _| TestWindow);
+        let preview_size = |window: &WindowHandle<TestWindow>, cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, cx| {
+                    ThemeSettings::get_global(cx).markdown_preview_font_size_in_window(window, cx)
+                })
+                .unwrap()
+        };
+
+        zoomed_window
+            .update(cx, |_, window, cx| {
+                theme_settings::adjust_all_ui_font_sizes(window, cx, px(2.0));
+            })
+            .unwrap();
+
+        assert_eq!(preview_size(&zoomed_window, cx), px(20.0));
+        assert_eq!(preview_size(&other_window, cx), px(18.0));
+
+        zoomed_window
+            .update(cx, |_, window, cx| {
+                theme_settings::reset_all_font_sizes(window, cx);
+            })
+            .unwrap();
+
+        assert_eq!(preview_size(&zoomed_window, cx), px(18.0));
     }
 
     #[gpui::test]
