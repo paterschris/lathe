@@ -23,8 +23,9 @@ pub const PAGE_SIZE: u32 = 50;
 /// The two partitions the panel renders. `authored` holds PRs opened by the
 /// connected account (rendered in a "Created by you" section at the bottom); `others`
 /// is the rest of the list with the authored PRs removed so no PR appears
-/// twice. `authored` is only populated when an account is connected and the
-/// review-requested filter is off.
+/// twice. `authored` is only populated when an account is connected. In
+/// review mode it still holds the viewer's own PRs, which a review-requested
+/// query never returns, so "my reviews" covers both sides of review.
 #[derive(Clone, Default)]
 pub struct LoadedPullRequests {
     pub authored: Vec<PullRequestSummary>,
@@ -229,12 +230,13 @@ pub async fn load_pull_requests(
     let may_have_more = last_summaries.len() as u32 >= PAGE_SIZE;
 
     // With an account connected, also fetch the viewer's own PRs so the panel
-    // can surface them in a "Created by you" section. Skipped in review mode,
-    // where the list is already scoped to review requests (which exclude your
-    // own PRs), and on later pages, where the section is already populated.
-    // A failure here (for example a host that cannot resolve the authenticated
-    // user) leaves the section empty rather than failing the load.
-    let authored = if reviewing || page > 1 {
+    // can surface them in a "Created by you" section. Review mode keeps it
+    // too: review requests never include your own PRs, and the ones you opened
+    // are the other half of what you are reviewing. Skipped on later pages,
+    // where the section is already populated. A failure here (for example a
+    // host that cannot resolve the authenticated user) leaves the section
+    // empty rather than failing the load.
+    let authored = if page > 1 {
         Vec::new()
     } else if let Some(auth) = chosen_auth {
         let authored_filter = PullRequestListFilter {
