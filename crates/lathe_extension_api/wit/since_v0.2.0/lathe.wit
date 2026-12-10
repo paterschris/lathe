@@ -405,6 +405,18 @@ interface language-servers {
     execute-command: func(server: string, command: string, arguments: string) -> result<u32, string>;
 }
 
+/// Agent threads. Needs the `agent:threads` capability.
+interface agents {
+    /// Asks the user which agent to use (Lathe's own, or one of their
+    /// external agents), then opens a new agent thread with it that starts
+    /// with `prompt`, in the window the user is working in. The picker names
+    /// the extension and `title`, and nothing starts if the user dismisses
+    /// it. Only allowed while handling something the user did: a command, a
+    /// view event or a status item click. `title` is up to 100 characters,
+    /// `prompt` up to 100,000.
+    start-thread: func(title: string, prompt: string) -> result<_, string>;
+}
+
 /// Implemented by the extension to hear when diagnostics change. Sent to
 /// extensions with `diagnostics:read` that called
 /// `diagnostics.listen-for-changes`, after changes pause for a moment, so a
@@ -473,6 +485,7 @@ world extension {
     import decorations;
     import diagnostics;
     import language-servers;
+    import agents;
     export view-handler;
     export file-handler;
 }

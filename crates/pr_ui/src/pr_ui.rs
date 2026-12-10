@@ -32,4 +32,5 @@ pub fn register(workspace: &mut Workspace) {
     pull_request_picker::register(workspace);
     connect_modal::register(workspace);
     create_pull_request_modal::register(workspace);
+    review_with_agent::register(workspace);
 }

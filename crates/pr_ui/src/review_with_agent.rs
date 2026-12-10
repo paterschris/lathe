@@ -1,4 +1,5 @@
-//! Picks an agent to review a pull request in a new agent thread.
+//! Picks an agent for a new agent thread: reviewing a pull request, or any
+//! task an extension asks for with `agent::StartThreadWithChosenAgent`.
 
 use std::sync::Arc;
 
@@ -9,7 +10,7 @@ use picker::{Picker, PickerDelegate};
 use project::{AgentRegistryStore, Project};
 use ui::{ListItem, ListItemSpacing, prelude::*};
 use workspace::{ModalView, Workspace};
-use zed_actions::agent::ReviewPullRequestWithAgent;
+use zed_actions::agent::{ReviewPullRequestWithAgent, StartThreadWithChosenAgent};
 
 /// What the review prompt says about the pull request.
 pub struct PullRequestToReview {
@@ -60,6 +61,13 @@ impl PullRequestToReview {
     }
 }
 
+/// What the thread is for, once an agent is picked.
+struct ThreadRequest {
+    title: SharedString,
+    prompt: String,
+    placeholder: SharedString,
+}
+
 /// Opens the agent picker for reviewing `pull_request`.
 pub fn open(
     workspace: &mut Workspace,
@@ -67,9 +75,36 @@ pub fn open(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    let request = ThreadRequest {
+        title: format!("Review #{}", pull_request.number).into(),
+        placeholder: format!("Review #{} with an agent…", pull_request.number).into(),
+        prompt: pull_request.prompt(),
+    };
+    open_picker(workspace, request, window, cx);
+}
+
+pub fn register(workspace: &mut Workspace) {
+    workspace.register_action(
+        |workspace, action: &StartThreadWithChosenAgent, window, cx| {
+            let request = ThreadRequest {
+                title: action.title.clone(),
+                prompt: action.prompt.clone(),
+                placeholder: action.placeholder.clone(),
+            };
+            open_picker(workspace, request, window, cx);
+        },
+    );
+}
+
+fn open_picker(
+    workspace: &mut Workspace,
+    request: ThreadRequest,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     let project = workspace.project().clone();
     workspace.toggle_modal(window, cx, move |window, cx| {
-        ReviewWithAgentModal::new(pull_request, &project, window, cx)
+        ReviewWithAgentModal::new(request, &project, window, cx)
     });
 }
 
@@ -79,7 +114,7 @@ pub struct ReviewWithAgentModal {
 
 impl ReviewWithAgentModal {
     fn new(
-        pull_request: PullRequestToReview,
+        request: ThreadRequest,
         project: &Entity<Project>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -90,7 +125,7 @@ impl ReviewWithAgentModal {
             filtered: (0..agents.len()).collect(),
             agents,
             selected_index: 0,
-            pull_request,
+            request,
         };
         let picker = cx.new(|cx| Picker::uniform_list(delegate, window, cx));
         Self { picker }
@@ -166,7 +201,7 @@ struct ReviewWithAgentDelegate {
     /// Indices into `agents` surviving the current filter.
     filtered: Vec<usize>,
     selected_index: usize,
-    pull_request: PullRequestToReview,
+    request: ThreadRequest,
 }
 
 impl PickerDelegate for ReviewWithAgentDelegate {
@@ -195,7 +230,7 @@ impl PickerDelegate for ReviewWithAgentDelegate {
     }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
-        format!("Review #{} with an agent…", self.pull_request.number).into()
+        self.request.placeholder.to_string().into()
     }
 
     fn update_matches(
@@ -229,8 +264,8 @@ impl PickerDelegate for ReviewWithAgentDelegate {
         };
         let action = ReviewPullRequestWithAgent {
             agent: agent.id.clone(),
-            title: format!("Review #{}", self.pull_request.number).into(),
-            prompt: self.pull_request.prompt(),
+            title: self.request.title.clone(),
+            prompt: self.request.prompt.clone(),
         };
         // Dispatched before the modal closes, while focus is still inside the
         // workspace that registers the handler.

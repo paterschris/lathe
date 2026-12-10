@@ -10283,7 +10283,7 @@ dependencies = [
 
 [[package]]
 name = "lathe_extension_api"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "wit-bindgen 0.41.0",
 ]
@@ -10307,7 +10307,7 @@ dependencies = [
 name = "lathe_test_extension_v2"
 version = "0.1.0"
 dependencies = [
- "lathe_extension_api 0.2.0-alpha.2",
+ "lathe_extension_api 0.2.0-alpha.3",
  "zed_extension_api 0.7.0",
 ]
 

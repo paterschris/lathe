@@ -5122,6 +5122,7 @@ struct FakeLatheUi {
     /// When set, the next language server command waits for it, like a slow
     /// server would.
     server_command_gate: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
+    agent_threads: Mutex<Vec<(Arc<str>, String, String)>>,
 }
 
 impl FakeLatheUi {
@@ -5232,6 +5233,19 @@ impl crate::wasm_host::lathe::LatheUiDelegate for FakeLatheUi {
         let (sender, receiver) = futures::channel::oneshot::channel();
         sender.send(self.pick_answer.lock().clone()).ok();
         Ok(receiver)
+    }
+
+    fn start_agent_thread(
+        &self,
+        extension_name: Arc<str>,
+        title: String,
+        prompt: String,
+        _cx: &mut gpui::AsyncApp,
+    ) -> anyhow::Result<()> {
+        self.agent_threads
+            .lock()
+            .push((extension_name, title, prompt));
+        Ok(())
     }
 
     fn execute_language_server_command(
@@ -5764,6 +5778,23 @@ async fn test_lathe_extension_v0_2_diagnostics(cx: &mut TestAppContext) {
         "{error:#}"
     );
     assert_eq!(ui.server_commands.lock().len(), 1);
+
+    // A command may start an agent thread; the delegate learns which
+    // extension asked, so the picker can say so.
+    run("ask-agent", cx).await.expect("starting an agent thread");
+    assert_eq!(
+        ui.agent_threads.lock().clone(),
+        vec![(
+            Arc::<str>::from("Test Lathe Extension v2"),
+            "Fix the TODOs".to_string(),
+            "Find and fix every TODO.".to_string()
+        )]
+    );
+    let error = run("ask-agent-badly", cx)
+        .await
+        .expect_err("starting a thread without a title");
+    assert!(format!("{error:#}").contains("needs a title"), "{error:#}");
+    assert_eq!(ui.agent_threads.lock().len(), 1);
 
     let error = run("listen-late", cx)
         .await
@@ -6347,7 +6378,16 @@ async fn test_lathe_extension_v0_2_views(cx: &mut TestAppContext) {
             })
             .await;
         assert_eq!(file_event_text(&ui).as_deref(), Some(expected));
+        // File events aren't something the user did.
+        let agent_from_event = ui.views.lock().get(&file_events_key).and_then(|view| {
+            match &view.node(2).kind {
+                NodeKind::Text { text, .. } => Some(text.to_string()),
+                _ => None,
+            }
+        });
+        assert_eq!(agent_from_event.as_deref(), Some("agent_from_event=refused"));
     }
+    assert!(ui.agent_threads.lock().is_empty());
 
     run("hide-counter", cx)
         .await

@@ -57,6 +57,7 @@ not declare, or the user did not allow, returns an error.
 | `ui:prompt` | `prompt_input`, `quick_pick` (only while a command runs) |
 | `tasks:spawn` | `spawn_task`: run a command in a terminal tab |
 | `diagnostics:read` | `list_diagnostics`, `on_diagnostics_changed` (API 0.2) |
+| `agent:threads` | `start_agent_thread` (API 0.2) |
 
 ## API
 
@@ -86,7 +87,7 @@ not declare, or the user did not allow, returns an error.
 
 ## Views (API 0.2, alpha)
 
-0.2 is an alpha: try it with `lathe_extension_api = "=0.2.0-alpha.2"`. It can
+0.2 is an alpha: try it with `lathe_extension_api = "=0.2.0-alpha.3"`. It can
 still change between alphas, and an extension built against one alpha may
 need rebuilding for the next. It needs Lathe 1.20 beta or newer; 0.1 stays
 the stable choice.
@@ -284,6 +285,27 @@ doesn't count, and changes that arrive meanwhile come in one later call.
 extension's own language servers, those under `[language_servers.*]` in its
 `extension.toml`. It needs no capability. Only servers your extension started
 get the command, even if another server has the same name.
+
+## Agent threads (API 0.2, alpha)
+
+Hand a task to an agent: `start_agent_thread(title, prompt)` asks the user
+which agent to use (Lathe's own, or one of their external agents, the same
+picker as reviewing a pull request with an agent), then opens a new thread
+with it that starts with `prompt`. Needs `agent:threads`. New in
+0.2.0-alpha.3; older Lathe builds won't load an extension that declares it.
+
+```rust
+// In a view event or command handler:
+lathe_extension_api::start_agent_thread(
+    "Fix the failing test",
+    "Run `cargo test -p parser` and fix what fails. Don't commit.",
+)?;
+```
+
+The picker names your extension and the title, and nothing starts if the user
+dismisses it. Like `open_location`, it only works while handling something the
+user did. Titles are up to 100 characters, prompts up to 100,000. Put
+everything the agent needs in the prompt: it starts with nothing else.
 
 ## Testing
 

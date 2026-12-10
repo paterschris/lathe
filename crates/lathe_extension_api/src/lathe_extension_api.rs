@@ -78,6 +78,16 @@ pub fn execute_language_server_command(
     wit::lathe::extension0_2_0::language_servers::execute_command(server, command, arguments_json)
 }
 
+/// Asks the user which agent to use, then opens a new agent thread with it
+/// that starts with `prompt`. The picker shows your extension's name and
+/// `title`; nothing starts if the user dismisses it. Only works while
+/// handling something the user did: a command, a view event or a status item
+/// click. Titles are up to 100 characters and prompts up to 100,000. Needs
+/// `agent:threads`.
+pub fn start_agent_thread(title: &str, prompt: &str) -> Result<()> {
+    wit::lathe::extension0_2_0::agents::start_thread(title, prompt)
+}
+
 /// Sets the handler that runs when diagnostics change, with the names of the
 /// language servers whose diagnostics changed. Lathe waits for changes to
 /// pause before calling it. Needs `diagnostics:read`. Call it while the

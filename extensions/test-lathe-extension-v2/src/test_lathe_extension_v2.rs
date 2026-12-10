@@ -128,6 +128,12 @@ impl zed::Extension for TestLatheExtensionV2 {
         .expect("registering decorate");
 
         lathe_extension_api::on_file_event(|event, file| {
+            // A file event isn't something the user did, so this must fail.
+            let agent_from_event =
+                match lathe_extension_api::start_agent_thread("From an event", "Do something.") {
+                    Ok(()) => "allowed",
+                    Err(_) => "refused",
+                };
             let mut view = ViewBuilder::column();
             view.text(
                 &format!(
@@ -136,7 +142,8 @@ impl zed::Extension for TestLatheExtensionV2 {
                     lathe_extension_api::active_buffer()?.is_some()
                 ),
                 TextStyle::Body,
-            );
+            )
+            .text(&format!("agent_from_event={agent_from_event}"), TextStyle::Body);
             lathe_extension_api::update_view("file-events", &view.build())
         });
 
@@ -180,6 +187,16 @@ impl zed::Extension for TestLatheExtensionV2 {
             lathe_extension_api::on_diagnostics_changed(|_| Ok(()))
         })
         .expect("registering listen-late");
+
+        lathe_extension_api::register_command("ask-agent", "Ask Agent", || {
+            lathe_extension_api::start_agent_thread("Fix the TODOs", "Find and fix every TODO.")
+        })
+        .expect("registering ask-agent");
+
+        lathe_extension_api::register_command("ask-agent-badly", "Ask Agent Badly", || {
+            lathe_extension_api::start_agent_thread("", "No title")
+        })
+        .expect("registering ask-agent-badly");
 
         lathe_extension_api::register_command("command-own-server", "Command Own Server", || {
             let accepted = lathe_extension_api::execute_language_server_command(

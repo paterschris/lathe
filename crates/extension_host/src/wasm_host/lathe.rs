@@ -117,6 +117,8 @@ pub enum LatheCapability {
     UiDecorations,
     /// Read the diagnostics language servers report (API 0.2).
     DiagnosticsRead,
+    /// Start agent threads, after the user picks the agent (API 0.2).
+    AgentThreads,
 }
 
 impl LatheCapability {
@@ -133,6 +135,7 @@ impl LatheCapability {
             "ui:views" => Ok(Self::UiViews),
             "ui:decorations" => Ok(Self::UiDecorations),
             "diagnostics:read" => Ok(Self::DiagnosticsRead),
+            "agent:threads" => Ok(Self::AgentThreads),
             other => bail!("unknown Lathe capability {other:?}"),
         }
     }
@@ -150,6 +153,7 @@ impl LatheCapability {
             Self::UiViews => "ui:views",
             Self::UiDecorations => "ui:decorations",
             Self::DiagnosticsRead => "diagnostics:read",
+            Self::AgentThreads => "agent:threads",
         }
     }
 
@@ -167,6 +171,7 @@ impl LatheCapability {
             Self::UiViews => "Shows views",
             Self::UiDecorations => "Highlights text",
             Self::DiagnosticsRead => "Reads problems",
+            Self::AgentThreads => "Starts agent threads",
         }
     }
 
@@ -341,6 +346,17 @@ pub trait LatheUiDelegate: Send + Sync + 'static {
         items: Vec<PickItem>,
         cx: &mut AsyncApp,
     ) -> Result<futures::channel::oneshot::Receiver<Option<String>>>;
+    /// Opens the agent picker in the active window; picking an agent starts
+    /// a thread with it that begins with `prompt`.
+    fn start_agent_thread(
+        &self,
+        _extension_name: Arc<str>,
+        _title: String,
+        _prompt: String,
+        _cx: &mut AsyncApp,
+    ) -> Result<()> {
+        bail!("agent threads are not available here")
+    }
     /// Sends `workspace/executeCommand` to every running instance of the
     /// named language server that `extension_id` started, and resolves to
     /// how many accepted it.
@@ -1167,6 +1183,59 @@ fn to_wit_file_diagnostics(
                 code_url: diagnostic.code_url,
             })
             .collect(),
+    }
+}
+
+/// Longest agent thread title, in characters.
+pub const MAX_AGENT_THREAD_TITLE_CHARS: usize = 100;
+/// Longest first message for an agent thread, in characters.
+pub const MAX_AGENT_THREAD_PROMPT_CHARS: usize = 100_000;
+
+pub(super) fn validate_agent_thread(title: &str, prompt: &str) -> Result<()> {
+    if title.trim().is_empty() {
+        bail!("an agent thread needs a title");
+    }
+    if prompt.trim().is_empty() {
+        bail!("an agent thread needs a prompt");
+    }
+    if title.chars().count() > MAX_AGENT_THREAD_TITLE_CHARS {
+        bail!("agent thread titles are at most {MAX_AGENT_THREAD_TITLE_CHARS} characters");
+    }
+    if prompt.chars().count() > MAX_AGENT_THREAD_PROMPT_CHARS {
+        bail!("agent thread prompts are at most {MAX_AGENT_THREAD_PROMPT_CHARS} characters");
+    }
+    Ok(())
+}
+
+impl v0_2_0::lathe::extension0_2_0::agents::Host for WasmState {
+    async fn start_thread(
+        &mut self,
+        title: String,
+        prompt: String,
+    ) -> wasmtime::Result<Result<(), String>> {
+        if let Err(error) = self.lathe.require(LatheCapability::AgentThreads) {
+            return Ok(Err(error.to_string()));
+        }
+        // Like opening files: an extension can only ask while handling a
+        // click or command, so a thread never starts on its own.
+        if !self.lathe.running_command {
+            return Ok(Err(
+                "agent threads can only be started while handling something the user did: \
+                 a command, a view event or a status item click"
+                    .into(),
+            ));
+        }
+        if let Err(error) = validate_agent_thread(&title, &prompt) {
+            return Ok(Err(error.to_string()));
+        }
+        let Some(ui) = self.host.lathe_ui() else {
+            return Ok(Err("agent threads are not available here".to_string()));
+        };
+        let extension_name: Arc<str> = self.manifest.name.as_str().into();
+        let result = self
+            .on_main_thread(async move |cx| ui.start_agent_thread(extension_name, title, prompt, cx))
+            .await;
+        Ok(result.map_err(|error| format!("{error:#}")))
     }
 }
 
@@ -2030,6 +2099,19 @@ mod tests {
         assert_eq!(truncate_chars("héllo", 10), "héllo");
         assert_eq!(truncate_chars("héllo", 2), "hé…");
         assert_eq!(truncate_chars("", 0), "");
+    }
+
+    #[test]
+    fn test_validate_agent_thread() {
+        assert!(validate_agent_thread("Fix it", "Please fix it").is_ok());
+        assert!(validate_agent_thread(" ", "Please fix it").is_err());
+        assert!(validate_agent_thread("Fix it", "\n").is_err());
+        let long_title = "x".repeat(MAX_AGENT_THREAD_TITLE_CHARS + 1);
+        assert!(validate_agent_thread(&long_title, "Please fix it").is_err());
+        let long_prompt = "é".repeat(MAX_AGENT_THREAD_PROMPT_CHARS + 1);
+        assert!(validate_agent_thread("Fix it", &long_prompt).is_err());
+        let longest_prompt = "é".repeat(MAX_AGENT_THREAD_PROMPT_CHARS);
+        assert!(validate_agent_thread("Fix it", &longest_prompt).is_ok());
     }
 
     #[test]

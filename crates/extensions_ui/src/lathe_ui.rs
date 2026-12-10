@@ -322,6 +322,9 @@ fn capability_description(capability: LatheCapability) -> &'static str {
         LatheCapability::DiagnosticsRead => {
             "read the errors and warnings language servers report in your projects"
         }
+        LatheCapability::AgentThreads => {
+            "start agent threads with prompts it writes, after you pick which agent to use"
+        }
     }
 }
 
@@ -723,6 +726,29 @@ impl LatheUiDelegate for LatheUi {
             }
             cx.notify();
         });
+    }
+
+    fn start_agent_thread(
+        &self,
+        extension_name: Arc<str>,
+        title: String,
+        prompt: String,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
+        cx.update(|cx| {
+            let (window, _) =
+                active_workspace(cx).context("no open window to start the agent thread in")?;
+            let action = zed_actions::agent::StartThreadWithChosenAgent {
+                placeholder: format!("{extension_name}: {title}. Pick an agent…").into(),
+                title: title.into(),
+                prompt,
+            };
+            window
+                .update(cx, |_, window, cx| {
+                    window.dispatch_action(Box::new(action), cx);
+                })
+                .context("the window closed")
+        })
     }
 
     fn execute_language_server_command(
