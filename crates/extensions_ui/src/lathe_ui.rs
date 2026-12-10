@@ -112,9 +112,33 @@ pub fn init(cx: &mut App) {
             let Some(store) = ExtensionStore::try_global(cx) else {
                 return;
             };
-            store
-                .update(cx, |store, cx| store.dispatch_lathe_window_changed(cx))
+            let deliveries = store.update(cx, |store, cx| store.dispatch_lathe_window_changed(cx));
+            let Some(views) = cx
+                .try_global::<GlobalExtensionViews>()
+                .map(|views| views.0.clone())
+            else {
+                for (_, delivery) in deliveries {
+                    delivery.detach();
+                }
+                return;
+            };
+            for (extension_id, delivery) in deliveries {
+                views.update(cx, |views, cx| {
+                    views.start_window_redraw(extension_id.clone());
+                    cx.notify();
+                });
+                cx.spawn({
+                    let views = views.clone();
+                    async move |_, cx| {
+                        delivery.await;
+                        views.update(cx, |views, cx| {
+                            views.finish_window_redraw(&extension_id);
+                            cx.notify();
+                        });
+                    }
+                })
                 .detach();
+            }
         })
         .detach();
     })
@@ -550,6 +574,9 @@ pub struct ExtensionViews {
     /// How many surfaces show each view.
     shown: HashMap<(Arc<str>, Arc<str>), usize>,
     surface_sink: Option<SurfaceEventSink>,
+    /// Extensions told about a window switch whose handler hasn't finished,
+    /// counted in case switches overlap.
+    window_redraws: HashMap<Arc<str>, usize>,
 }
 
 impl ExtensionViews {
@@ -590,6 +617,29 @@ impl ExtensionViews {
                 sink(extension_id, LatheSurfaceEvent::ViewHidden(view_id), cx);
             }
         }
+    }
+
+    /// Records that `extension_id` is redrawing its panels for a newly
+    /// active window. Callers notify.
+    pub(crate) fn start_window_redraw(&mut self, extension_id: Arc<str>) {
+        *self.window_redraws.entry(extension_id).or_default() += 1;
+    }
+
+    /// Records that one of `extension_id`'s window switch handlers finished.
+    /// Callers notify.
+    pub(crate) fn finish_window_redraw(&mut self, extension_id: &Arc<str>) {
+        if let Some(count) = self.window_redraws.get_mut(extension_id) {
+            *count -= 1;
+            if *count == 0 {
+                self.window_redraws.remove(extension_id);
+            }
+        }
+    }
+
+    /// Whether `extension_id`'s panels may still be drawn for the previously
+    /// active window.
+    pub(crate) fn awaiting_window_redraw(&self, extension_id: &str) -> bool {
+        self.window_redraws.contains_key(extension_id)
     }
 
     /// Stores or replaces a view. Callers notify.

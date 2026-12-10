@@ -247,6 +247,19 @@ impl PickerDelegate for ReviewWithAgentDelegate {
         self.request.placeholder.to_string().into()
     }
 
+    // The picker hides its header when nothing matches, so the request is
+    // repeated there.
+    fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
+        Some(match &self.request.requested_by {
+            Some(requested_by) => format!(
+                "No agents match. {requested_by} asked for: {}",
+                self.request.title
+            )
+            .into(),
+            None => "No agents match".into(),
+        })
+    }
+
     fn render_header(
         &self,
         _window: &mut Window,
@@ -414,6 +427,25 @@ mod tests {
             cx.debug_bounds("agent-thread-request").is_some(),
             "the request stays visible while filtering"
         );
+        // With no agent left, the picker drops its header, and the empty
+        // state says who asked instead.
+        cx.update(|window, cx| {
+            picker.update(cx, |picker, cx| {
+                picker.set_query("no such agent", window, cx)
+            })
+        });
+        cx.run_until_parked();
+        let empty = cx.update(|window, cx| {
+            picker.update(cx, |picker, cx| picker.delegate.no_matches_text(window, cx))
+        });
+        assert_eq!(
+            empty.as_deref(),
+            Some("No agents match. Codacy for Lathe asked for: Fix 3 issues in panel.rs")
+        );
+        cx.update(|window, cx| {
+            picker.update(cx, |picker, cx| picker.set_query("claude", window, cx))
+        });
+        cx.run_until_parked();
         cx.dispatch_action(menu::Confirm);
         cx.run_until_parked();
         assert_eq!(

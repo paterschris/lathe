@@ -965,7 +965,16 @@ impl Focusable for ExtensionViewHost {
 
 impl Render for ExtensionViewHost {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let view = if self.follows_active_window && !window.is_window_active() {
+        // Right after the user switches to this window, the shared view is
+        // still drawn for the previous one until the extension redraws, so
+        // keep this window's own until then.
+        let keep_own = self.follows_active_window
+            && (!window.is_window_active()
+                || self
+                    .views
+                    .read(cx)
+                    .awaiting_window_redraw(&self.extension_id));
+        let view = if keep_own {
             self.last_active_view
                 .clone()
                 .or_else(|| self.current_view(cx))
@@ -1339,6 +1348,77 @@ mod tests {
             "the detail keeps its full width ({:?}); the label is what shrinks",
             detail.size.width
         );
+    }
+
+    #[gpui::test]
+    async fn test_panel_keeps_its_view_until_the_extension_redraws_for_its_window(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let row = |id: &str| {
+            validate(vec![
+                Node {
+                    kind: NodeKind::Column,
+                    children: vec![1],
+                },
+                leaf(NodeKind::ListItem {
+                    id: id.into(),
+                    label: id.into(),
+                    detail: None,
+                    icon: None,
+                    tooltip: None,
+                    selected: false,
+                    disabled: false,
+                    indent: 0,
+                    disclosure: Disclosure::None,
+                    menu: Vec::new(),
+                }),
+            ])
+            .expect("valid view")
+        };
+        let views = cx.new(|_| ExtensionViews::default());
+        views.update(cx, |views, cx| {
+            views.set_view("ext".into(), "main".into(), row("this-window"));
+            cx.notify();
+        });
+        let (_host, cx) = cx.add_window_view({
+            let views = views.clone();
+            move |window, cx| {
+                ExtensionViewHost::with_sink(
+                    "ext".into(),
+                    "main".into(),
+                    views,
+                    Arc::new(|_, _, _, _, _, _| {}),
+                    window,
+                    cx,
+                )
+                .follow_active_window(window, cx)
+            }
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| window.is_window_active()));
+        assert!(cx.debug_bounds("lathe-view-element-this-window").is_some());
+
+        // The user switched here, and the shared view still shows the window
+        // they left while the extension's handler runs.
+        views.update(cx, |views, cx| {
+            views.start_window_redraw("ext".into());
+            views.set_view("ext".into(), "main".into(), row("other-window"));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("lathe-view-element-this-window").is_some());
+        assert!(cx.debug_bounds("lathe-view-element-other-window").is_none());
+
+        // Once the handler is done, what it drew is this window's.
+        views.update(cx, |views, cx| {
+            views.set_view("ext".into(), "main".into(), row("redrawn"));
+            views.finish_window_redraw(&Arc::from("ext"));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("lathe-view-element-redrawn").is_some());
     }
 
     #[gpui::test]

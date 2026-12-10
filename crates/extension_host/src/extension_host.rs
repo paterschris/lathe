@@ -1749,12 +1749,17 @@ impl ExtensionStore {
     }
 
     /// Tells every extension with a panel that the user switched Lathe
-    /// windows, so panels can redraw for that window's folders. A handler
-    /// that runs longer than [`LATHE_EVENT_TIMEOUT`] is stopped and its
-    /// extension reloaded, and counts toward pausing its events.
-    pub fn dispatch_lathe_window_changed(&mut self, cx: &mut Context<Self>) -> Task<()> {
-        let targets = self
-            .wasm_extensions
+    /// windows, so panels can redraw for that window's folders. Returns one
+    /// task per extension told, which finishes once its handler does. A
+    /// handler that runs longer than [`LATHE_EVENT_TIMEOUT`] is stopped and
+    /// its extension reloaded right away, without waiting for the others, and
+    /// counts toward pausing its events.
+    pub fn dispatch_lathe_window_changed(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Vec<(Arc<str>, Task<()>)> {
+        let executor = cx.background_executor().clone();
+        self.wasm_extensions
             .iter()
             .filter(|(manifest, extension)| {
                 extension.lathe_listens_for_windows
@@ -1763,34 +1768,35 @@ impl ExtensionStore {
                     && !self.lathe_events_paused.contains(&manifest.id)
             })
             .map(|(manifest, extension)| (manifest.id.clone(), extension.clone()))
-            .collect::<Vec<_>>();
-        if targets.is_empty() {
-            return Task::ready(());
-        }
-        let executor = cx.background_executor().clone();
-        cx.spawn(async move |this, cx| {
-            let deliveries = targets.into_iter().map(|(extension_id, extension)| {
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|(extension_id, extension)| {
                 let executor = executor.clone();
-                async move {
-                    let outcome = extension
-                        .dispatch_lathe_window_changed(LATHE_EVENT_TIMEOUT, &executor)
-                        .await;
-                    (extension_id, extension.lathe_interrupt.clone(), outcome)
-                }
-            });
-            let outcomes = join_all(deliveries).await;
-            this.update(cx, |this, cx| {
-                for (extension_id, interrupt, outcome) in outcomes {
-                    if outcome.is_none() {
-                        // A trapped instance can't be called again.
-                        interrupt.interrupt();
-                        drop(this.reload(Some(extension_id.clone()), cx));
+                let task = cx.spawn({
+                    let extension_id = extension_id.clone();
+                    async move |this, cx| {
+                        let outcome = extension
+                            .dispatch_lathe_window_changed(LATHE_EVENT_TIMEOUT, &executor)
+                            .await;
+                        this.update(cx, |this, cx| {
+                            if outcome.is_none() {
+                                // A trapped instance can't be called again.
+                                extension.lathe_interrupt.interrupt();
+                                drop(this.reload(Some(extension_id.clone()), cx));
+                            }
+                            this.record_lathe_event_outcome(
+                                extension_id,
+                                "a window change",
+                                outcome,
+                                cx,
+                            );
+                        })
+                        .log_err();
                     }
-                    this.record_lathe_event_outcome(extension_id, "a window change", outcome, cx);
-                }
+                });
+                (extension_id, task)
             })
-            .log_err();
-        })
+            .collect()
     }
 
     fn record_lathe_event_outcome(

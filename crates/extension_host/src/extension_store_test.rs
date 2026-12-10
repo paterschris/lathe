@@ -5835,9 +5835,17 @@ async fn test_lathe_extension_v0_2_diagnostics(cx: &mut TestAppContext) {
     // Switching windows tells the extension, which reads the new window's
     // folders.
     *ui.window_folders.lock() = vec!["/work/app".to_string(), "/work/lib".to_string()];
-    store
-        .update(cx, |store, cx| store.dispatch_lathe_window_changed(cx))
-        .await;
+    let deliveries = store.update(cx, |store, cx| store.dispatch_lathe_window_changed(cx));
+    assert_eq!(
+        deliveries
+            .iter()
+            .map(|(extension_id, _)| extension_id.as_ref())
+            .collect::<Vec<_>>(),
+        vec!["test-lathe-extension-v2"]
+    );
+    for (_, delivery) in deliveries {
+        delivery.await;
+    }
     let window_text = ui
         .views
         .lock()
