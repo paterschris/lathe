@@ -5564,6 +5564,59 @@ async fn test_lathe_extension_v0_2_diagnostics(cx: &mut TestAppContext) {
         ]
     );
 
+    // Dropping the task doesn't cancel the delivery. A cancelled one would
+    // leave the extension marked busy and deaf to every later change.
+    ui.views.lock().clear();
+    drop(store.update(cx, |store, cx| {
+        store.dispatch_lathe_diagnostics_changed(servers(&["rust-analyzer"]), cx)
+    }));
+    let diagnostics_view = (
+        Arc::<str>::from("test-lathe-extension-v2"),
+        Arc::<str>::from("diagnostics"),
+    );
+    for _ in 0..1500 {
+        cx.run_until_parked();
+        if ui.views.lock().contains_key(&diagnostics_view) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        view_texts(),
+        vec![
+            "changed rust-analyzer".to_string(),
+            "rust-analyzer src/main.rs 2:5 Severity::Error mismatched types".to_string(),
+        ]
+    );
+    // If the dropped delivery hasn't finished yet, this change is merged
+    // and follows it, so wait for it rather than for this task.
+    drop(store.update(cx, |store, cx| {
+        store.dispatch_lathe_diagnostics_changed(servers(&["codacy"]), cx)
+    }));
+    for _ in 0..1500 {
+        cx.run_until_parked();
+        let in_flight = store.read_with(cx, |store, _| {
+            store
+                .lathe_diagnostics_in_flight
+                .contains_key("test-lathe-extension-v2")
+        });
+        if view_texts()[0] == "changed codacy" && !in_flight {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        view_texts()[0],
+        "changed codacy",
+        "later changes still arrive"
+    );
+    assert!(
+        !store.read_with(cx, |store, _| store
+            .lathe_diagnostics_in_flight
+            .contains_key("test-lathe-extension-v2")),
+        "the extension isn't left marked busy"
+    );
+
     // An extension may command its own language servers, and only those.
     let run = |command: &'static str, cx: &mut TestAppContext| {
         store.update(cx, |store, cx| {

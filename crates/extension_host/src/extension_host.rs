@@ -1580,7 +1580,9 @@ impl ExtensionStore {
     /// [`Self::redeliver_lathe_diagnostics`]. Each extension's result is
     /// handled as soon as it arrives, so one that is busy (say, with a
     /// command waiting on the user) doesn't hold up the others. The task
-    /// finishes once every extension's delivery has.
+    /// finishes once every extension's delivery has; dropping it doesn't
+    /// cancel them, since a cancelled delivery would leave its extension
+    /// marked busy and deaf to every later change.
     pub fn dispatch_lathe_diagnostics_changed(
         &mut self,
         servers: BTreeSet<String>,
@@ -1625,6 +1627,7 @@ impl ExtensionStore {
                     .insert(extension_id.clone(), BTreeSet::new());
                 let servers = servers.clone();
                 let executor = executor.clone();
+                let (done_tx, done_rx) = oneshot::channel::<()>();
                 cx.spawn(async move |this, cx| {
                     let outcome = extension
                         .dispatch_lathe_diagnostics_changed(
@@ -1648,7 +1651,10 @@ impl ExtensionStore {
                     if let Some(redelivery) = redelivery {
                         redelivery.await;
                     }
+                    done_tx.send(()).ok();
                 })
+                .detach();
+                done_rx
             })
             .collect::<Vec<_>>();
         cx.background_spawn(async move {
