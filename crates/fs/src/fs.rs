@@ -566,11 +566,17 @@ impl FileHandle for std::fs::File {
         let fd = self.as_fd();
         // SAFETY: `kinfo_file` is a plain C struct, valid when zeroed.
         let mut kif: libc::kinfo_file = unsafe { std::mem::zeroed() };
-        kif.kf_structsize = libc::KINFO_FILE_SIZE;
+        // Our real buffer size, not `libc::KINFO_FILE_SIZE`: that constant is only
+        // defined for x86 targets and could disagree with libc's struct layout.
+        kif.kf_structsize = std::mem::size_of::<libc::kinfo_file>() as libc::c_int;
 
+        // SAFETY: the kernel fails with EINVAL unless `kf_structsize` equals its own
+        // `sizeof(struct kinfo_file)`, and otherwise copies out exactly that many
+        // bytes, so it never writes past `kif`.
         let result = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_KINFO, &raw mut kif) };
         anyhow::ensure!(result != -1, "fcntl returned -1");
 
+        // Bounded by the array length, so a path without a NUL can't overrun.
         let path_bytes: Vec<u8> = kif
             .kf_path
             .iter()
