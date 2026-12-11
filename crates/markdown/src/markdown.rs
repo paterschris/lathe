@@ -5444,7 +5444,7 @@ mod tests {
         Background, DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, LineLayout,
         Modifiers, NoopTextSystem, PlatformTextSystem, RenderGlyphParams, RenderImage, ScrollDelta,
         ScrollEvent, Size, TestAppContext, TestDispatcher, TextRenderingMode, TouchPhase,
-        UpdateGlobal, VisualTestContext, WindowHandle, size,
+        UpdateGlobal, VisualTestContext, size,
     };
     use language::{Language, LanguageConfig, LanguageMatcher};
     use std::borrow::Cow;
@@ -8179,32 +8179,28 @@ mod tests {
         });
         cx.run_until_parked();
 
-        let zoomed_window = cx.add_window(|_, _| TestWindow);
-        let other_window = cx.add_window(|_, _| TestWindow);
-        let preview_size = |window: &WindowHandle<TestWindow>, cx: &mut TestAppContext| {
-            window
-                .update(cx, |_, window, cx| {
-                    ThemeSettings::get_global(cx).markdown_preview_font_size_in_window(window, cx)
-                })
-                .unwrap()
+        let mut zoomed_window =
+            VisualTestContext::from_window(*cx.add_window(|_, _| TestWindow), cx);
+        let mut other_window =
+            VisualTestContext::from_window(*cx.add_window(|_, _| TestWindow), cx);
+        let preview_size = |window_cx: &mut VisualTestContext| {
+            window_cx.update(|window, cx| {
+                ThemeSettings::get_global(cx).markdown_preview_font_size_in_window(window, cx)
+            })
         };
 
-        zoomed_window
-            .update(cx, |_, window, cx| {
-                theme_settings::adjust_all_ui_font_sizes(window, cx, px(2.0));
-            })
-            .unwrap();
+        zoomed_window.update(|window, cx| {
+            theme_settings::adjust_all_ui_font_sizes(window, cx, px(2.0));
+        });
 
-        assert_eq!(preview_size(&zoomed_window, cx), px(20.0));
-        assert_eq!(preview_size(&other_window, cx), px(18.0));
+        assert_eq!(preview_size(&mut zoomed_window), px(20.0));
+        assert_eq!(preview_size(&mut other_window), px(18.0));
 
-        zoomed_window
-            .update(cx, |_, window, cx| {
-                theme_settings::reset_all_font_sizes(window, cx);
-            })
-            .unwrap();
+        zoomed_window.update(|window, cx| {
+            theme_settings::reset_all_font_sizes(window, cx);
+        });
 
-        assert_eq!(preview_size(&zoomed_window, cx), px(18.0));
+        assert_eq!(preview_size(&mut zoomed_window), px(18.0));
     }
 
     #[gpui::test]
