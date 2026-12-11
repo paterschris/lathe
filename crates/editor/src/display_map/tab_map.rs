@@ -12,7 +12,10 @@ const MAX_EXPANSION_COLUMN: u32 = 256;
 const MAX_ROW_SCAN_CHUNKS: usize = 8;
 
 // Handles a tab width <= 128
-const SPACES: &[u8; rope::Chunk::MASK_BITS] = &[b' '; _];
+const SPACES: &str = match str::from_utf8(&[b' '; rope::Chunk::MASK_BITS]) {
+    Ok(spaces) => spaces,
+    Err(_) => panic!("ASCII spaces are valid UTF-8"),
+};
 const MAX_TABS: NonZeroU32 = NonZeroU32::new(SPACES.len() as u32).unwrap();
 
 /// Keeps track of hard tabs in a text buffer.
@@ -337,7 +340,7 @@ impl TabSnapshot {
             max_output_position: range.end.0,
             tab_size: self.tab_size,
             chunk: Chunk {
-                text: unsafe { std::str::from_utf8_unchecked(&SPACES[..to_next_stop as usize]) },
+                text: &SPACES[..to_next_stop as usize],
                 is_tab: true,
                 chars: u128::MAX.unbounded_shr(u128::BITS - to_next_stop),
                 ..Default::default()
@@ -722,7 +725,7 @@ impl TabChunks<'_> {
         self.output_position = range.start.0;
         self.max_output_position = range.end.0;
         self.chunk = Chunk {
-            text: unsafe { std::str::from_utf8_unchecked(&SPACES[..to_next_stop as usize]) },
+            text: &SPACES[..to_next_stop as usize],
             is_tab: true,
             chars: u128::MAX.unbounded_shr(u128::BITS - to_next_stop),
             ..Default::default()
@@ -771,7 +774,7 @@ impl<'a> Iterator for TabChunks<'a> {
             self.output_position = next_output_position;
 
             return Some(Chunk {
-                text: unsafe { std::str::from_utf8_unchecked(&SPACES[..len as usize]) },
+                text: &SPACES[..len as usize],
                 is_tab: true,
                 chars: u128::MAX.unbounded_shr(u128::BITS - len),
                 tabs: 0,

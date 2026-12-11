@@ -183,7 +183,8 @@ unsafe extern "system" fn wnd_proc(
         WM_JOB_UPDATED => with_dialog_data(hwnd, |data| {
             let progress_bar = data.borrow().progress_bar;
             unsafe { SendMessageW(HWND(progress_bar as _), PBM_STEPIT, None, None) }
-        }),
+        })
+        .unwrap_or(LRESULT(0)),
         WM_TERMINATE => {
             with_dialog_data(hwnd, |data| {
                 if let Ok(result) = data.borrow_mut().rx.recv()
@@ -205,15 +206,17 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-fn with_dialog_data<F, T>(hwnd: HWND, f: F) -> T
+fn with_dialog_data<F, T>(hwnd: HWND, f: F) -> Option<T>
 where
     F: FnOnce(&RefCell<DialogInfo>) -> T,
 {
-    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<DialogInfo> };
-    let data = unsafe { Box::from_raw(raw) };
-    let result = f(data.as_ref());
-    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(data) as _) };
-    result
+    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<DialogInfo> };
+    // Borrow instead of rebuilding the `Box`: a panic in `f` would otherwise free
+    // the data while the window still points at it.
+    // SAFETY: the only non-null value ever stored here is the leaked
+    // `Box<RefCell<DialogInfo>>` from WM_NCCREATE, which is never freed.
+    let data = unsafe { raw.as_ref() }?;
+    Some(f(data))
 }
 
 fn get_system_ui_font_name() -> String {
