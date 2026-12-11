@@ -103,6 +103,10 @@ pub struct EditorSettingsContent {
     ///
     /// Default: false
     pub mouse_wheel_zoom: Option<bool>,
+    /// Which font sizes the mouse wheel zoom changes when `mouse_wheel_zoom` is enabled.
+    ///
+    /// Default: all
+    pub mouse_wheel_zoom_scope: Option<MouseWheelZoomScope>,
     /// Scroll sensitivity multiplier for fast scrolling. This multiplier is applied
     /// to both the horizontal and vertical delta values while scrolling. Fast scrolling
     /// happens when a user holds the alt or option key while scrolling.
@@ -699,6 +703,32 @@ pub enum DoubleClickInMultibuffer {
     /// Open the excerpt clicked as a new buffer in the new tab, if no `alt` modifier was pressed during double click.
     /// Otherwise, behave as a regular buffer and select the whole word.
     Open,
+}
+
+/// Which font sizes the mouse wheel zoom changes.
+#[derive(
+    Default,
+    Copy,
+    Clone,
+    Debug,
+    Serialize,
+    Deserialize,
+    PartialEq,
+    Eq,
+    JsonSchema,
+    MergeFrom,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseWheelZoomScope {
+    /// Zoom the editor, terminal, agent panel, git panel, and the rest of the UI together.
+    #[default]
+    All,
+    /// Zoom only the buffer font sizes (editor, terminal, agent messages, git commit message).
+    Buffer,
+    /// Zoom only the UI font sizes (docks, panels, agent panel UI, markdown preview).
+    Ui,
 }
 
 /// When to show the minimap thumb.

@@ -31,18 +31,19 @@ pub use crate::settings::{
     AgentBufferFontSize, AgentUiFontSize, BufferLineHeight, FontFamilyName,
     GitCommitBufferFontSize, IconThemeName, IconThemeSelection, MarkdownPreviewFontSize,
     ThemeAppearanceMode, ThemeName, ThemeSelection, ThemeSettings, adjust_agent_buffer_font_size,
-    adjust_agent_ui_font_size, adjust_all_font_sizes, adjust_buffer_font_size,
-    adjust_git_commit_buffer_font_size, adjust_markdown_preview_font_size, adjust_ui_font_size,
-    adjusted_font_size, appearance_to_mode, buffer_line_height_from_settings, clamp_font_size,
-    clear_window_font_overrides, default_theme, observe_buffer_font_size_adjustment,
-    reset_agent_buffer_font_size, reset_agent_ui_font_size, reset_all_font_sizes,
-    reset_buffer_font_size, reset_git_commit_buffer_font_size, reset_markdown_preview_font_size,
-    reset_ui_font_size, set_icon_theme, set_mode, set_theme, setup_ui_font,
+    adjust_agent_ui_font_size, adjust_all_buffer_font_sizes, adjust_all_font_sizes,
+    adjust_all_ui_font_sizes, adjust_buffer_font_size, adjust_git_commit_buffer_font_size,
+    adjust_markdown_preview_font_size, adjust_ui_font_size, adjusted_font_size, appearance_to_mode,
+    buffer_line_height_from_settings, clamp_font_size, clear_window_font_overrides, default_theme,
+    observe_buffer_font_size_adjustment, reset_agent_buffer_font_size, reset_agent_ui_font_size,
+    reset_all_font_sizes, reset_buffer_font_size, reset_git_commit_buffer_font_size,
+    reset_markdown_preview_font_size, reset_ui_font_size, set_icon_theme, set_mode, set_theme,
+    setup_ui_font,
 };
 use crate::settings::{
     reset_agent_buffer_font_size_for_all_windows, reset_agent_ui_font_size_for_all_windows,
     reset_buffer_font_size_for_all_windows, reset_git_commit_buffer_font_size_for_all_windows,
-    reset_ui_font_size_for_all_windows,
+    reset_markdown_preview_font_size_for_all_windows, reset_ui_font_size_for_all_windows,
 };
 pub use theme::UiDensity;
 
@@ -155,7 +156,7 @@ pub fn init(themes_to_load: LoadThemes, cx: &mut App) {
 
         if markdown_preview_font_size_settings != prev_markdown_preview_font_size_settings {
             prev_markdown_preview_font_size_settings = markdown_preview_font_size_settings;
-            reset_markdown_preview_font_size(cx);
+            reset_markdown_preview_font_size_for_all_windows(cx);
         }
 
         if theme_name != prev_theme_name || theme_overrides != prev_theme_overrides {

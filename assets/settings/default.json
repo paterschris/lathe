@@ -787,6 +787,14 @@
   // Whether to zoom the editor font size with the mouse wheel
   // while holding the primary modifier key (Cmd on macOS, Ctrl on other platforms).
   "mouse_wheel_zoom": false,
+  // Which font sizes the mouse wheel zoom changes. Possible values:
+  // 1. Everything: editor, terminal, agent panel, git panel, and the rest of the UI:
+  //    "all" (default)
+  // 2. Only the buffer font sizes (editor, terminal, agent messages, git commit message):
+  //    "buffer"
+  // 3. Only the UI font sizes (docks, panels, agent panel UI, markdown preview):
+  //    "ui"
+  "mouse_wheel_zoom_scope": "all",
   // Scroll sensitivity multiplier for fast scrolling. This multiplier is applied
   // to both the horizontal and vertical delta values while scrolling. Fast scrolling
   // happens when a user holds the alt or option key while scrolling.

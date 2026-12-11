@@ -519,11 +519,7 @@ impl EditorElement {
                             ScrollDelta::Lines(lines) => lines.y,
                         };
 
-                        if delta_y > 0.0 {
-                            theme_settings::adjust_all_font_sizes(window, cx, px(1.0));
-                        } else if delta_y < 0.0 {
-                            theme_settings::adjust_all_font_sizes(window, cx, px(-1.0));
-                        }
+                        EditorSettings::zoom_with_mouse_wheel(delta_y, window, cx);
 
                         cx.stop_propagation();
                     } else {

@@ -755,8 +755,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
         let diagnostic_summary =
             cx.new(|cx| diagnostics::items::DiagnosticIndicator::new(workspace, cx));
         let active_file_name = cx.new(|_| workspace::active_file_name::ActiveFileName::new());
-        let activity_indicator =
-            activity_indicator::ActivityIndicator::new(workspace, window, cx);
+        let activity_indicator = activity_indicator::ActivityIndicator::new(workspace, window, cx);
         let active_buffer_encoding =
             cx.new(|_| encoding_selector::ActiveBufferEncoding::new(workspace));
         let active_buffer_language =
@@ -5522,6 +5521,59 @@ mod tests {
             decreased_font_size.1 < increased_font_size.1,
             "UI font-size should zoom together with the editor"
         );
+
+        let zoom_in_with_scope = |scope: settings::MouseWheelZoomScope,
+                                  cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.editor.mouse_wheel_zoom_scope = Some(scope);
+                    });
+                });
+            });
+            let before = cx.update(|window, cx| {
+                let theme_settings = ThemeSettings::get_global(cx);
+                (
+                    theme_settings
+                        .buffer_font_size_in_window(window, cx)
+                        .as_f32(),
+                    theme_settings.ui_font_size_in_window(window, cx).as_f32(),
+                )
+            });
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+            cx.simulate_event(gpui::ScrollEvent {
+                position: mouse_position,
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(1.))),
+                modifiers: event_modifiers,
+                ..Default::default()
+            });
+            let after = cx.update(|window, cx| {
+                let theme_settings = ThemeSettings::get_global(cx);
+                (
+                    theme_settings
+                        .buffer_font_size_in_window(window, cx)
+                        .as_f32(),
+                    theme_settings.ui_font_size_in_window(window, cx).as_f32(),
+                )
+            });
+            (before, after)
+        };
+
+        let (before, after) = zoom_in_with_scope(settings::MouseWheelZoomScope::Buffer, cx);
+        assert!(
+            after.0 > before.0,
+            "Buffer scope should zoom the editor buffer font-size"
+        );
+        assert_eq!(after.1, before.1, "Buffer scope should leave the UI alone");
+
+        let (before, after) = zoom_in_with_scope(settings::MouseWheelZoomScope::Ui, cx);
+        assert_eq!(
+            after.0, before.0,
+            "UI scope should leave the editor buffer alone"
+        );
+        assert!(after.1 > before.1, "UI scope should zoom the UI font-size");
 
         // Disable mouse_wheel_zoom again and verify zoom stops working.
         cx.update(|_, cx| {

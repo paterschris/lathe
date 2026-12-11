@@ -5124,6 +5124,29 @@ Positive `float` values
 
 `boolean` values
 
+### Mouse Wheel Zoom Scope
+
+- Description: Which font sizes the mouse wheel zoom changes when `mouse_wheel_zoom` is enabled.
+- Setting: `mouse_wheel_zoom_scope`
+- Default: `"all"`
+
+**Options**
+
+1. `"all"`: Zoom the editor, terminal, agent panel, git panel, and the rest of the UI together.
+2. `"buffer"`: Zoom only the buffer font sizes (editor, terminal, agent messages, git commit message). This matches upstream Zed.
+3. `"ui"`: Zoom only the UI font sizes (docks, panels, agent panel UI, markdown preview).
+
+Open the Settings Editor with {#action zed::OpenSettings} and search for "Mouse Wheel Zoom Scope", under Editor > Scrolling. It only applies while "Mouse Wheel Zoom" is on.
+
+Or add this to your `settings.json`:
+
+```json [settings]
+{
+  "mouse_wheel_zoom": true,
+  "mouse_wheel_zoom_scope": "buffer"
+}
+```
+
 ### Fast Scroll Sensitivity
 
 - Description: Scroll sensitivity multiplier for fast scrolling. This multiplier is applied to both the horizontal and vertical delta values while scrolling. Fast scrolling happens when a user holds the alt or option key while scrolling.
