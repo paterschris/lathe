@@ -474,7 +474,8 @@ where
 }
 
 #[must_use]
-pub struct LogErrorFuture<F>(F, log::Level, core::panic::Location<'static>);
+#[pin_project::pin_project]
+pub struct LogErrorFuture<F>(#[pin] F, log::Level, core::panic::Location<'static>);
 
 impl<F, T, E> Future for LogErrorFuture<F>
 where
@@ -486,7 +487,7 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
         let level = self.1;
         let location = self.2;
-        let inner = unsafe { Pin::new_unchecked(&mut self.get_unchecked_mut().0) };
+        let inner = self.project().0;
         match inner.poll(cx) {
             Poll::Ready(output) => Poll::Ready(match output {
                 Ok(output) => Some(output),
@@ -501,7 +502,8 @@ where
 }
 
 #[must_use]
-pub struct LogErrorWithBacktraceFuture<F>(F, log::Level, core::panic::Location<'static>);
+#[pin_project::pin_project]
+pub struct LogErrorWithBacktraceFuture<F>(#[pin] F, log::Level, core::panic::Location<'static>);
 
 impl<F, T, E> Future for LogErrorWithBacktraceFuture<F>
 where
@@ -513,7 +515,7 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
         let level = self.1;
         let location = self.2;
-        let inner = unsafe { Pin::new_unchecked(&mut self.get_unchecked_mut().0) };
+        let inner = self.project().0;
         match inner.poll(cx) {
             Poll::Ready(output) => Poll::Ready(match output {
                 Ok(output) => Some(output),
@@ -531,7 +533,8 @@ where
     }
 }
 
-pub struct UnwrapFuture<F>(F);
+#[pin_project::pin_project]
+pub struct UnwrapFuture<F>(#[pin] F);
 
 impl<F, T, E> Future for UnwrapFuture<F>
 where
@@ -541,7 +544,7 @@ where
     type Output = T;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
-        let inner = unsafe { Pin::new_unchecked(&mut self.get_unchecked_mut().0) };
+        let inner = self.project().0;
         match inner.poll(cx) {
             Poll::Ready(result) => Poll::Ready(result.unwrap()),
             Poll::Pending => Poll::Pending,

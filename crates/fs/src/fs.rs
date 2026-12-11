@@ -27,7 +27,7 @@ use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[cfg(target_os = "macos")]
 use std::mem::MaybeUninit;
 
 use async_tar::Archive;
@@ -561,23 +561,27 @@ impl FileHandle for std::fs::File {
 
     #[cfg(target_os = "freebsd")]
     fn current_path(&self, _: &Arc<dyn Fs>) -> Result<PathBuf> {
-        use std::{
-            ffi::{CStr, OsStr},
-            os::unix::ffi::OsStrExt,
-        };
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
         let fd = self.as_fd();
-        let mut kif = MaybeUninit::<libc::kinfo_file>::uninit();
+        // SAFETY: `kinfo_file` is a plain C struct, valid when zeroed.
+        let mut kif: libc::kinfo_file = unsafe { std::mem::zeroed() };
         kif.kf_structsize = libc::KINFO_FILE_SIZE;
 
-        let result = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_KINFO, kif.as_mut_ptr()) };
+        let result = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_KINFO, &raw mut kif) };
         anyhow::ensure!(result != -1, "fcntl returned -1");
 
-        // SAFETY: `fcntl` will initialize the kif.
-        let c_str = unsafe { CStr::from_ptr(kif.assume_init().kf_path.as_ptr()) };
-        anyhow::ensure!(!c_str.is_empty(), "Could find a path for the file handle");
-        let path = PathBuf::from(OsStr::from_bytes(c_str.to_bytes()));
-        Ok(path)
+        let path_bytes: Vec<u8> = kif
+            .kf_path
+            .iter()
+            .take_while(|&&byte| byte != 0)
+            .map(|&byte| byte as u8)
+            .collect();
+        anyhow::ensure!(
+            !path_bytes.is_empty(),
+            "Could find a path for the file handle"
+        );
+        Ok(PathBuf::from(OsStr::from_bytes(&path_bytes)))
     }
 
     #[cfg(target_os = "windows")]

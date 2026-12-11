@@ -209,11 +209,12 @@ fn with_dialog_data<F, T>(hwnd: HWND, f: F) -> T
 where
     F: FnOnce(&RefCell<DialogInfo>) -> T,
 {
-    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<DialogInfo> };
-    let data = unsafe { Box::from_raw(raw) };
-    let result = f(data.as_ref());
-    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(data) as _) };
-    result
+    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<DialogInfo> };
+    // Borrow instead of rebuilding the `Box`: a panic in `f` would otherwise free
+    // the data while the window still points at it. WM_NCCREATE stores this
+    // pointer before any message that reaches here, and it is never freed.
+    let data = unsafe { &*raw };
+    f(data)
 }
 
 fn get_system_ui_font_name() -> String {

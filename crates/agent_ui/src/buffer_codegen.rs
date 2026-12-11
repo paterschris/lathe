@@ -1521,7 +1521,7 @@ where
 
 impl<T> Stream for StripInvalidSpans<T>
 where
-    T: Stream<Item = Result<String>>,
+    T: Stream<Item = Result<String>> + Unpin,
 {
     type Item = Result<String>;
 
@@ -1529,11 +1529,10 @@ where
         const CODE_BLOCK_DELIMITER: &str = "```";
         const CURSOR_SPAN: &str = "<|CURSOR|>";
 
-        let this = unsafe { self.get_unchecked_mut() };
+        let this = self.get_mut();
         loop {
             if !this.stream_done {
-                let mut stream = unsafe { Pin::new_unchecked(&mut this.stream) };
-                match stream.as_mut().poll_next(cx) {
+                match this.stream.poll_next_unpin(cx) {
                     Poll::Ready(Some(Ok(chunk))) => {
                         this.buffer.push_str(&chunk);
                     }

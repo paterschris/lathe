@@ -10,6 +10,7 @@ doctest = false
 
 [dependencies]
 log = { workspace = true, features = ["serde"] }
+pin-project = "1.1.10"
 anyhow.workspace = true
 rustc-hash.workspace = true
 
