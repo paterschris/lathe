@@ -2,6 +2,44 @@
 
 Most recent releases first. Beta releases (`-beta` suffix) ship as GitHub pre-releases and typically batch new features ahead of a stable cut.
 
+## v1.29.0-beta - 2026-12-10
+
+Mostly merge tool work from coledeb, Git Graph branch filters, and a bigger extension API. Plus a couple of fixes for running Stable and Beta side by side.
+
+### Editor and git
+
+- **Git Graph branch filters.** A Local Only toggle, or pick exactly which branches to show. The branch you're on stays in the leftmost lane with its current commit highlighted.
+- **Choose what mouse wheel zoom scales.** `"mouse_wheel_zoom_scope"` is `"all"` (default), `"buffer"` or `"ui"`. It's in the settings UI under Editor > Scrolling. Markdown Preview zoom now stays in the window you zoomed it in.
+- File icons in the Git Panel are on by default. Toggle in View Options.
+- The pull request panel's "my reviews" filter also lists PRs you opened, with their reviewer verdicts.
+
+### `lathe --merge`
+
+- Files without conflict markers (chezmoi's, for example) let you step through changes like conflicts, and each one is marked in the scrollbar. The side panes only highlight what that side changed.
+- **`--finish-on-close`.** Closing the merge editor finishes the merge. Without it, closing the window used to hang `lathe --merge`, and quitting Lathe mid-merge reported success. Both fixed.
+
+### Agent
+
+- `language_models."zed.dev".show_models: false` hides Zed-hosted models from the picker without signing you out.
+- Two opt-in ACP extensions for agent authors: agents can hear when you reject their edits (or undo the reject), and can start new sessions on their own defaults instead of your last picks.
+
+### Extensions
+
+API `0.2.0-alpha.3` is on crates.io. New since alpha.1:
+
+- Read language server diagnostics and get told when they change.
+- Send commands to your own extension's language servers.
+- Start an agent thread with a prompt. The user picks the agent first.
+- Panels can show the folders of whichever window you're in.
+
+An extension's language server also starts again after the extension is rebuilt or updated. It used to stay stopped.
+
+### Fixes
+
+- `allow_binary_downloads` and `prompt_before_binary_downloads` cover Node.js and npm downloads again. That broke in 1.28.0.
+- Lathe and Lathe Beta write to separate log files now. Before, Beta could clear Stable's telemetry log when both were running.
+- Extension panel rows don't cut off their counts any more, and a dock side with one extension panel names it in the tooltip.
+
 ## v1.28.0 - 2026-12-07
 
 Everything from the 1.25, 1.26 and 1.27 betas, plus a batch that landed after 1.27.0-beta. A lot of the new stuff this time is from coledeb, Lathe's first outside contributor.
