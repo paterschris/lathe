@@ -95,7 +95,7 @@ pub fn init(cx: &mut App) {
             .map(|worktree| worktree.read(cx).id())
             .collect::<Vec<_>>();
         for worktree_id in worktree_ids {
-            learn_canonical_root(project, worktree_id, eligible.clone(), cx);
+            follow_worktree_root(project, worktree_id, eligible.clone(), cx);
         }
         cx.subscribe_self(move |project, event, cx| match event {
             project::Event::WorktreeUpdatedEntries(worktree_id, changes) => {
@@ -115,7 +115,7 @@ pub fn init(cx: &mut App) {
                 }
             }
             project::Event::WorktreeAdded(worktree_id) => {
-                learn_canonical_root(project, *worktree_id, eligible.clone(), cx);
+                follow_worktree_root(project, *worktree_id, eligible.clone(), cx);
             }
             project::Event::WorktreeRemoved(worktree_id) => {
                 eligible.borrow_mut().forget(*worktree_id);
@@ -128,6 +128,35 @@ pub fn init(cx: &mut App) {
         .detach();
     })
     .detach();
+}
+
+/// Learns a folder's real path now and again whenever the folder moves:
+/// a moved folder keeps its worktree, and the project doesn't pass the
+/// worktree's move on.
+fn follow_worktree_root(
+    project: &Project,
+    worktree_id: WorktreeId,
+    eligible: Rc<RefCell<EligibleFiles>>,
+    cx: &mut Context<Project>,
+) {
+    let Some(worktree) = project.worktree_for_id(worktree_id, cx) else {
+        return;
+    };
+    cx.subscribe(&worktree, {
+        let eligible = eligible.clone();
+        move |project, _, event, cx| {
+            if let worktree::Event::UpdatedRootAbsPath { .. } = event {
+                // The old real path is wrong now; the folder's own path
+                // stands in until the new one is known.
+                cx.global_mut::<LatheWorkspaceState>()
+                    .canonical_roots
+                    .remove(&worktree_id);
+                learn_canonical_root(project, worktree_id, eligible.clone(), cx);
+            }
+        }
+    })
+    .detach();
+    learn_canonical_root(project, worktree_id, eligible, cx);
 }
 
 /// Looks up a folder's path with symlinks resolved, then re-checks its
@@ -154,6 +183,10 @@ fn learn_canonical_root(
                 let Some(worktree) = project.worktree_for_id(worktree_id, cx) else {
                     return;
                 };
+                // Moved again meanwhile: a later lookup has the right path.
+                if worktree.read(cx).abs_path() != abs_path {
+                    return;
+                }
                 cx.global_mut::<LatheWorkspaceState>()
                     .canonical_roots
                     .insert(worktree_id, root.clone());

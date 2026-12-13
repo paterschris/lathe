@@ -332,3 +332,55 @@ async fn test_symlinked_folders(cx: &mut TestAppContext) {
         .expect_err("open buffer of a deleted private file");
     assert!(format!("{error:#}").contains("private"), "{error:#}");
 }
+
+#[gpui::test]
+async fn test_moved_folder(cx: &mut TestAppContext) {
+    let (fs, _project, _workspace) = setup(cx).await;
+    // Opened through a symlink, so judging symlinks needs the folder's
+    // real path, not the path it was opened at.
+    fs.insert_tree("/real", json!({ "a.rs": "// a" })).await;
+    fs.insert_symlink("/real/alias.rs", PathBuf::from("/real/a.rs"))
+        .await;
+    fs.insert_symlink("/lnk", PathBuf::from("/real")).await;
+    let project = Project::test(fs.clone(), [Path::new("/lnk")], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    window
+        .update(cx, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    let found_paths = |cx: &mut TestAppContext| {
+        cx.update(|cx| find_files("**/*.rs".into(), 100, Some(window.into()), cx))
+            .unwrap()
+            .into_iter()
+            .map(|file| file.path)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(found_paths(cx), vec!["a.rs", "alias.rs"]);
+
+    // The folder moves, still behind a symlink, with its inside symlink
+    // still leading inside it, as a relative symlink would.
+    fs.rename(Path::new("/real"), Path::new("/real2"), Default::default())
+        .await
+        .unwrap();
+    fs.remove_file(Path::new("/real2/alias.rs"), Default::default())
+        .await
+        .unwrap();
+    fs.insert_symlink("/real2/alias.rs", PathBuf::from("/real2/a.rs"))
+        .await;
+    fs.insert_symlink("/lnk2", PathBuf::from("/real2")).await;
+    let worktree = project.read_with(cx, |project, cx| {
+        project.worktrees(cx).next().expect("the folder")
+    });
+    worktree.update(cx, |worktree, cx| {
+        worktree
+            .as_local_mut()
+            .expect("a local folder")
+            .update_abs_path_and_refresh(util::paths::SanitizedPath::new_arc("/lnk2"), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        found_paths(cx),
+        vec!["a.rs", "alias.rs"],
+        "symlinks are judged against where the folder really is now"
+    );
+}

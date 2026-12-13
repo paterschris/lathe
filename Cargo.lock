@@ -6413,6 +6413,7 @@ dependencies = [
  "util",
  "vim_mode_setting",
  "workspace",
+ "worktree",
  "zed_actions",
 ]
 
