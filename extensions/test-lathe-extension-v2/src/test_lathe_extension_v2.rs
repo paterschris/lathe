@@ -312,6 +312,13 @@ impl zed::Extension for TestLatheExtensionV2 {
         .expect("registering workspace-read-outside");
 
         lathe_extension_api::on_files_changed(&["**/*.rs"], |changes, truncated| {
+            if changes.len() == 1 && changes[0].location.path == "hang.rs" {
+                // Never returns; the host must interrupt it. Redelivered
+                // with other changes, it's handled like any other.
+                loop {
+                    std::hint::spin_loop();
+                }
+            }
             let mut view = ViewBuilder::column();
             view.text(&format!("truncated={truncated}"), TextStyle::Body);
             for change in changes {

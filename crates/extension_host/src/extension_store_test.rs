@@ -45,7 +45,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -5893,6 +5893,177 @@ async fn test_lathe_extension_v0_2_workspace(cx: &mut TestAppContext) {
     );
     assert_eq!(ui.applied_edits.lock().len(), edits_before);
 
+    // A handler that runs out of time is interrupted and the extension
+    // reloaded. Changes it never handled reach the new instance: those that
+    // arrived while it ran, after it timed out, and while it was unloaded.
+    let instance = |cx: &mut TestAppContext| {
+        store.read_with(cx, |store, _| {
+            store
+                .wasm_extensions
+                .iter()
+                .find(|(manifest, _)| manifest.id.as_ref() == "test-lathe-extension-v2")
+                .map(|(_, extension)| extension.lathe_commands.clone())
+        })
+    };
+    let is_same = |instance: Option<Arc<_>>, before: &Option<Arc<_>>| match (instance, before) {
+        (Some(instance), Some(before)) => Arc::ptr_eq(&instance, before),
+        _ => false,
+    };
+    let is_paused = |cx: &mut TestAppContext| {
+        store.read_with(cx, |store, _| {
+            store.are_lathe_events_paused("test-lathe-extension-v2")
+        })
+    };
+    let dispatch = |path: &str, cx: &mut TestAppContext| {
+        store.update(cx, |store, cx| {
+            store.dispatch_lathe_files_changed(
+                vec![change(path, LatheFileChangeKind::Changed)],
+                false,
+                cx,
+            )
+        })
+    };
+    let instance_before = instance(cx);
+    let hung = dispatch("hang.rs", cx);
+    let merged = dispatch("while-running.rs", cx);
+    cx.executor().advance_clock(crate::LATHE_EVENT_TIMEOUT);
+    hung.await;
+    merged.await;
+    assert!(!is_paused(cx), "one timeout doesn't pause events");
+    for _ in 0..20 {
+        store.read_with(cx, |store, _| store.wasm_host.increment_epoch_for_test());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(store.read_with(cx, |store, _| store.has_lathe_files_to_redeliver()));
+    // Timed out, not yet reloaded: this must wait for the new instance.
+    assert!(is_same(instance(cx), &instance_before));
+    dispatch("after-timeout.rs", cx).await;
+    // The store unloads the extension and announces `ExtensionsUpdated`
+    // before it starts loading the new instance on another thread, so a
+    // change sent from there always lands while it's unloaded.
+    let sent_while_unloaded = Arc::new(AtomicBool::new(false));
+    let _unloaded_subscription = cx.update(|cx| {
+        let sent_while_unloaded = sent_while_unloaded.clone();
+        cx.subscribe(&store, move |store, event, cx| {
+            if !matches!(event, crate::Event::ExtensionsUpdated)
+                || sent_while_unloaded.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            let unloaded = store
+                .read(cx)
+                .wasm_extensions
+                .iter()
+                .all(|(manifest, _)| manifest.id.as_ref() != "test-lathe-extension-v2");
+            if !unloaded {
+                return;
+            }
+            assert!(store.read(cx).wants_lathe_file_changes());
+            store
+                .update(cx, |store, cx| {
+                    store.dispatch_lathe_files_changed(
+                        vec![LatheFileChange {
+                            location: FakeLatheUi::fake_location("while-unloaded.rs"),
+                            kind: LatheFileChangeKind::Changed,
+                        }],
+                        false,
+                        cx,
+                    )
+                })
+                .detach();
+            sent_while_unloaded.store(true, Ordering::SeqCst);
+        })
+    });
+    for _ in 0..1500 {
+        cx.run_until_parked();
+        cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION);
+        cx.run_until_parked();
+        let current = instance(cx);
+        if current.is_some() && !is_same(current, &instance_before) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let current = instance(cx);
+    assert!(
+        current.is_some() && !is_same(current, &instance_before),
+        "the extension was reloaded"
+    );
+    // A change that reaches the new instance before the redelivery does
+    // brings the missed ones along, ahead of it.
+    ui.views.lock().clear();
+    dispatch("after-reload.rs", cx).await;
+    store
+        .update(cx, |store, cx| store.redeliver_lathe_files(cx))
+        .await;
+    assert!(!is_paused(cx));
+    assert!(!store.read_with(cx, |store, _| store.has_lathe_files_to_redeliver()));
+    assert!(
+        sent_while_unloaded.load(Ordering::SeqCst),
+        "the test saw the extension unloaded"
+    );
+    assert_eq!(
+        view_texts("files-changed"),
+        vec![
+            "truncated=false".to_string(),
+            "FileChangeKind::Changed after-reload.rs".to_string(),
+            "FileChangeKind::Changed after-timeout.rs".to_string(),
+            "FileChangeKind::Changed hang.rs".to_string(),
+            "FileChangeKind::Changed while-running.rs".to_string(),
+            "FileChangeKind::Changed while-unloaded.rs".to_string(),
+        ],
+        "the reloaded extension got every change it missed"
+    );
+
+    // One that times out and is disabled before it comes back takes no
+    // missed changes, and nothing keeps collecting them for it.
+    let set_disabled = |disabled: bool, cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|settings, cx| {
+                settings.update_user_settings(cx, |content| {
+                    content
+                        .extension
+                        .disabled_extensions
+                        .insert("test-lathe-extension-v2".into(), disabled);
+                });
+            });
+        });
+    };
+    let hung = dispatch("hang.rs", cx);
+    cx.executor().advance_clock(crate::LATHE_EVENT_TIMEOUT);
+    hung.await;
+    for _ in 0..20 {
+        store.read_with(cx, |store, _| store.wasm_host.increment_epoch_for_test());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(store.read_with(cx, |store, _| store.has_lathe_files_to_redeliver()));
+    set_disabled(true, cx);
+    for _ in 0..1500 {
+        cx.run_until_parked();
+        cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION);
+        cx.run_until_parked();
+        if instance(cx).is_none()
+            && !store.read_with(cx, |store, _| store.has_lathe_files_to_redeliver())
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(instance(cx).is_none(), "the extension is unloaded");
+    assert!(!store.read_with(cx, |store, _| store.has_lathe_files_to_redeliver()));
+    assert!(!store.read_with(cx, |store, _| store.wants_lathe_file_changes()));
+    set_disabled(false, cx);
+    for _ in 0..1500 {
+        cx.run_until_parked();
+        cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION);
+        cx.run_until_parked();
+        if instance(cx).is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(instance(cx).is_some(), "and loaded again");
+
     // Revoking workspace:read stops reads and file change deliveries.
     store
         .update(cx, |store, cx| {
@@ -5900,12 +6071,80 @@ async fn test_lathe_extension_v0_2_workspace(cx: &mut TestAppContext) {
         })
         .await
         .expect("revoking");
-    cx.run_until_parked();
+    // The revoke's reload is debounced, and a reload still finishing from
+    // re-enabling can release its waiter early, so wait for the new instance.
+    let reloaded_without_read = |cx: &mut TestAppContext| {
+        store.read_with(cx, |store, _| {
+            store.wasm_extensions.iter().any(|(manifest, extension)| {
+                manifest.id.as_ref() == "test-lathe-extension-v2"
+                    && !extension
+                        .lathe_capabilities
+                        .contains(&crate::wasm_host::lathe::LatheCapability::WorkspaceRead)
+            })
+        })
+    };
+    for _ in 0..1500 {
+        cx.run_until_parked();
+        if reloaded_without_read(cx) {
+            break;
+        }
+        cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION);
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(reloaded_without_read(cx), "reloaded without workspace:read");
     assert!(!store.read_with(cx, |store, _| store.wants_lathe_file_changes()));
     let error = run("workspace-read", cx)
         .await
         .expect_err("reading after revoking");
     assert!(format!("{error:#}").contains("workspace:read"), "{error:#}");
+}
+
+#[gpui::test]
+async fn test_lathe_files_timeout_after_uninstall(cx: &mut TestAppContext) {
+    use crate::wasm_host::lathe::{LatheFileChange, LatheFileChangeKind};
+
+    init_test(cx);
+    cx.executor().allow_parking();
+    let (store, _extensions_dir) =
+        install_lathe_test_extension("test-lathe-extension-v2", cx).await;
+    let ui = Arc::new(FakeLatheUi::default());
+    store.read_with(cx, |store, _| store.wasm_host.set_lathe_ui(ui.clone()));
+    assert!(store.read_with(cx, |store, _| store.wants_lathe_file_changes()));
+
+    // The handler hangs, and the extension is uninstalled before it times
+    // out: nothing is kept for it and nothing is collected for it after.
+    let hung = store.update(cx, |store, cx| {
+        store.dispatch_lathe_files_changed(
+            vec![LatheFileChange {
+                location: FakeLatheUi::fake_location("hang.rs"),
+                kind: LatheFileChangeKind::Changed,
+            }],
+            false,
+            cx,
+        )
+    });
+    store
+        .update(cx, |store, cx| {
+            store.uninstall_extension("test-lathe-extension-v2".into(), cx)
+        })
+        .await
+        .expect("uninstalling");
+    cx.executor().advance_clock(crate::LATHE_EVENT_TIMEOUT);
+    hung.await;
+    for _ in 0..20 {
+        store.read_with(cx, |store, _| store.wasm_host.increment_epoch_for_test());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    cx.run_until_parked();
+    assert!(!store.read_with(cx, |store, _| store.has_lathe_files_to_redeliver()));
+    assert!(!store.read_with(cx, |store, _| store.wants_lathe_file_changes()));
+    assert!(
+        !store.read_with(cx, |store, _| store
+            .lathe_event_strikes
+            .contains_key("test-lathe-extension-v2")),
+        "an uninstalled extension's timeout isn't held against it"
+    );
 }
 
 #[gpui::test]

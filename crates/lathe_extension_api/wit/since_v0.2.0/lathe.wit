@@ -468,7 +468,8 @@ interface workspace {
     /// path within their folder matches `glob`, such as `**/*.rs` or
     /// `src/*.toml`. Git-ignored files, private files, and files Lathe doesn't
     /// scan (the `file_scan_exclusions` setting) are left out. Sorted by
-    /// folder, then path. At most `limit` files, which may be up to 10,000.
+    /// folder, then path one component at a time, so `src/main.rs` comes
+    /// before `src.rs`. At most `limit` files, which may be up to 10,000.
     find-files: func(glob: string, limit: u32) -> result<list<file-location>, string>;
 
     record search-options {
