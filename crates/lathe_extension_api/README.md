@@ -58,6 +58,8 @@ not declare, or the user did not allow, returns an error.
 | `tasks:spawn` | `spawn_task`: run a command in a terminal tab |
 | `diagnostics:read` | `list_diagnostics`, `on_diagnostics_changed` (API 0.2) |
 | `agent:threads` | `start_agent_thread` (API 0.2) |
+| `workspace:read` | `read_file`, `find_files`, `search_text`, `on_files_changed` (API 0.2) |
+| `workspace:write` | `apply_edit` (only while handling something the user did; API 0.2) |
 
 ## API
 
@@ -87,7 +89,7 @@ not declare, or the user did not allow, returns an error.
 
 ## Views (API 0.2, alpha)
 
-0.2 is an alpha: try it with `lathe_extension_api = "=0.2.0-alpha.3"`. It can
+0.2 is an alpha: try it with `lathe_extension_api = "=0.2.0-alpha.4"`. It can
 still change between alphas, and an extension built against one alpha may
 need rebuilding for the next. It needs Lathe 1.20 beta or newer; 0.1 stays
 the stable choice.
@@ -285,6 +287,80 @@ doesn't count, and changes that arrive meanwhile come in one later call.
 extension's own language servers, those under `[language_servers.*]` in its
 `extension.toml`. It needs no capability. Only servers your extension started
 get the command, even if another server has the same name.
+
+## Workspace (API 0.2, alpha)
+
+Work with files beyond the one a command or event is about: read them, find
+them, search them, edit several at once, and hear when they change on disk.
+Reading, finding, searching and watching need `workspace:read`; editing
+needs `workspace:write`. New in 0.2.0-alpha.4; older Lathe builds won't load
+an extension that declares either.
+
+```rust
+use lathe_extension_api::{FileEdit, SearchOptions};
+
+// In a command or view event handler:
+let results = lathe_extension_api::search_text(
+    "TODO",
+    &SearchOptions {
+        regex: false,
+        case_sensitive: true,
+        whole_word: true,
+        include_ignored: false,
+        include_globs: vec!["**/*.rs".into()],
+        exclude_globs: Vec::new(),
+    },
+    1_000,
+)?;
+let mut edits = Vec::new();
+for path in ["src/a.rs", "src/b.rs"] {
+    let file = lathe_extension_api::read_file(path)?;
+    if let Some(start) = file.text.find("TODO") {
+        edits.push(FileEdit {
+            path: path.into(),
+            version: Some(file.version),
+            edits: vec![(start..start + 4, "DONE".into())],
+        });
+    }
+}
+lathe_extension_api::apply_edit(&edits, false)?;
+```
+
+- **Which files.** Paths are absolute, or relative to a folder open in the
+  window the user is working in, and must be inside a folder open in a Lathe
+  window on this machine. Files covered by the `private_files` setting (like
+  `.env`), `..`, and symlinks that lead outside the folder or to a private
+  file are refused.
+  Remote projects aren't covered yet. Results give each file's
+  `abs_path`, its `path` within its folder, and the `folder`.
+- **`read_file(path)`** returns the text with `\n` line endings, a
+  `version`, and whether it has unsaved changes. A file open in Lathe is read
+  with those changes; any other file comes from disk without opening it. Up
+  to 10 MB, UTF-8 only.
+- **`find_files(glob, limit)`** lists files in the window's folders whose
+  path matches, leaving out git-ignored and private files. Up to 10,000.
+- **`search_text(query, options, limit)`** runs Lathe's project search on
+  the window's folders. Each match has a byte range into the file's text (as
+  `read_file` returns it), a 1-based line, a 1-based UTF-16 column, and the
+  line's text (cut to 500 characters). Up to 10,000; `limit_reached` says
+  there were more. Big projects can take a while, so search from a command
+  or view event, not an event handler, which gets two seconds.
+- **`apply_edit(edits, save)`** changes up to 100 files at once, all or
+  nothing: if any path is refused, any `version` is stale or any range is
+  invalid, no file changes. Each file's edits are one undo step there. With
+  `save` the files are saved; without it they keep unsaved changes and open
+  in background tabs, so the user sees them. It only works while handling
+  something the user did, like `open_location`. The files must exist;
+  creating, renaming and deleting files come later.
+- **`on_files_changed(globs, handler)`** (from `Extension::new`) hears about
+  files created, changed or deleted on disk, by Lathe or anything else, in
+  every folder open in Lathe, whose path within its folder matches one of up
+  to 32 globs. Git-ignored and private files are left out. Changes come in
+  batches once they pause for 300 ms (two seconds into a burst that doesn't
+  settle), merged per file. A batch lists up to 1,000 files; past that the
+  handler's second argument is `true`, so look again at what you track. The
+  handler gets two seconds and follows the same timeout rules as
+  diagnostics handlers. It can read files, but not edit them.
 
 ## Agent threads (API 0.2, alpha)
 

@@ -198,6 +198,144 @@ impl zed::Extension for TestLatheExtensionV2 {
             lathe_extension_api::update_view("window", &view.build())
         });
 
+        lathe_extension_api::register_command("workspace-read", "Workspace Read", || {
+            let file = lathe_extension_api::read_file("a.rs")?;
+            let found = lathe_extension_api::find_files("**/*.rs", 100)?;
+            let results = lathe_extension_api::search_text(
+                "TODO",
+                &lathe_extension_api::SearchOptions {
+                    regex: false,
+                    case_sensitive: true,
+                    whole_word: false,
+                    include_ignored: false,
+                    include_globs: Vec::new(),
+                    exclude_globs: Vec::new(),
+                },
+                100,
+            )?;
+            let mut view = ViewBuilder::column();
+            view.text(
+                &format!(
+                    "read {} {:?} dirty={}",
+                    file.location.path, file.text, file.dirty
+                ),
+                TextStyle::Body,
+            );
+            let paths = found
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>();
+            view.text(&format!("found {}", paths.join(",")), TextStyle::Body);
+            for found in &results.matches {
+                view.text(
+                    &format!(
+                        "match {} {}..{} {}:{} {:?}",
+                        found.location.path,
+                        found.range.start,
+                        found.range.end,
+                        found.line,
+                        found.column,
+                        found.line_text
+                    ),
+                    TextStyle::Body,
+                );
+            }
+            lathe_extension_api::update_view("workspace", &view.build())
+        })
+        .expect("registering workspace-read");
+
+        lathe_extension_api::register_command("workspace-edit", "Workspace Edit", || {
+            // Replace the first TODO in a.rs and b.rs with DONE, checking
+            // that neither changed since it was read.
+            let mut edits = Vec::new();
+            for path in ["a.rs", "b.rs"] {
+                let file = lathe_extension_api::read_file(path)?;
+                let start = file
+                    .text
+                    .find("TODO")
+                    .ok_or_else(|| format!("no TODO in {path}"))?;
+                edits.push(lathe_extension_api::FileEdit {
+                    path: path.to_string(),
+                    version: Some(file.version),
+                    edits: vec![(start..start + 4, "DONE".to_string())],
+                });
+            }
+            lathe_extension_api::apply_edit(&edits, false)
+        })
+        .expect("registering workspace-edit");
+
+        lathe_extension_api::register_command(
+            "workspace-edit-stale",
+            "Workspace Edit Stale",
+            || {
+                // b.rs is fine, but a.rs has a made-up version: nothing changes.
+                let b = lathe_extension_api::read_file("b.rs")?;
+                lathe_extension_api::apply_edit(
+                    &[
+                        lathe_extension_api::FileEdit {
+                            path: "b.rs".to_string(),
+                            version: Some(b.version),
+                            edits: vec![(0..0, "// stale\n".to_string())],
+                        },
+                        lathe_extension_api::FileEdit {
+                            path: "a.rs".to_string(),
+                            version: Some(1),
+                            edits: vec![(0..0, "// stale\n".to_string())],
+                        },
+                    ],
+                    false,
+                )
+            },
+        )
+        .expect("registering workspace-edit-stale");
+
+        lathe_extension_api::register_command("workspace-save", "Workspace Save", || {
+            lathe_extension_api::apply_edit(
+                &[lathe_extension_api::FileEdit {
+                    path: "b.rs".to_string(),
+                    version: None,
+                    edits: vec![(0..0, "// saved\n".to_string())],
+                }],
+                true,
+            )
+        })
+        .expect("registering workspace-save");
+
+        lathe_extension_api::register_command("workspace-read-private", "Read Private", || {
+            lathe_extension_api::read_file(".env").map(|_| ())
+        })
+        .expect("registering workspace-read-private");
+
+        lathe_extension_api::register_command("workspace-read-outside", "Read Outside", || {
+            lathe_extension_api::read_file("../outside.rs").map(|_| ())
+        })
+        .expect("registering workspace-read-outside");
+
+        lathe_extension_api::on_files_changed(&["**/*.rs"], |changes, truncated| {
+            let mut view = ViewBuilder::column();
+            view.text(&format!("truncated={truncated}"), TextStyle::Body);
+            for change in changes {
+                view.text(
+                    &format!("{:?} {}", change.kind, change.location.path),
+                    TextStyle::Body,
+                );
+                if change.location.path == "edit-from-event.rs" {
+                    // Not something the user did, so Lathe must refuse.
+                    let result = lathe_extension_api::apply_edit(
+                        &[lathe_extension_api::FileEdit {
+                            path: "a.rs".to_string(),
+                            version: None,
+                            edits: vec![(0..0, "x".to_string())],
+                        }],
+                        false,
+                    );
+                    view.text(&format!("edit from event: {result:?}"), TextStyle::Body);
+                }
+            }
+            lathe_extension_api::update_view("files-changed", &view.build())
+        })
+        .expect("watching files");
+
         lathe_extension_api::register_command("ask-agent", "Ask Agent", || {
             lathe_extension_api::start_agent_thread("Fix the TODOs", "Find and fix every TODO.")
         })

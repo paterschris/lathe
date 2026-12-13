@@ -5129,9 +5129,23 @@ struct FakeLatheUi {
     agent_threads: Mutex<Vec<(Arc<str>, String, String)>>,
     agent_thread_windows: Mutex<Vec<Option<gpui::AnyWindowHandle>>>,
     window_folders: Mutex<Vec<String>>,
+    /// Files `read-file` and friends see, by path within the one folder
+    /// `/project`.
+    files: Mutex<std::collections::BTreeMap<String, String>>,
+    /// Each `apply-edit` call that got through: whether it saved, and the
+    /// window it came from.
+    applied_edits: Mutex<Vec<(bool, Option<gpui::AnyWindowHandle>)>>,
 }
 
 impl FakeLatheUi {
+    fn fake_location(path: &str) -> crate::wasm_host::lathe::LatheFileLocation {
+        crate::wasm_host::lathe::LatheFileLocation {
+            abs_path: format!("/project/{path}"),
+            path: path.to_string(),
+            folder: "/project".to_string(),
+        }
+    }
+
     fn status_text(&self, extension_id: &str) -> Option<(String, Option<String>)> {
         self.statuses.lock().get(extension_id).cloned()
     }
@@ -5292,6 +5306,111 @@ impl crate::wasm_host::lathe::LatheUiDelegate for FakeLatheUi {
             .filter(|file| servers.is_empty() || servers.contains(&file.server))
             .cloned()
             .collect())
+    }
+
+    fn read_file(
+        &self,
+        path: String,
+        _window: Option<gpui::AnyWindowHandle>,
+        _cx: &mut gpui::AsyncApp,
+    ) -> gpui::Task<anyhow::Result<crate::wasm_host::lathe::LatheFileContent>> {
+        let result = self
+            .files
+            .lock()
+            .get(&path)
+            .cloned()
+            .map(|text| crate::wasm_host::lathe::LatheFileContent {
+                location: Self::fake_location(&path),
+                version: crate::wasm_host::lathe_workspace::text_version(&text),
+                text,
+                dirty: false,
+            })
+            .ok_or_else(|| anyhow::anyhow!("{path} does not exist"));
+        gpui::Task::ready(result)
+    }
+
+    fn find_files(
+        &self,
+        glob: String,
+        limit: usize,
+        _window: Option<gpui::AnyWindowHandle>,
+        _cx: &mut gpui::AsyncApp,
+    ) -> anyhow::Result<Vec<crate::wasm_host::lathe::LatheFileLocation>> {
+        let glob = globset::Glob::new(&glob)?.compile_matcher();
+        Ok(self
+            .files
+            .lock()
+            .keys()
+            .filter(|path| glob.is_match(path.as_str()))
+            .take(limit)
+            .map(|path| Self::fake_location(path))
+            .collect())
+    }
+
+    fn search_text(
+        &self,
+        query: String,
+        _options: crate::wasm_host::lathe::LatheSearchOptions,
+        limit: usize,
+        _window: Option<gpui::AnyWindowHandle>,
+        _cx: &mut gpui::AsyncApp,
+    ) -> gpui::Task<anyhow::Result<crate::wasm_host::lathe::LatheSearchResults>> {
+        let mut results = crate::wasm_host::lathe::LatheSearchResults::default();
+        for (path, text) in self.files.lock().iter() {
+            for (start, _) in text.match_indices(&query) {
+                if results.matches.len() == limit {
+                    results.limit_reached = true;
+                    break;
+                }
+                let line = text[..start].matches('\n').count() as u32 + 1;
+                let line_start = text[..start].rfind('\n').map_or(0, |index| index + 1);
+                let line_end = text[start..]
+                    .find('\n')
+                    .map_or(text.len(), |index| start + index);
+                results
+                    .matches
+                    .push(crate::wasm_host::lathe::LatheSearchMatch {
+                        location: Self::fake_location(path),
+                        range: start..start + query.len(),
+                        line,
+                        column: (start - line_start) as u32 + 1,
+                        line_text: text[line_start..line_end].to_string(),
+                    });
+            }
+        }
+        gpui::Task::ready(Ok(results))
+    }
+
+    fn apply_edit(
+        &self,
+        edits: Vec<crate::wasm_host::lathe::LatheFileEdit>,
+        save: bool,
+        window: Option<gpui::AnyWindowHandle>,
+        _cx: &mut gpui::AsyncApp,
+    ) -> gpui::Task<anyhow::Result<()>> {
+        let mut files = self.files.lock();
+        // Check everything before changing anything, like the real one.
+        for edit in &edits {
+            let Some(text) = files.get(&edit.path) else {
+                return gpui::Task::ready(Err(anyhow::anyhow!("{} does not exist", edit.path)));
+            };
+            if edit.version.is_some_and(|version| {
+                version != crate::wasm_host::lathe_workspace::text_version(text)
+            }) {
+                return gpui::Task::ready(Err(anyhow::anyhow!(
+                    "{} changed since it was read",
+                    edit.path
+                )));
+            }
+        }
+        for edit in edits {
+            let text = files.get_mut(&edit.path).expect("checked above");
+            for (range, new_text) in edit.edits.into_iter().rev() {
+                text.replace_range(range, &new_text);
+            }
+        }
+        self.applied_edits.lock().push((save, window));
+        gpui::Task::ready(Ok(()))
     }
 }
 
@@ -5633,6 +5752,160 @@ async fn test_store_notifies_when_extensions_load(cx: &mut TestAppContext) {
         "observers learn that extensions loaded, so a preview restored at \
          startup stops waiting"
     );
+}
+
+#[gpui::test]
+async fn test_lathe_extension_v0_2_workspace(cx: &mut TestAppContext) {
+    use crate::wasm_host::lathe::{LatheFileChange, LatheFileChangeKind};
+    use crate::wasm_host::lathe_views::NodeKind;
+
+    init_test(cx);
+    cx.executor().allow_parking();
+    let (store, _extensions_dir) =
+        install_lathe_test_extension("test-lathe-extension-v2", cx).await;
+    let ui = Arc::new(FakeLatheUi::default());
+    store.read_with(cx, |store, _| store.wasm_host.set_lathe_ui(ui.clone()));
+    *ui.files.lock() = [
+        ("a.rs", "fn a() {}\n// TODO: a\n"),
+        ("b.rs", "// TODO: b\n"),
+        ("notes.md", "TODO: not code\n"),
+    ]
+    .into_iter()
+    .map(|(path, text)| (path.to_string(), text.to_string()))
+    .collect();
+
+    let view_texts = |view_id: &str| {
+        let views = ui.views.lock();
+        let Some(view) = views.get(&(
+            Arc::<str>::from("test-lathe-extension-v2"),
+            Arc::<str>::from(view_id),
+        )) else {
+            return Vec::new();
+        };
+        (0..view.len() as u32)
+            .filter_map(|index| match &view.node(index).kind {
+                NodeKind::Text { text, .. } => Some(text.to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let run = |command: &'static str, cx: &mut TestAppContext| {
+        store.update(cx, |store, cx| {
+            store.run_lathe_command("test-lathe-extension-v2", command.into(), None, None, cx)
+        })
+    };
+
+    run("workspace-read", cx).await.expect("reading files");
+    assert_eq!(
+        view_texts("workspace"),
+        vec![
+            "read a.rs \"fn a() {}\\n// TODO: a\\n\" dirty=false".to_string(),
+            "found a.rs,b.rs".to_string(),
+            "match a.rs 13..17 2:4 \"// TODO: a\"".to_string(),
+            "match b.rs 3..7 1:4 \"// TODO: b\"".to_string(),
+            "match notes.md 0..4 1:1 \"TODO: not code\"".to_string(),
+        ]
+    );
+
+    // A stale version anywhere means nothing changes.
+    let error = run("workspace-edit-stale", cx)
+        .await
+        .expect_err("editing with a stale version");
+    assert!(format!("{error:#}").contains("changed since"), "{error:#}");
+    assert_eq!(ui.files.lock()["b.rs"], "// TODO: b\n");
+
+    run("workspace-edit", cx).await.expect("editing two files");
+    assert_eq!(ui.files.lock()["a.rs"], "fn a() {}\n// DONE: a\n");
+    assert_eq!(ui.files.lock()["b.rs"], "// DONE: b\n");
+    run("workspace-save", cx).await.expect("editing and saving");
+    assert_eq!(
+        ui.applied_edits
+            .lock()
+            .iter()
+            .map(|(save, _)| *save)
+            .collect::<Vec<_>>(),
+        vec![false, true]
+    );
+
+    // Watched files: only the extension's globs, merged per file.
+    assert!(store.read_with(cx, |store, _| store.wants_lathe_file_changes()));
+    let change = |path: &str, kind| LatheFileChange {
+        location: FakeLatheUi::fake_location(path),
+        kind,
+    };
+    store
+        .update(cx, |store, cx| {
+            store.dispatch_lathe_files_changed(
+                vec![
+                    change("a.rs", LatheFileChangeKind::Changed),
+                    change("notes.md", LatheFileChangeKind::Changed),
+                    change("src/new.rs", LatheFileChangeKind::Created),
+                ],
+                false,
+                cx,
+            )
+        })
+        .await;
+    assert_eq!(
+        view_texts("files-changed"),
+        vec![
+            "truncated=false".to_string(),
+            "FileChangeKind::Changed a.rs".to_string(),
+            "FileChangeKind::Created src/new.rs".to_string(),
+        ]
+    );
+
+    // Changes dropped upstream reach the extension as a truncated batch,
+    // even with nothing of its own listed.
+    store
+        .update(cx, |store, cx| {
+            store.dispatch_lathe_files_changed(
+                vec![change("notes.md", LatheFileChangeKind::Deleted)],
+                true,
+                cx,
+            )
+        })
+        .await;
+    assert_eq!(
+        view_texts("files-changed"),
+        vec!["truncated=true".to_string()]
+    );
+
+    // A file change isn't something the user did, so the extension can't
+    // edit files from it.
+    let edits_before = ui.applied_edits.lock().len();
+    store
+        .update(cx, |store, cx| {
+            store.dispatch_lathe_files_changed(
+                vec![change("edit-from-event.rs", LatheFileChangeKind::Created)],
+                false,
+                cx,
+            )
+        })
+        .await;
+    let texts = view_texts("files-changed");
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("edit from event: Err")
+                && text.contains("something the user did")),
+        "{texts:?}"
+    );
+    assert_eq!(ui.applied_edits.lock().len(), edits_before);
+
+    // Revoking workspace:read stops reads and file change deliveries.
+    store
+        .update(cx, |store, cx| {
+            store.revoke_lathe_capabilities("test-lathe-extension-v2".into(), cx)
+        })
+        .await
+        .expect("revoking");
+    cx.run_until_parked();
+    assert!(!store.read_with(cx, |store, _| store.wants_lathe_file_changes()));
+    let error = run("workspace-read", cx)
+        .await
+        .expect_err("reading after revoking");
+    assert!(format!("{error:#}").contains("workspace:read"), "{error:#}");
 }
 
 #[gpui::test]

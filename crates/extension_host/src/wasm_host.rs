@@ -1,5 +1,6 @@
 pub mod lathe;
 pub mod lathe_views;
+pub mod lathe_workspace;
 pub mod wit;
 
 use crate::capability_granter::CapabilityGranter;
@@ -124,6 +125,9 @@ pub struct WasmExtension {
     pub lathe_listens_for_diagnostics: bool,
     /// Whether the extension implements `window-handler`.
     pub lathe_listens_for_windows: bool,
+    /// The files the extension watches, when it implements
+    /// `workspace-handler` and called `watch-files`.
+    pub lathe_file_watch: Option<Arc<util::paths::PathMatcher>>,
     /// Lathe capabilities the extension may use: those declared in
     /// `lathe_capabilities` in `extension.toml` that the user has granted.
     pub lathe_capabilities: Arc<collections::BTreeSet<lathe::LatheCapability>>,
@@ -314,6 +318,46 @@ impl WasmExtension {
             .call(move |_extension, store| {
                 started_tx.send(()).ok();
                 async move { lathe::dispatch_window_changed(store).await }.boxed()
+            })
+            .fuse();
+        futures::pin_mut!(delivery);
+        let mut started_rx = started_rx.fuse();
+        futures::select_biased! {
+            result = delivery => return Some(result.and_then(|result| result)),
+            _ = started_rx => {}
+        }
+        let mut timer = executor.timer(timeout).fuse();
+        futures::select_biased! {
+            result = delivery => Some(result.and_then(|result| result)),
+            _ = timer => None,
+        }
+    }
+
+    /// Tells the extension which of the files it watches changed. Like
+    /// [`Self::dispatch_lathe_diagnostics_changed`], resolves to `None` when
+    /// the handler runs longer than `timeout` once started.
+    pub async fn dispatch_lathe_files_changed(
+        &self,
+        changes: Vec<lathe::LatheFileChange>,
+        truncated: bool,
+        timeout: Duration,
+        executor: &BackgroundExecutor,
+    ) -> Option<Result<()>> {
+        if self.lathe_file_watch.is_none()
+            || !self
+                .lathe_capabilities
+                .contains(&lathe::LatheCapability::WorkspaceRead)
+        {
+            return Some(Ok(()));
+        }
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let delivery = self
+            .call(move |_extension, store| {
+                started_tx.send(()).ok();
+                async move {
+                    lathe_workspace::dispatch_files_changed(store, changes, truncated).await
+                }
+                .boxed()
             })
             .fuse();
         futures::pin_mut!(delivery);
@@ -984,103 +1028,115 @@ impl WasmHost {
         let lathe_declared_capabilities = Arc::new(lathe_declared_capabilities);
         let lathe_interrupt = lathe::InterruptHandle::default();
         let lathe_interrupt_for_store = lathe_interrupt.clone();
-        let load_extension =
-            |zed_api_version: Version, lathe_api_version: Option<Version>, component| async move {
-                let wasi_ctx = this.build_wasi_ctx(&manifest).await?;
-                let mut store = wasmtime::Store::new(
-                    &this.engine,
-                    WasmState {
-                        ctx: wasi_ctx,
-                        manifest: manifest.clone(),
-                        table: ResourceTable::new(),
-                        host: this.clone(),
-                        capability_granter: CapabilityGranter::new(
-                            this.granted_capabilities.clone(),
-                            manifest.clone(),
-                        ),
-                        language_server_status_source: None,
-                        lathe: lathe::LatheState {
-                            capabilities: lathe_capabilities.clone(),
-                            ..Default::default()
-                        },
+        let load_extension = |zed_api_version: Version,
+                              lathe_api_version: Option<Version>,
+                              component| async move {
+            let wasi_ctx = this.build_wasi_ctx(&manifest).await?;
+            let mut store = wasmtime::Store::new(
+                &this.engine,
+                WasmState {
+                    ctx: wasi_ctx,
+                    manifest: manifest.clone(),
+                    table: ResourceTable::new(),
+                    host: this.clone(),
+                    capability_granter: CapabilityGranter::new(
+                        this.granted_capabilities.clone(),
+                        manifest.clone(),
+                    ),
+                    language_server_status_source: None,
+                    lathe: lathe::LatheState {
+                        capabilities: lathe_capabilities.clone(),
+                        ..Default::default()
                     },
-                );
-                // Store will yield after 1 tick, and get a new deadline of 1 tick after each
-                // yield, unless the host asked to interrupt the running call.
-                store.set_epoch_deadline(1);
-                let interrupt = lathe_interrupt_for_store.clone();
-                store.epoch_deadline_callback(move |_| {
-                    Ok(if interrupt.take() {
-                        wasmtime::UpdateDeadline::Interrupt
-                    } else {
-                        wasmtime::UpdateDeadline::Yield(1)
-                    })
-                });
+                },
+            );
+            // Store will yield after 1 tick, and get a new deadline of 1 tick after each
+            // yield, unless the host asked to interrupt the running call.
+            store.set_epoch_deadline(1);
+            let interrupt = lathe_interrupt_for_store.clone();
+            store.epoch_deadline_callback(move |_| {
+                Ok(if interrupt.take() {
+                    wasmtime::UpdateDeadline::Interrupt
+                } else {
+                    wasmtime::UpdateDeadline::Yield(1)
+                })
+            });
 
-                let mut extension = match &lathe_api_version {
-                    Some(lathe_api_version) => {
-                        lathe::instantiate(
-                            &executor,
-                            &mut store,
-                            this.release_channel,
-                            &zed_api_version,
-                            lathe_api_version,
-                            &component,
-                        )
-                        .await?
-                    }
-                    None => {
-                        Extension::instantiate_async(
-                            &executor,
-                            &mut store,
-                            this.release_channel,
-                            zed_api_version.clone(),
-                            &component,
-                        )
-                        .await?
-                    }
-                };
-
-                store.data_mut().lathe.initializing = true;
-                let init_result = extension
-                    .call_init_extension(&mut store)
-                    .await
-                    .map_err(anyhow::Error::from)
-                    .context("failed to initialize wasm extension");
-                store.data_mut().lathe.initializing = false;
-                init_result?;
-                let lathe_commands: Arc<[lathe::LatheCommand]> =
-                    std::mem::take(&mut store.data_mut().lathe.commands).into();
-                let lathe_surfaces = (
-                    Arc::<[lathe::LathePanel]>::from(std::mem::take(
-                        &mut store.data_mut().lathe.panels,
-                    )),
-                    Arc::<[lathe::LathePreview]>::from(std::mem::take(
-                        &mut store.data_mut().lathe.previews,
-                    )),
-                    store.data().lathe.diagnostics_handler.is_some()
-                        && store.data().lathe.listens_for_diagnostics,
-                    store.data().lathe.window_handler.is_some(),
-                );
-
-                let (tx, mut rx) = mpsc::unbounded::<ExtensionCall>();
-                let extension_task = async move {
-                    while let Some(call) = rx.next().await {
-                        (call)(&mut extension, &mut store).await;
-                    }
-                };
-
-                anyhow::Ok((
-                    extension_task,
-                    manifest.clone(),
-                    this.work_dir.join(manifest.id.as_ref()).into(),
-                    tx,
-                    zed_api_version,
-                    lathe_api_version,
-                    lathe_commands,
-                    lathe_surfaces,
-                ))
+            let mut extension = match &lathe_api_version {
+                Some(lathe_api_version) => {
+                    lathe::instantiate(
+                        &executor,
+                        &mut store,
+                        this.release_channel,
+                        &zed_api_version,
+                        lathe_api_version,
+                        &component,
+                    )
+                    .await?
+                }
+                None => {
+                    Extension::instantiate_async(
+                        &executor,
+                        &mut store,
+                        this.release_channel,
+                        zed_api_version.clone(),
+                        &component,
+                    )
+                    .await?
+                }
             };
+
+            store.data_mut().lathe.initializing = true;
+            let init_result = extension
+                .call_init_extension(&mut store)
+                .await
+                .map_err(anyhow::Error::from)
+                .context("failed to initialize wasm extension");
+            store.data_mut().lathe.initializing = false;
+            init_result?;
+            let lathe_commands: Arc<[lathe::LatheCommand]> =
+                std::mem::take(&mut store.data_mut().lathe.commands).into();
+            let lathe_surfaces = (
+                Arc::<[lathe::LathePanel]>::from(std::mem::take(
+                    &mut store.data_mut().lathe.panels,
+                )),
+                Arc::<[lathe::LathePreview]>::from(std::mem::take(
+                    &mut store.data_mut().lathe.previews,
+                )),
+                store.data().lathe.diagnostics_handler.is_some()
+                    && store.data().lathe.listens_for_diagnostics,
+                store.data().lathe.window_handler.is_some(),
+                store
+                    .data_mut()
+                    .lathe
+                    .file_watch_globs
+                    .take()
+                    .filter(|_| store.data().lathe.workspace_handler.is_some())
+                    .and_then(|globs| {
+                        // `watch-files` already checked the globs.
+                        util::paths::PathMatcher::new(globs, util::paths::PathStyle::local()).ok()
+                    })
+                    .map(Arc::new),
+            );
+
+            let (tx, mut rx) = mpsc::unbounded::<ExtensionCall>();
+            let extension_task = async move {
+                while let Some(call) = rx.next().await {
+                    (call)(&mut extension, &mut store).await;
+                }
+            };
+
+            anyhow::Ok((
+                extension_task,
+                manifest.clone(),
+                this.work_dir.join(manifest.id.as_ref()).into(),
+                tx,
+                zed_api_version,
+                lathe_api_version,
+                lathe_commands,
+                lathe_surfaces,
+            ))
+        };
 
         cx.spawn(async move |cx| {
             let (zed_api_version, lathe_api_version, component) = compile_task.await?;
@@ -1100,6 +1156,7 @@ impl WasmHost {
                     lathe_previews,
                     lathe_listens_for_diagnostics,
                     lathe_listens_for_windows,
+                    lathe_file_watch,
                 ),
             ) = gpui_tokio::Tokio::spawn(
                 cx,
@@ -1123,6 +1180,7 @@ impl WasmHost {
                 lathe_previews,
                 lathe_listens_for_diagnostics,
                 lathe_listens_for_windows,
+                lathe_file_watch,
                 lathe_capabilities: lathe_capabilities_for_handle,
                 lathe_declared_capabilities,
                 lathe_interrupt,
