@@ -9,6 +9,7 @@ mod lathe_preview;
 mod lathe_tabs;
 pub(crate) mod lathe_ui;
 pub(crate) mod lathe_view_renderer;
+mod lathe_workspace;
 mod recommended_extensions;
 
 pub use lathe_preview::{AvailablePreview, OpenPreview as OpenExtensionPreview, matching_previews};

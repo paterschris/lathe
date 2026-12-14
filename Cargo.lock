@@ -6317,6 +6317,7 @@ dependencies = [
  "fs",
  "futures 0.3.34",
  "github_releases",
+ "globset",
  "gpui",
  "gpui_tokio",
  "http_client",
@@ -6412,6 +6413,7 @@ dependencies = [
  "util",
  "vim_mode_setting",
  "workspace",
+ "worktree",
  "zed_actions",
 ]
 
@@ -10297,7 +10299,7 @@ dependencies = [
 
 [[package]]
 name = "lathe_extension_api"
-version = "0.2.0-alpha.3"
+version = "0.2.0-alpha.4"
 dependencies = [
  "wit-bindgen 0.41.0",
 ]
@@ -10321,7 +10323,7 @@ dependencies = [
 name = "lathe_test_extension_v2"
 version = "0.1.0"
 dependencies = [
- "lathe_extension_api 0.2.0-alpha.3",
+ "lathe_extension_api 0.2.0-alpha.4",
  "zed_extension_api 0.7.0",
 ]
 

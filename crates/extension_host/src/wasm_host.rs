@@ -1,5 +1,6 @@
 pub mod lathe;
 pub mod lathe_views;
+pub mod lathe_workspace;
 pub mod wit;
 
 use crate::capability_granter::CapabilityGranter;
@@ -124,6 +125,9 @@ pub struct WasmExtension {
     pub lathe_listens_for_diagnostics: bool,
     /// Whether the extension implements `window-handler`.
     pub lathe_listens_for_windows: bool,
+    /// The files the extension watches, when it implements
+    /// `workspace-handler` and called `watch-files`.
+    pub lathe_file_watch: Option<Arc<lathe_workspace::WorkspaceGlobs>>,
     /// Lathe capabilities the extension may use: those declared in
     /// `lathe_capabilities` in `extension.toml` that the user has granted.
     pub lathe_capabilities: Arc<collections::BTreeSet<lathe::LatheCapability>>,
@@ -314,6 +318,46 @@ impl WasmExtension {
             .call(move |_extension, store| {
                 started_tx.send(()).ok();
                 async move { lathe::dispatch_window_changed(store).await }.boxed()
+            })
+            .fuse();
+        futures::pin_mut!(delivery);
+        let mut started_rx = started_rx.fuse();
+        futures::select_biased! {
+            result = delivery => return Some(result.and_then(|result| result)),
+            _ = started_rx => {}
+        }
+        let mut timer = executor.timer(timeout).fuse();
+        futures::select_biased! {
+            result = delivery => Some(result.and_then(|result| result)),
+            _ = timer => None,
+        }
+    }
+
+    /// Tells the extension which of the files it watches changed. Like
+    /// [`Self::dispatch_lathe_diagnostics_changed`], resolves to `None` when
+    /// the handler runs longer than `timeout` once started.
+    pub async fn dispatch_lathe_files_changed(
+        &self,
+        changes: Vec<lathe::LatheFileChange>,
+        truncated: bool,
+        timeout: Duration,
+        executor: &BackgroundExecutor,
+    ) -> Option<Result<()>> {
+        if self.lathe_file_watch.is_none()
+            || !self
+                .lathe_capabilities
+                .contains(&lathe::LatheCapability::WorkspaceRead)
+        {
+            return Some(Ok(()));
+        }
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let delivery = self
+            .call(move |_extension, store| {
+                started_tx.send(()).ok();
+                async move {
+                    lathe_workspace::dispatch_files_changed(store, changes, truncated).await
+                }
+                .boxed()
             })
             .fuse();
         futures::pin_mut!(delivery);
@@ -1061,6 +1105,17 @@ impl WasmHost {
                     store.data().lathe.diagnostics_handler.is_some()
                         && store.data().lathe.listens_for_diagnostics,
                     store.data().lathe.window_handler.is_some(),
+                    store
+                        .data_mut()
+                        .lathe
+                        .file_watch_globs
+                        .take()
+                        .filter(|_| store.data().lathe.workspace_handler.is_some())
+                        .and_then(|globs| {
+                            // `watch-files` already checked the globs.
+                            lathe_workspace::WorkspaceGlobs::new(&globs).ok()
+                        })
+                        .map(Arc::new),
                 );
 
                 let (tx, mut rx) = mpsc::unbounded::<ExtensionCall>();
@@ -1100,6 +1155,7 @@ impl WasmHost {
                     lathe_previews,
                     lathe_listens_for_diagnostics,
                     lathe_listens_for_windows,
+                    lathe_file_watch,
                 ),
             ) = gpui_tokio::Tokio::spawn(
                 cx,
@@ -1123,6 +1179,7 @@ impl WasmHost {
                 lathe_previews,
                 lathe_listens_for_diagnostics,
                 lathe_listens_for_windows,
+                lathe_file_watch,
                 lathe_capabilities: lathe_capabilities_for_handle,
                 lathe_declared_capabilities,
                 lathe_interrupt,

@@ -54,6 +54,7 @@ url.workspace = true
 util.workspace = true
 vim_mode_setting.workspace = true
 workspace.workspace = true
+worktree.workspace = true
 zed_actions.workspace = true
 
 [dev-dependencies]

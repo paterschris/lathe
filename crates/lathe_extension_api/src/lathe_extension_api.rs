@@ -34,6 +34,7 @@ type FileEventHandler = Rc<dyn Fn(FileEvent, &FileRef) -> Result<()>>;
 type RowsHandler = Rc<dyn Fn(&str, &str, u32, u32) -> Result<Vec<ListItemNode>>>;
 type DiagnosticsHandler = Rc<dyn Fn(&[String]) -> Result<()>>;
 type WindowHandler = Rc<dyn Fn() -> Result<()>>;
+type FilesChangedHandler = Rc<dyn Fn(&[FileChange], bool) -> Result<()>>;
 
 /// Tells Lathe which version of this API the extension was built against.
 #[cfg(target_arch = "wasm32")]
@@ -50,6 +51,7 @@ thread_local! {
     static FILE_EVENT_HANDLER: RefCell<Option<FileEventHandler>> = const { RefCell::new(None) };
     static DIAGNOSTICS_HANDLER: RefCell<Option<DiagnosticsHandler>> = const { RefCell::new(None) };
     static WINDOW_HANDLER: RefCell<Option<WindowHandler>> = const { RefCell::new(None) };
+    static FILES_CHANGED_HANDLER: RefCell<Option<FilesChangedHandler>> = const { RefCell::new(None) };
 }
 
 pub use wit::lathe::extension0_2_0::diagnostics::{Diagnostic, FileDiagnostics, Severity};
@@ -114,6 +116,96 @@ pub fn start_agent_thread(title: &str, prompt: &str) -> Result<()> {
 pub fn on_diagnostics_changed(handler: impl Fn(&[String]) -> Result<()> + 'static) -> Result<()> {
     wit::lathe::extension0_2_0::diagnostics::listen_for_changes()?;
     DIAGNOSTICS_HANDLER.with(|slot| *slot.borrow_mut() = Some(Rc::new(handler)));
+    Ok(())
+}
+
+pub use wit::lathe::extension0_2_0::workspace::{
+    FileChange, FileChangeKind, FileContent, FileLocation, SearchMatch, SearchOptions,
+    SearchResults,
+};
+
+/// Reads a file in a folder open in Lathe: an absolute path, or one relative
+/// to a folder open in the window the user is working in. A file open in
+/// Lathe is read with its unsaved changes. Text uses `\n` line endings, and
+/// files over 10 MB or not UTF-8 are refused, as are files Lathe treats as
+/// private, such as `.env`. Needs `workspace:read`.
+pub fn read_file(path: &str) -> Result<FileContent> {
+    wit::lathe::extension0_2_0::workspace::read_file(path)
+}
+
+/// Files in the folders open in the window the user is working in whose path
+/// within their folder matches `glob`, such as `**/*.rs`, leaving out
+/// git-ignored files. `*` and `?` stay within one folder, `**` matches any
+/// number of folders. At most `limit` (up to 10,000). Needs `workspace:read`.
+pub fn find_files(glob: &str, limit: u32) -> Result<Vec<FileLocation>> {
+    wit::lathe::extension0_2_0::workspace::find_files(glob, limit)
+}
+
+/// Searches the folders open in the window the user is working in with
+/// Lathe's project search, returning up to `limit` matches (up to 10,000).
+/// Large projects can take a while, so search from a command or view event
+/// rather than an event handler. Needs `workspace:read`.
+pub fn search_text(query: &str, options: &SearchOptions, limit: u32) -> Result<SearchResults> {
+    wit::lathe::extension0_2_0::workspace::search_text(query, options, limit)
+}
+
+/// Edits to one file, for [`apply_edit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileEdit {
+    pub path: String,
+    /// [`FileContent::version`] from [`read_file`]. When set, the whole edit
+    /// is refused if the file has changed since.
+    pub version: Option<u64>,
+    /// Sorted, non-overlapping byte ranges into the file's text, each with
+    /// its replacement.
+    pub edits: Vec<(std::ops::Range<usize>, String)>,
+}
+
+/// Edits several files at once. Everything is checked first, so either every
+/// file changes or none does. Each file's edits are one undoable change in
+/// it. With `save`, the files are saved, and the call is refused if any of
+/// them has unsaved changes or changed on disk while open; otherwise they keep unsaved changes
+/// and open in tabs without taking focus. Only works while handling
+/// something the user did: a command, a view event or a status item click.
+/// Needs `workspace:write`.
+pub fn apply_edit(edits: &[FileEdit], save: bool) -> Result<()> {
+    let edits = edits
+        .iter()
+        .map(|file| wit::lathe::extension0_2_0::workspace::FileEdit {
+            path: file.path.clone(),
+            version: file.version,
+            edits: file
+                .edits
+                .iter()
+                .map(
+                    |(range, text)| wit::lathe::extension0_1_0::buffers::BufferEdit {
+                        range: byte_range(range.clone()),
+                        text: text.clone(),
+                    },
+                )
+                .collect(),
+        })
+        .collect::<Vec<_>>();
+    wit::lathe::extension0_2_0::workspace::apply_edit(&edits, save)
+}
+
+/// Sets the handler that runs when files whose path within their folder
+/// matches one of `globs` (up to 32, with [`find_files`]'s glob rules) are created, changed or deleted on disk,
+/// in any folder open in Lathe. Changes arrive in batches once they pause.
+/// The second argument is `true` when more than 1,000 files changed and only
+/// the first 1,000 are listed. Needs `workspace:read`. Call it while the
+/// extension initializes (in `Extension::new`); a later call there replaces
+/// the globs and the handler.
+pub fn on_files_changed(
+    globs: &[&str],
+    handler: impl Fn(&[FileChange], bool) -> Result<()> + 'static,
+) -> Result<()> {
+    let globs = globs
+        .iter()
+        .map(|glob| glob.to_string())
+        .collect::<Vec<_>>();
+    wit::lathe::extension0_2_0::workspace::watch_files(&globs)?;
+    FILES_CHANGED_HANDLER.with(|slot| *slot.borrow_mut() = Some(Rc::new(handler)));
     Ok(())
 }
 
@@ -721,6 +813,16 @@ impl wit::exports::lathe::extension0_2_0::diagnostics_handler::Guest for Compone
     fn on_diagnostics_changed(servers: Vec<String>) -> Result<()> {
         match DIAGNOSTICS_HANDLER.with(|slot| slot.borrow().clone()) {
             Some(handler) => handler(&servers),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl wit::exports::lathe::extension0_2_0::workspace_handler::Guest for Component {
+    fn on_files_changed(changes: Vec<FileChange>, truncated: bool) -> Result<()> {
+        match FILES_CHANGED_HANDLER.with(|slot| slot.borrow().clone()) {
+            Some(handler) => handler(&changes, truncated),
             None => Ok(()),
         }
     }

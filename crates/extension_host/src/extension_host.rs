@@ -165,6 +165,21 @@ pub fn is_version_compatible(
     true
 }
 
+/// File changes an extension missed by timing out, kept with its watch globs
+/// so changes that arrive while it reloads can join them.
+struct MissedFileChanges {
+    interrupt: wasm_host::lathe::InterruptHandle,
+    matcher: Arc<wasm_host::lathe_workspace::WorkspaceGlobs>,
+    changes: wasm_host::lathe_workspace::PendingFileChanges,
+}
+
+/// A file change delivery on its way to an extension: what the instance
+/// was given, and what arrived for it since.
+struct FilesInFlight {
+    delivered: wasm_host::lathe_workspace::PendingFileChanges,
+    waiting: wasm_host::lathe_workspace::PendingFileChanges,
+}
+
 pub struct ExtensionStore {
     pub proxy: Arc<ExtensionHostProxy>,
     pub builder: Arc<ExtensionBuilder>,
@@ -205,6 +220,13 @@ pub struct ExtensionStore {
     /// new instance has loaded.
     lathe_diagnostics_after_reload:
         HashMap<Arc<str>, (wasm_host::lathe::InterruptHandle, BTreeSet<String>)>,
+    /// Extensions with a file change delivery on its way to their loaded
+    /// instance, like `lathe_diagnostics_in_flight`.
+    lathe_files_in_flight: HashMap<Arc<str>, FilesInFlight>,
+    /// File changes waiting for an extension's next instance: what a
+    /// timed-out or unloaded instance never finished, and what arrived
+    /// while it reloaded. Like `lathe_diagnostics_after_reload`.
+    lathe_files_after_reload: HashMap<Arc<str>, MissedFileChanges>,
     pub lathe_grants_path: PathBuf,
     /// Last seen `disabled_extensions`, to reload only when it changes.
     disabled_extensions: HashMap<Arc<str>, bool>,
@@ -485,6 +507,8 @@ impl ExtensionStore {
             lathe_event_strikes: HashMap::default(),
             lathe_diagnostics_in_flight: HashMap::default(),
             lathe_diagnostics_after_reload: HashMap::default(),
+            lathe_files_in_flight: HashMap::default(),
+            lathe_files_after_reload: HashMap::default(),
             lathe_events_paused: HashSet::default(),
             lathe_grants_path,
             disabled_extensions: HashMap::default(),
@@ -1711,6 +1735,266 @@ impl ExtensionStore {
         Some(self.dispatch_lathe_diagnostics_changed_to(waiting, Some(&extension_id), cx))
     }
 
+    /// Whether any extension watches files, counting one that timed out and
+    /// is reloading.
+    pub fn wants_lathe_file_changes(&self) -> bool {
+        self.lathe_files_after_reload
+            .keys()
+            .any(|extension_id| !self.lathe_events_paused.contains(extension_id))
+            || self
+                .wasm_extensions
+                .iter()
+                .any(|(manifest, extension)| self.watches_lathe_files(manifest, extension))
+    }
+
+    fn watches_lathe_files(&self, manifest: &ExtensionManifest, extension: &WasmExtension) -> bool {
+        extension.lathe_file_watch.is_some()
+            && extension
+                .lathe_capabilities
+                .contains(&wasm_host::lathe::LatheCapability::WorkspaceRead)
+            && !self.lathe_events_paused.contains(&manifest.id)
+    }
+
+    /// Tells every extension that watches files which of its files changed,
+    /// the way [`Self::dispatch_lathe_diagnostics_changed`] delivers
+    /// diagnostics changes: one delivery in flight per extension, later
+    /// changes merged into the next, and the changes a timed-out handler
+    /// missed resent once it reloads.
+    /// `truncated` says changes were dropped before they got here, which
+    /// every watching extension is told.
+    pub fn dispatch_lathe_files_changed(
+        &mut self,
+        changes: Vec<wasm_host::lathe::LatheFileChange>,
+        truncated: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let mut per_extension = Vec::new();
+        for (manifest, extension) in &self.wasm_extensions {
+            if !self.watches_lathe_files(manifest, extension) {
+                continue;
+            }
+            let Some(matcher) = &extension.lathe_file_watch else {
+                continue;
+            };
+            let mut pending = wasm_host::lathe_workspace::PendingFileChanges::default();
+            if truncated {
+                pending.mark_truncated();
+            }
+            for change in &changes {
+                if matcher.is_match(&change.location.path) {
+                    pending.push(change.clone());
+                }
+            }
+            if !pending.is_empty() {
+                per_extension.push((manifest.id.clone(), pending));
+            }
+        }
+        // An extension that timed out is unloaded for part of its reload.
+        // What arrives then waits for the new instance with the rest.
+        for (extension_id, missed) in &mut self.lathe_files_after_reload {
+            let loaded = self
+                .wasm_extensions
+                .iter()
+                .any(|(manifest, _)| &manifest.id == extension_id);
+            if loaded || self.lathe_events_paused.contains(extension_id) {
+                continue;
+            }
+            if truncated {
+                missed.changes.mark_truncated();
+            }
+            for change in &changes {
+                if missed.matcher.is_match(&change.location.path) {
+                    missed.changes.push(change.clone());
+                }
+            }
+        }
+        let deliveries = per_extension
+            .into_iter()
+            .map(|(extension_id, pending)| {
+                self.dispatch_lathe_files_changed_to(extension_id, pending, cx)
+            })
+            .collect::<Vec<_>>();
+        cx.background_spawn(async move {
+            join_all(deliveries).await;
+        })
+    }
+
+    fn dispatch_lathe_files_changed_to(
+        &mut self,
+        extension_id: Arc<str>,
+        pending: wasm_host::lathe_workspace::PendingFileChanges,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let Some(extension) = self
+            .wasm_extensions
+            .iter()
+            .find(|(manifest, extension)| {
+                manifest.id == extension_id && self.watches_lathe_files(manifest, extension)
+            })
+            .map(|(_, extension)| extension.clone())
+        else {
+            return Task::ready(());
+        };
+        // An instance that timed out is being replaced: what arrives
+        // meanwhile waits for the new one, not the stopped one.
+        let mut pending = pending;
+        if let Some(missed) = self.lathe_files_after_reload.get_mut(&extension_id) {
+            if missed.interrupt.is_same(&extension.lathe_interrupt) {
+                missed.changes.extend(pending);
+                return Task::ready(());
+            }
+            // The new instance is here: what it missed goes first, in the
+            // same delivery, even if this arrived before the redelivery.
+            let mut missed = self
+                .lathe_files_after_reload
+                .remove(&extension_id)
+                .map(|missed| missed.changes)
+                .unwrap_or_default();
+            missed.extend(pending);
+            pending = missed;
+        }
+        // A file created and then deleted across a reload cancels out.
+        if pending.is_empty() {
+            return Task::ready(());
+        }
+        if let Some(in_flight) = self.lathe_files_in_flight.get_mut(&extension_id) {
+            in_flight.waiting.extend(pending);
+            return Task::ready(());
+        }
+        self.lathe_files_in_flight.insert(
+            extension_id.clone(),
+            FilesInFlight {
+                delivered: pending.clone(),
+                waiting: Default::default(),
+            },
+        );
+        let executor = cx.background_executor().clone();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        cx.spawn(async move |this, cx| {
+            let (changes, truncated) = pending.clone().into_batch();
+            let outcome = extension
+                .dispatch_lathe_files_changed(changes, truncated, LATHE_EVENT_TIMEOUT, &executor)
+                .await;
+            let redelivery = this
+                .update(cx, |this, cx| {
+                    this.finish_lathe_files_delivery(extension_id, &extension, pending, outcome, cx)
+                })
+                .log_err()
+                .flatten();
+            if let Some(redelivery) = redelivery {
+                redelivery.await;
+            }
+            done_tx.send(()).ok();
+        })
+        .detach();
+        cx.background_spawn(async move {
+            done_rx.await.ok();
+        })
+    }
+
+    /// Records how one extension's file change delivery went, and returns
+    /// the delivery of the changes that arrived meanwhile, if any.
+    fn finish_lathe_files_delivery(
+        &mut self,
+        extension_id: Arc<str>,
+        extension: &WasmExtension,
+        delivered: wasm_host::lathe_workspace::PendingFileChanges,
+        outcome: Option<Result<()>>,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<()>> {
+        let timed_out = outcome.is_none();
+        let is_current = self.wasm_extensions.iter().any(|(manifest, loaded)| {
+            manifest.id == extension_id
+                && loaded.lathe_interrupt.is_same(&extension.lathe_interrupt)
+        });
+        if !is_current {
+            // Unloaded while this handler ran. The unload already took what
+            // it was given and what queued behind it, for the next instance
+            // if there is one, so there's nothing left to do, nor a strike
+            // to count.
+            return None;
+        }
+        let waiting = self
+            .lathe_files_in_flight
+            .remove(&extension_id)
+            .map(|in_flight| in_flight.waiting)
+            .unwrap_or_default();
+        self.record_lathe_event_outcome(extension_id.clone(), "a file change", outcome, cx);
+        if timed_out {
+            // As with diagnostics: stop the handler, reload, and give the new
+            // instance what this one never handled, oldest first.
+            let interrupt = extension.lathe_interrupt.clone();
+            interrupt.interrupt();
+            drop(self.reload(Some(extension_id.clone()), cx));
+            // A paused extension gets nothing until it's resumed, so there's
+            // nothing to keep for it.
+            let Some(matcher) = extension.lathe_file_watch.clone() else {
+                self.lathe_files_after_reload.remove(&extension_id);
+                return None;
+            };
+            if self.lathe_events_paused.contains(&extension_id) {
+                self.lathe_files_after_reload.remove(&extension_id);
+                return None;
+            }
+            let mut missed = self
+                .lathe_files_after_reload
+                .remove(&extension_id)
+                .map(|missed| missed.changes)
+                .unwrap_or_default();
+            missed.extend(delivered);
+            missed.extend(waiting);
+            // Keyed to the instance that just timed out, whatever an older
+            // entry said.
+            self.lathe_files_after_reload.insert(
+                extension_id,
+                MissedFileChanges {
+                    interrupt,
+                    matcher,
+                    changes: missed,
+                },
+            );
+            return None;
+        }
+        if waiting.is_empty() {
+            return None;
+        }
+        Some(self.dispatch_lathe_files_changed_to(extension_id, waiting, cx))
+    }
+
+    /// Whether an extension that timed out still has file changes to get
+    /// once it reloads.
+    pub fn has_lathe_files_to_redeliver(&self) -> bool {
+        !self.lathe_files_after_reload.is_empty()
+    }
+
+    /// Resends the file changes that extensions missed by timing out, to
+    /// those whose new instance has loaded.
+    pub fn redeliver_lathe_files(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        if self.lathe_files_after_reload.is_empty() {
+            return Task::ready(());
+        }
+        let reloaded = self
+            .wasm_extensions
+            .iter()
+            .filter(|(manifest, extension)| {
+                self.lathe_files_after_reload
+                    .get(&manifest.id)
+                    .is_some_and(|missed| !missed.interrupt.is_same(&extension.lathe_interrupt))
+            })
+            .map(|(manifest, _)| manifest.id.clone())
+            .collect::<Vec<_>>();
+        let redeliveries = reloaded
+            .into_iter()
+            .filter_map(|extension_id| {
+                let missed = self.lathe_files_after_reload.remove(&extension_id)?;
+                Some(self.dispatch_lathe_files_changed_to(extension_id, missed.changes, cx))
+            })
+            .collect::<Vec<_>>();
+        cx.background_spawn(async move {
+            join_all(redeliveries).await;
+        })
+    }
+
     /// Whether an extension that timed out still has diagnostics changes to
     /// get once it reloads.
     pub fn has_lathe_diagnostics_to_redeliver(&self) -> bool {
@@ -2270,6 +2554,9 @@ impl ExtensionStore {
                     extension_store
                         .lathe_diagnostics_after_reload
                         .remove(&extension_id);
+                    extension_store
+                        .lathe_files_after_reload
+                        .remove(&extension_id);
                     extension_store.save_install_origins(cx)
                 })?
                 .await
@@ -2756,6 +3043,54 @@ impl ExtensionStore {
             }
         }
 
+        // An unloaded instance's file change handler is stopped, and what
+        // it hadn't finished goes to the next instance, if this reload
+        // brings back one that watches files. Changes that arrive before
+        // that instance loads join them, after them, so their order holds.
+        let unloading = self
+            .wasm_extensions
+            .iter()
+            .filter(|(manifest, _)| extensions_to_unload.contains(&manifest.id))
+            .map(|(manifest, extension)| {
+                let watching_again = extensions_to_load.contains(&manifest.id)
+                    && self.watches_lathe_files(manifest, extension);
+                (
+                    manifest.id.clone(),
+                    extension.lathe_interrupt.clone(),
+                    extension
+                        .lathe_file_watch
+                        .clone()
+                        .filter(|_| watching_again),
+                )
+            })
+            .collect::<Vec<_>>();
+        for (extension_id, interrupt, matcher) in unloading {
+            let in_flight = self.lathe_files_in_flight.remove(&extension_id);
+            if in_flight.is_some() {
+                interrupt.interrupt();
+            }
+            let Some(matcher) = matcher else {
+                // Not coming back, or not watching files when it does:
+                // nothing waits for it.
+                self.lathe_files_after_reload.remove(&extension_id);
+                continue;
+            };
+            // An entry already here is older than anything in flight: a
+            // delivery starts by taking it.
+            let mut held = self
+                .lathe_files_after_reload
+                .remove(&extension_id)
+                .unwrap_or(MissedFileChanges {
+                    interrupt,
+                    matcher,
+                    changes: Default::default(),
+                });
+            if let Some(in_flight) = in_flight {
+                held.changes.extend(in_flight.delivered);
+                held.changes.extend(in_flight.waiting);
+            }
+            self.lathe_files_after_reload.insert(extension_id, held);
+        }
         self.wasm_extensions
             .retain(|(extension, _)| !extensions_to_unload.contains(&extension.id));
 
@@ -3071,6 +3406,26 @@ impl ExtensionStore {
                 }
 
                 this.wasm_extensions.extend(wasm_extensions);
+                // An extension that didn't come back (it was disabled, or
+                // failed to load), or came back no longer watching files,
+                // won't take the changes held for it; don't keep collecting
+                // them. Nothing held for one that did come back needs no
+                // redelivery either. An entry for the loaded instance itself
+                // is one that timed out and still waits for its own reload.
+                let loaded = this
+                    .wasm_extensions
+                    .iter()
+                    .filter(|(manifest, extension)| this.watches_lathe_files(manifest, extension))
+                    .map(|(manifest, extension)| {
+                        (manifest.id.clone(), extension.lathe_interrupt.clone())
+                    })
+                    .collect::<HashMap<_, _>>();
+                this.lathe_files_after_reload
+                    .retain(|extension_id, missed| {
+                        loaded.get(extension_id).is_some_and(|current| {
+                            missed.interrupt.is_same(current) || !missed.changes.is_empty()
+                        })
+                    });
                 // Observers (extension previews waiting at startup, for one)
                 // rely on this to learn that extensions finished loading.
                 cx.notify();

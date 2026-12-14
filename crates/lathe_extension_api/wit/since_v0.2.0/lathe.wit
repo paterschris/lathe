@@ -426,6 +426,158 @@ interface agents {
     start-thread: func(title: string, prompt: string) -> result<_, string>;
 }
 
+/// Files in the folders open in Lathe on this machine, beyond the one file a
+/// command or event is about. Reading, finding, searching and watching need
+/// the `workspace:read` capability; editing needs `workspace:write`.
+///
+/// A path is absolute, or relative to a folder open in the window the user is
+/// working in. It must be inside a folder open in a Lathe window on this
+/// machine, and files Lathe treats as private (the `private_files` setting,
+/// such as `.env`) are refused. Remote projects aren't covered yet.
+///
+/// Text uses `\n` line endings whatever the file on disk uses, and byte
+/// offsets count into that text.
+interface workspace {
+    use lathe:extension/buffers@0.1.0.{byte-range, buffer-edit};
+
+    record file-location {
+        /// The file's absolute path.
+        abs-path: string,
+        /// The file's path within its folder, with `/` separators.
+        path: string,
+        /// The absolute path of the open folder the file is in.
+        folder: string,
+    }
+
+    record file-content {
+        location: file-location,
+        text: string,
+        /// Changes whenever the text does. Pass it to `apply-edit` to have
+        /// the edit refused if the file changed since it was read.
+        version: u64,
+        /// Whether the file has changes that aren't saved yet.
+        dirty: bool,
+    }
+
+    /// The text of a UTF-8 file of up to 10 MB. A file open in Lathe is read
+    /// with its unsaved changes; any other file is read from disk without
+    /// opening it.
+    read-file: func(path: string) -> result<file-content, string>;
+
+    /// Files in the folders open in the window the user is working in whose
+    /// path within their folder matches `glob`, such as `**/*.rs` or
+    /// `src/*.toml`. In a glob, `*` and `?` stay within one folder, `**`
+    /// matches any number of folders, and `\` escapes the next character. Git-ignored files, private files, and files Lathe doesn't
+    /// scan (the `file_scan_exclusions` setting) are left out. Sorted by
+    /// folder, then path one component at a time, so `src/main.rs` comes
+    /// before `src.rs`. At most `limit` files, which may be up to 10,000.
+    find-files: func(glob: string, limit: u32) -> result<list<file-location>, string>;
+
+    record search-options {
+        /// Treat the query as a regular expression rather than plain text.
+        regex: bool,
+        case-sensitive: bool,
+        whole-word: bool,
+        /// Search git-ignored files too.
+        include-ignored: bool,
+        /// Globs a file's path within its folder must match one of. Empty
+        /// for every file. These follow the rules of the include and exclude
+        /// fields of Lathe's project search, which differ from `find-files`:
+        /// `*` also matches across `/`, so `src/*.toml` matches
+        /// `src/a/b.toml`, and a glob that is a plain path also matches paths
+        /// that start or end with it, so `src` matches everything under
+        /// `src/` and `main.rs` matches `crates/foo/src/main.rs`.
+        include-globs: list<string>,
+        /// Globs that leave a file out, with the same rules.
+        exclude-globs: list<string>,
+    }
+
+    record search-match {
+        location: file-location,
+        /// Where the match is in the file's text, as `read-file` returns it.
+        range: byte-range,
+        /// 1-based line the match starts on.
+        line: u32,
+        /// 1-based column it starts at, in UTF-16 code units, as in
+        /// diagnostics.
+        column: u32,
+        /// The text of that line, cut to 500 characters.
+        line-text: string,
+    }
+
+    record search-results {
+        matches: list<search-match>,
+        /// Set when there were more matches than were returned.
+        limit-reached: bool,
+    }
+
+    /// Searches the files in the folders open in the window the user is
+    /// working in, using Lathe's project search, and returns up to `limit`
+    /// matches, which may be up to 10,000. A large project can take a while,
+    /// so search from a command or a view event rather than from an event
+    /// handler, which gets two seconds.
+    search-text: func(query: string, options: search-options, limit: u32) -> result<search-results, string>;
+
+    record file-edit {
+        path: string,
+        /// From `read-file`. When set, the whole call is refused if the file
+        /// has changed since.
+        version: option<u64>,
+        /// Sorted, non-overlapping byte ranges into the file's text.
+        edits: list<buffer-edit>,
+    }
+
+    /// Edits several files at once. Everything is checked first: if any path
+    /// is refused, any version is stale or any range is invalid, nothing
+    /// changes. Each file's edits are one undoable change in that file.
+    ///
+    /// With `save`, the edited files are saved. The call is refused if any
+    /// of them has unsaved changes, or changed on disk while open, since
+    /// saving would write those too; edit without `save` then. Without it they are left
+    /// with unsaved changes, and any that weren't open are opened in tabs in
+    /// the window the user is working in, without taking focus, so the
+    /// changes are visible and can't be lost.
+    ///
+    /// Only allowed while handling something the user did: a command, a view
+    /// event or a status item click. Up to 100 files and 10 MB of new text
+    /// per call. The files must exist.
+    apply-edit: func(edits: list<file-edit>, save: bool) -> result<_, string>;
+
+    enum file-change-kind {
+        created,
+        changed,
+        deleted,
+    }
+
+    record file-change {
+        location: file-location,
+        kind: file-change-kind,
+    }
+
+    /// Asks Lathe to call `workspace-handler.on-files-changed` for files
+    /// whose path within their folder matches one of `globs`, with the same
+    /// glob rules as `find-files`. Up to 32 globs.
+    /// Only allowed while the extension initializes.
+    watch-files: func(globs: list<string>) -> result<_, string>;
+}
+
+/// Implemented by the extension to hear about changes to the files it
+/// watches (see `workspace.watch-files`). Extensions built before this
+/// interface existed don't implement it and still load.
+interface workspace-handler {
+    use workspace.{file-change};
+
+    /// Files created, changed or deleted on disk, by Lathe or anything else,
+    /// in every folder open in a Lathe window on this machine. Changes arrive
+    /// after they pause for a moment, so a burst comes as one call.
+    /// Git-ignored files, private files, and files Lathe doesn't scan (the
+    /// `file_scan_exclusions` setting) are left out. When more than 1,000
+    /// files change at once, as when switching branches, only the first
+    /// 1,000 are listed and `truncated` is set; look again at whatever you
+    /// keep track of.
+    on-files-changed: func(changes: list<file-change>, truncated: bool) -> result<_, string>;
+}
+
 /// Implemented by the extension to hear when the user switches to another
 /// Lathe window, so its panels can redraw for that window's folders (see
 /// `surfaces.window-folders`). Sent to extensions that registered a panel and
@@ -504,6 +656,7 @@ world extension {
     import diagnostics;
     import language-servers;
     import agents;
+    import workspace;
     export view-handler;
     export file-handler;
 }
@@ -521,9 +674,16 @@ world window-exports {
     export window-handler;
 }
 
+/// Looked up on its own for the same reason: extensions built with
+/// 0.2.0-alpha.3 don't have it.
+world workspace-exports {
+    export workspace-handler;
+}
+
 /// The world `lathe_extension_api` builds extensions against.
 world guest {
     include extension;
     include optional-exports;
     include window-exports;
+    include workspace-exports;
 }

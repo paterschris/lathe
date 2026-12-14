@@ -16,6 +16,11 @@ use semver::Version;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 use util::ResultExt as _;
+
+pub use super::lathe_workspace::{
+    LatheFileChange, LatheFileChangeKind, LatheFileContent, LatheFileEdit, LatheFileLocation,
+    LatheSearchMatch, LatheSearchOptions, LatheSearchResults,
+};
 use wasmtime::Store;
 use wasmtime::component::{Component, Linker};
 
@@ -76,6 +81,22 @@ pub mod v0_2_0 {
         });
     }
 
+    /// `workspace-handler`, looked up on its own for the same reason. Its
+    /// types are the ones `workspace` imports use.
+    pub mod workspace_exports {
+        wasmtime::component::bindgen!({
+            exports: {
+                default: async,
+            },
+            path: "../lathe_extension_api/wit/since_v0.2.0",
+            world: "lathe:extension/workspace-exports@0.2.0",
+            with: {
+                "lathe:extension/buffers@0.1.0": super::super::lathe::extension::buffers,
+                "lathe:extension/workspace@0.2.0": super::lathe::extension0_2_0::workspace,
+            },
+        });
+    }
+
     /// `window-handler`, looked up on its own for the same reason.
     pub mod window_exports {
         wasmtime::component::bindgen!({
@@ -130,6 +151,10 @@ pub enum LatheCapability {
     DiagnosticsRead,
     /// Start agent threads, after the user picks the agent (API 0.2).
     AgentThreads,
+    /// Read, find, search and watch files in the open folders (API 0.2).
+    WorkspaceRead,
+    /// Edit files in the open folders, from user actions (API 0.2).
+    WorkspaceWrite,
 }
 
 impl LatheCapability {
@@ -147,6 +172,8 @@ impl LatheCapability {
             "ui:decorations" => Ok(Self::UiDecorations),
             "diagnostics:read" => Ok(Self::DiagnosticsRead),
             "agent:threads" => Ok(Self::AgentThreads),
+            "workspace:read" => Ok(Self::WorkspaceRead),
+            "workspace:write" => Ok(Self::WorkspaceWrite),
             other => bail!("unknown Lathe capability {other:?}"),
         }
     }
@@ -165,6 +192,8 @@ impl LatheCapability {
             Self::UiDecorations => "ui:decorations",
             Self::DiagnosticsRead => "diagnostics:read",
             Self::AgentThreads => "agent:threads",
+            Self::WorkspaceRead => "workspace:read",
+            Self::WorkspaceWrite => "workspace:write",
         }
     }
 
@@ -183,6 +212,8 @@ impl LatheCapability {
             Self::UiDecorations => "Highlights text",
             Self::DiagnosticsRead => "Reads problems",
             Self::AgentThreads => "Starts agent threads",
+            Self::WorkspaceRead => "Reads project files",
+            Self::WorkspaceWrite => "Edits project files",
         }
     }
 
@@ -397,6 +428,48 @@ pub trait LatheUiDelegate: Send + Sync + 'static {
         _cx: &mut AsyncApp,
     ) -> Result<Vec<LatheFileDiagnostics>> {
         bail!("diagnostics are not available here")
+    }
+    /// Reads a file in a folder open in a local window: an absolute path, or
+    /// one relative to a folder of `window` (the active window when `None`).
+    fn read_file(
+        &self,
+        _path: String,
+        _window: Option<gpui::AnyWindowHandle>,
+        _cx: &mut AsyncApp,
+    ) -> gpui::Task<Result<LatheFileContent>> {
+        gpui::Task::ready(Err(anyhow!("files are not available here")))
+    }
+    /// Files in `window`'s folders matching `glob`, at most `limit`.
+    fn find_files(
+        &self,
+        _glob: String,
+        _limit: usize,
+        _window: Option<gpui::AnyWindowHandle>,
+        _cx: &mut AsyncApp,
+    ) -> Result<Vec<LatheFileLocation>> {
+        bail!("files are not available here")
+    }
+    /// Searches `window`'s folders, returning at most `limit` matches.
+    fn search_text(
+        &self,
+        _query: String,
+        _options: LatheSearchOptions,
+        _limit: usize,
+        _window: Option<gpui::AnyWindowHandle>,
+        _cx: &mut AsyncApp,
+    ) -> gpui::Task<Result<LatheSearchResults>> {
+        gpui::Task::ready(Err(anyhow!("search is not available here")))
+    }
+    /// Applies every edit or none; see `workspace.apply-edit`. Already
+    /// checked with [`super::lathe_workspace::validate_file_edits`].
+    fn apply_edit(
+        &self,
+        _edits: Vec<LatheFileEdit>,
+        _save: bool,
+        _window: Option<gpui::AnyWindowHandle>,
+        _cx: &mut AsyncApp,
+    ) -> gpui::Task<Result<()>> {
+        gpui::Task::ready(Err(anyhow!("editing files is not available here")))
     }
 }
 
@@ -687,6 +760,8 @@ pub(super) async fn instantiate(
             load_optional_exports(store, &instance, lathe_api_version);
         store.data_mut().lathe.window_handler =
             load_window_exports(store, &instance, lathe_api_version);
+        store.data_mut().lathe.workspace_handler =
+            load_workspace_exports(store, &instance, lathe_api_version);
         super::wit::Extension::V0_8_0(extension)
     } else if *zed_api_version >= since_v0_6_0::MIN_VERSION {
         let instance = linker_v0_6_0(executor)
@@ -701,6 +776,8 @@ pub(super) async fn instantiate(
             load_optional_exports(store, &instance, lathe_api_version);
         store.data_mut().lathe.window_handler =
             load_window_exports(store, &instance, lathe_api_version);
+        store.data_mut().lathe.workspace_handler =
+            load_workspace_exports(store, &instance, lathe_api_version);
         super::wit::Extension::V0_6_0(extension)
     } else {
         bail!(
@@ -767,6 +844,25 @@ fn load_window_exports(
 
 const WINDOW_HANDLER_EXPORT: &str = "lathe:extension/window-handler@0.2.0";
 
+/// Loads `workspace-handler`, which extensions built before 0.2.0-alpha.4
+/// don't have.
+fn load_workspace_exports(
+    store: &mut Store<WasmState>,
+    instance: &wasmtime::component::Instance,
+    lathe_api_version: &Version,
+) -> Option<v0_2_0::workspace_exports::WorkspaceExports> {
+    if lathe_api_version.minor < API_VERSION_V0_2.minor {
+        return None;
+    }
+    instance.get_export_index(&mut *store, None, WORKSPACE_HANDLER_EXPORT)?;
+    v0_2_0::workspace_exports::WorkspaceExports::new(&mut *store, instance)
+        .map_err(anyhow::Error::from)
+        .context("binding workspace-handler")
+        .log_err()
+}
+
+const WORKSPACE_HANDLER_EXPORT: &str = "lathe:extension/workspace-handler@0.2.0";
+
 /// Tells the extension the user switched Lathe windows. Does nothing for
 /// extensions that don't implement `window-handler`.
 pub(super) async fn dispatch_window_changed(store: &mut Store<WasmState>) -> Result<()> {
@@ -818,6 +914,10 @@ pub struct LatheState {
     pub(super) diagnostics_handler: Option<v0_2_0::optional::OptionalExports>,
     /// Set when a 0.2 extension implements `window-handler`.
     pub(super) window_handler: Option<v0_2_0::window_exports::WindowExports>,
+    /// Set when a 0.2 extension implements `workspace-handler`.
+    pub(super) workspace_handler: Option<v0_2_0::workspace_exports::WorkspaceExports>,
+    /// The globs the extension passed to `watch-files` while it initialized.
+    pub(super) file_watch_globs: Option<Vec<String>>,
     /// Whether the extension called `listen-for-changes` while it initialized.
     /// Every extension built with `lathe_extension_api` exports the handler,
     /// so the export alone doesn't say it wants the calls.
@@ -842,7 +942,7 @@ pub struct LatheState {
 }
 
 impl LatheState {
-    fn require(&self, capability: LatheCapability) -> Result<()> {
+    pub(super) fn require(&self, capability: LatheCapability) -> Result<()> {
         if !self.capabilities.contains(&capability) {
             bail!(
                 "this extension did not declare the {:?} capability; add it to \

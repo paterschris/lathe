@@ -56,6 +56,7 @@ pub fn init(cx: &mut App) {
     store.read(cx).wasm_host.set_lathe_ui(delegate);
     crate::lathe_decorations::init(cx);
     crate::lathe_diagnostics::init(cx);
+    crate::lathe_workspace::init(cx);
 
     // Buffer and diagnostics events both pause extensions; tell the user from
     // one place, whichever path did it.
@@ -370,6 +371,12 @@ fn capability_description(capability: LatheCapability) -> &'static str {
         }
         LatheCapability::AgentThreads => {
             "start agent threads with prompts it writes, after you pick which agent to use"
+        }
+        LatheCapability::WorkspaceRead => {
+            "read, search and watch the files in your open folders, except private files"
+        }
+        LatheCapability::WorkspaceWrite => {
+            "edit the files in your open folders when you run its commands or use its views"
         }
     }
 }
@@ -875,6 +882,46 @@ impl LatheUiDelegate for LatheUi {
         cx: &mut AsyncApp,
     ) -> Result<Vec<extension_host::wasm_host::lathe::LatheFileDiagnostics>> {
         cx.update(|cx| crate::lathe_diagnostics::list(&servers, cx))
+    }
+
+    fn read_file(
+        &self,
+        path: String,
+        window: Option<gpui::AnyWindowHandle>,
+        cx: &mut AsyncApp,
+    ) -> Task<Result<extension_host::wasm_host::lathe::LatheFileContent>> {
+        crate::lathe_workspace::read_file(path, window, cx)
+    }
+
+    fn find_files(
+        &self,
+        glob: String,
+        limit: usize,
+        window: Option<gpui::AnyWindowHandle>,
+        cx: &mut AsyncApp,
+    ) -> Result<Vec<extension_host::wasm_host::lathe::LatheFileLocation>> {
+        cx.update(|cx| crate::lathe_workspace::find_files(glob, limit, window, cx))
+    }
+
+    fn search_text(
+        &self,
+        query: String,
+        options: extension_host::wasm_host::lathe::LatheSearchOptions,
+        limit: usize,
+        window: Option<gpui::AnyWindowHandle>,
+        cx: &mut AsyncApp,
+    ) -> Task<Result<extension_host::wasm_host::lathe::LatheSearchResults>> {
+        crate::lathe_workspace::search_text(query, options, limit, window, cx)
+    }
+
+    fn apply_edit(
+        &self,
+        edits: Vec<extension_host::wasm_host::lathe::LatheFileEdit>,
+        save: bool,
+        window: Option<gpui::AnyWindowHandle>,
+        cx: &mut AsyncApp,
+    ) -> Task<Result<()>> {
+        crate::lathe_workspace::apply_edit(edits, save, window, cx)
     }
 
     fn open_location(&self, location: LatheLocation, cx: &mut AsyncApp) -> Result<()> {
