@@ -62,6 +62,7 @@ impl super::GitStore {
         let Some(entry) = self.undo_log.take(undo_id) else {
             return Task::ready(Err(anyhow!("undo entry not found")));
         };
+        telemetry::lathe_feature_used(telemetry::LatheFeature::GitUndo);
         cx.emit(GitStoreEvent::UndoLogChanged(entry.repository_id));
 
         let Some(repository) = self.repositories.get(&entry.repository_id).cloned() else {

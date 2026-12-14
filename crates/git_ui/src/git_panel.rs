@@ -7948,6 +7948,9 @@ impl GitPanel {
                                     Tooltip::for_action("Open Git Graph", &Open, cx)
                                 })
                                 .on_click(|_, window, cx| {
+                                    telemetry::lathe_feature_used(
+                                        telemetry::LatheFeature::GitGraph,
+                                    );
                                     window.dispatch_action(Open.boxed_clone(), cx)
                                 }),
                         ),
@@ -8240,6 +8243,7 @@ impl GitPanel {
                 self._repo_subscriptions.clear();
             }
             GitPanelTab::Explorer => {
+                telemetry::lathe_feature_used(telemetry::LatheFeature::GitExplorer);
                 self.focus_handle.focus(window, cx);
                 self.set_commit_history(CommitHistory::Loading, cx);
                 self.focused_history_entry = None;

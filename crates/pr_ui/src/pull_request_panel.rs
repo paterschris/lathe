@@ -1150,6 +1150,7 @@ impl PullRequestPanel {
             self.selected = Some((section_index, row_index));
         }
         cx.notify();
+        telemetry::lathe_feature_used(telemetry::LatheFeature::PullRequestReview);
         let workspace = self.workspace.clone();
         workspace
             .update(cx, |workspace, cx| {

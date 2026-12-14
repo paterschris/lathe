@@ -154,7 +154,10 @@ fn register_workspace_actions(
 ) {
     workspace
         .register_action(|workspace, _: &ToggleFocus, window, cx| {
-            workspace.toggle_panel_focus::<MobileDevPanel>(window, cx);
+            // Only focusing the panel counts as use; toggling it closed doesn't.
+            if workspace.toggle_panel_focus::<MobileDevPanel>(window, cx) {
+                telemetry::lathe_feature_used(telemetry::LatheFeature::MobileDevices);
+            }
         })
         .register_action(|workspace, _: &BuildAndRun, window, cx| {
             with_panel_in(workspace, window, cx, |panel, window, cx| {

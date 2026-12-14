@@ -132,6 +132,7 @@ impl SearchEverywhere {
         let Some(previous_focus_handle) = window.focused(cx) else {
             return Task::ready(());
         };
+        telemetry::lathe_feature_used(telemetry::LatheFeature::SearchEverywhere);
         let files = FileFinderDelegate::new_detached(workspace, cx);
         cx.spawn_in(window, async move |workspace, cx| {
             let files = files.await;

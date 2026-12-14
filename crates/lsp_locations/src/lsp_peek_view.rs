@@ -257,6 +257,7 @@ fn show_peek(
     window: &mut Window,
     cx: &mut Context<Editor>,
 ) {
+    telemetry::lathe_feature_used(telemetry::LatheFeature::PeekDefinition);
     close_peek(editor, window, cx);
     if editor.addon::<PeekAddon>().is_none() {
         editor.register_addon(PeekAddon { open: None });

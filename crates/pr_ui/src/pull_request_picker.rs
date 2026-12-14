@@ -291,6 +291,7 @@ impl PickerDelegate for PullRequestPickerDelegate {
         };
         let workspace = self.workspace.clone();
         let pr_number = pr.number;
+        telemetry::lathe_feature_used(telemetry::LatheFeature::PullRequestReview);
 
         workspace
             .update(cx, |workspace, cx| {

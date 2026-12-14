@@ -921,6 +921,7 @@ impl MergeEditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        telemetry::lathe_feature_used(telemetry::LatheFeature::MergeEditor);
         let focus_handle = cx.focus_handle();
         let file_label: SharedString = buffer
             .read(cx)

@@ -2046,6 +2046,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // Floating windows are never restored, so this only runs when someone moves an editor
+        // or terminal into an extra window.
+        telemetry::lathe_feature_used(telemetry::LatheFeature::ExtraWindow);
         Self::new_with_window_kind(
             None,
             project,
