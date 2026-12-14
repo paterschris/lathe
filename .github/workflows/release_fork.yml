@@ -831,9 +831,11 @@ jobs:
             echo '  app "Lathe.app"'
             echo ""
             echo '  zap trash: ['
-            echo '    "~/Library/Application Support/Zed",'
-            echo '    "~/Library/Caches/dev.zed.Lathe",'
-            echo '    "~/Library/Preferences/dev.zed.Lathe.plist",'
+            echo '    "~/.config/lathe",'
+            echo '    "~/Library/Application Support/Lathe",'
+            echo '    "~/Library/Caches/Lathe",'
+            echo '    "~/Library/Logs/Lathe",'
+            echo '    "~/Library/Preferences/dev.lathe.lathe.plist",'
             echo '  ]'
             echo 'end'
           } > Casks/lathe.rb
