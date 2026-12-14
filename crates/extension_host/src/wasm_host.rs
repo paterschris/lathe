@@ -127,7 +127,7 @@ pub struct WasmExtension {
     pub lathe_listens_for_windows: bool,
     /// The files the extension watches, when it implements
     /// `workspace-handler` and called `watch-files`.
-    pub lathe_file_watch: Option<Arc<util::paths::PathMatcher>>,
+    pub lathe_file_watch: Option<Arc<lathe_workspace::WorkspaceGlobs>>,
     /// Lathe capabilities the extension may use: those declared in
     /// `lathe_capabilities` in `extension.toml` that the user has granted.
     pub lathe_capabilities: Arc<collections::BTreeSet<lathe::LatheCapability>>,
@@ -1114,7 +1114,7 @@ impl WasmHost {
                     .filter(|_| store.data().lathe.workspace_handler.is_some())
                     .and_then(|globs| {
                         // `watch-files` already checked the globs.
-                        util::paths::PathMatcher::new(globs, util::paths::PathStyle::local()).ok()
+                        lathe_workspace::WorkspaceGlobs::new(&globs).ok()
                     })
                     .map(Arc::new),
             );

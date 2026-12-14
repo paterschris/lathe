@@ -142,6 +142,25 @@ async fn test_read_and_find(cx: &mut TestAppContext) {
             .collect::<Vec<_>>(),
         vec!["a.rs", "alias.rs", "b.rs", "notes.md", "sub/c.rs"],
     );
+    // `*` stays within one folder, and a plain path isn't a prefix.
+    for (glob, expected) in [
+        ("*.rs", vec!["a.rs", "alias.rs", "b.rs"]),
+        ("sub/*", vec!["sub/c.rs"]),
+        ("sub", vec![]),
+        ("c.rs", vec![]),
+    ] {
+        let found = cx
+            .update(|cx| find_files(glob.into(), 100, None, cx))
+            .unwrap();
+        assert_eq!(
+            found
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+            expected,
+            "{glob}"
+        );
+    }
     let found = cx
         .update(|cx| find_files("**/.env".into(), 100, None, cx))
         .unwrap();
@@ -265,6 +284,30 @@ async fn test_search(cx: &mut TestAppContext) {
     let results = task.await.unwrap();
     assert_eq!(results.matches.len(), 1);
     assert!(results.limit_reached);
+
+    // A minified file is one huge line: each match keeps only the start
+    // of it, without copying the rest.
+    let line = "function f(){}".repeat(50_000);
+    fs.insert_file("/root/app.min.js", line.clone().into_bytes())
+        .await;
+    cx.run_until_parked();
+    let task = search_text(
+        "function".into(),
+        LatheSearchOptions {
+            include_globs: vec!["*.js".into()],
+            ..Default::default()
+        },
+        2_000,
+        None,
+        &mut cx.to_async(),
+    );
+    let results = task.await.unwrap();
+    assert_eq!(results.matches.len(), 2_000);
+    assert!(results.limit_reached);
+    for found in &results.matches {
+        assert_eq!(found.line, 1);
+        assert_eq!(found.line_text, line[..500]);
+    }
 }
 
 #[gpui::test]

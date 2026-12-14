@@ -87,8 +87,8 @@ pub fn init(cx: &mut App) {
             }
         })
         .detach();
-        // Tracked even while no extension watches, so a deletion can be
-        // checked against what the file was once one starts.
+        // Tracked only while some extension watches files; learned afresh
+        // from the worktree on the first change after one starts.
         let eligible = Rc::new(RefCell::new(EligibleFiles::default()));
         let worktree_ids = project
             .worktrees(cx)
@@ -99,6 +99,14 @@ pub fn init(cx: &mut App) {
         }
         cx.subscribe_self(move |project, event, cx| match event {
             project::Event::WorktreeUpdatedEntries(worktree_id, changes) => {
+                // Nobody watching: track nothing, so projects pay nothing
+                // for a feature no extension uses.
+                let wants = ExtensionStore::try_global(cx)
+                    .is_some_and(|store| store.read(cx).wants_lathe_file_changes());
+                if !wants {
+                    eligible.borrow_mut().clear();
+                    return;
+                }
                 let Some(worktree) = project.worktree_for_id(*worktree_id, cx) else {
                     return;
                 };
@@ -107,12 +115,19 @@ pub fn init(cx: &mut App) {
                     return;
                 }
                 let root = canonical_root(worktree, cx);
-                let found = eligible.borrow_mut().apply(worktree, &root, changes);
-                let wants = ExtensionStore::try_global(cx)
-                    .is_some_and(|store| store.read(cx).wants_lathe_file_changes());
-                if wants {
-                    note_changes(found, cx);
-                }
+                let found = {
+                    let mut eligible = eligible.borrow_mut();
+                    if !eligible.has(*worktree_id) {
+                        // The first change since an extension started
+                        // watching: learn what's there now. A file deleted
+                        // in this batch can't be told apart any more, so it
+                        // isn't reported; the extension read what it needed
+                        // when it started anyway.
+                        eligible.resync_before(worktree, &root, changes);
+                    }
+                    eligible.apply(worktree, &root, changes)
+                };
+                note_changes(found, cx);
             }
             project::Event::WorktreeAdded(worktree_id) => {
                 follow_worktree_root(project, *worktree_id, eligible.clone(), cx);
@@ -190,7 +205,12 @@ fn learn_canonical_root(
                 cx.global_mut::<LatheWorkspaceState>()
                     .canonical_roots
                     .insert(worktree_id, root.clone());
-                eligible.borrow_mut().resync(worktree.read(cx), &root);
+                // Nothing to re-check while nobody watches: tracking starts
+                // over with the real path once someone does.
+                let mut eligible = eligible.borrow_mut();
+                if eligible.has(worktree_id) {
+                    eligible.resync(worktree.read(cx), &root);
+                }
             })
             .ok();
     })
@@ -205,8 +225,8 @@ pub(super) fn canonical_root(worktree: &Worktree, cx: &App) -> Arc<Path> {
         .unwrap_or_else(|| worktree.abs_path())
 }
 
-/// The files in a project that extensions may hear about, by path. A
-/// deleted entry is gone from the worktree by the time its event arrives,
+/// The files in a project that extensions may hear about, by path, kept
+/// only while some extension watches files. A deleted entry is gone from the worktree by the time its event arrives,
 /// so this is how a deletion is told apart from that of a folder, or of an
 /// ignored, external or private file, none of which are reported. Keyed by
 /// path, not entry: a renamed file keeps its entry, and its removal and
@@ -217,6 +237,34 @@ pub(super) struct EligibleFiles(collections::HashMap<WorktreeId, HashSet<Arc<Rel
 impl EligibleFiles {
     pub(super) fn forget(&mut self, worktree_id: WorktreeId) {
         self.0.remove(&worktree_id);
+    }
+
+    /// Stops tracking every folder.
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// Whether a folder's files are being tracked.
+    pub(super) fn has(&self, worktree_id: WorktreeId) -> bool {
+        self.0.contains_key(&worktree_id)
+    }
+
+    /// Starts tracking from what's in the worktree now, just before
+    /// [`Self::apply`] is given `changes`, which the worktree already
+    /// reflects: files those added are left for it to report as created.
+    pub(super) fn resync_before(
+        &mut self,
+        worktree: &Worktree,
+        root: &Path,
+        changes: &UpdatedEntriesSet,
+    ) {
+        self.resync(worktree, root);
+        let eligible = self.0.entry(worktree.id()).or_default();
+        for (path, _, change) in changes.iter() {
+            if *change == PathChange::Added {
+                eligible.remove(path);
+            }
+        }
     }
 
     /// Starts over from what's in the worktree now, reporting nothing.

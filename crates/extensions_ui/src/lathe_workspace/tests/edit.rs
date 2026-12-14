@@ -145,14 +145,36 @@ async fn test_apply_edit(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(tab_paths(&workspace, cx).len(), 3);
 
+    // Saving would write the user's unsaved changes too, so it's refused,
+    // along with the rest of the call.
+    let error = apply(
+        vec![
+            edit("sub/c.rs", None, 0..0, "// x\n"),
+            edit("b.rs", None, 0..0, "// saved\n"),
+        ],
+        true,
+        cx,
+    )
+    .await
+    .expect_err("saving a dirty file");
+    assert!(
+        format!("{error:#}").contains("unsaved changes"),
+        "{error:#}"
+    );
+    cx.run_until_parked();
+    assert_eq!(read("b.rs", cx).await.unwrap().text, "// DONE: b\n");
+    assert_eq!(read("sub/c.rs", cx).await.unwrap().text, "fn c() {}");
+
     // Saving writes the file, CRLF and all.
-    apply(vec![edit("b.rs", None, 0..0, "// saved\n")], true, cx)
+    fs.insert_file("/root/crlf.rs", b"// a\r\n".to_vec()).await;
+    cx.run_until_parked();
+    apply(vec![edit("crlf.rs", None, 0..0, "// saved\n")], true, cx)
         .await
         .unwrap();
     cx.run_until_parked();
     assert_eq!(
-        fs.load(Path::new("/root/b.rs")).await.unwrap(),
-        "// saved\r\n// DONE: b\r\n"
+        fs.load(Path::new("/root/crlf.rs")).await.unwrap(),
+        "// saved\r\n// a\r\n"
     );
 }
 

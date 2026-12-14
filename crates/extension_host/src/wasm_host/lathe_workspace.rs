@@ -188,11 +188,31 @@ pub fn text_version(text: &str) -> u64 {
     hasher.finish()
 }
 
-/// Cuts `text` to at most `max_chars` characters.
-pub fn truncate_line(text: &str, max_chars: usize) -> String {
-    match text.char_indices().nth(max_chars) {
-        Some((end, _)) => text[..end].to_string(),
-        None => text.to_string(),
+/// The globs `find-files` and `watch-files` take, matched against a file's
+/// path within its folder with `/` separators: `*` and `?` stay within one
+/// path component and `**` crosses folders, and `\\` escapes on every
+/// platform, so a glob means the same everywhere.
+#[derive(Debug, Clone)]
+pub struct WorkspaceGlobs(globset::GlobSet);
+
+impl WorkspaceGlobs {
+    pub fn new(globs: &[String]) -> Result<Self> {
+        let mut set = globset::GlobSetBuilder::new();
+        for glob in globs {
+            set.add(
+                globset::GlobBuilder::new(glob)
+                    .literal_separator(true)
+                    .backslash_escape(true)
+                    .build()
+                    .map_err(|error| anyhow!("invalid glob {glob:?}: {error}"))?,
+            );
+        }
+        Ok(Self(set.build()?))
+    }
+
+    /// Whether `path`, within its folder and with `/` separators, matches.
+    pub fn is_match(&self, path: &str) -> bool {
+        self.0.is_match(path)
     }
 }
 
@@ -203,10 +223,10 @@ fn validate_limit(limit: u32) -> Result<usize> {
     Ok(limit as usize)
 }
 
-fn validate_globs(globs: &[String]) -> Result<()> {
-    for glob in globs {
-        globset::Glob::new(glob).map_err(|error| anyhow!("invalid glob {glob:?}: {error}"))?;
-    }
+/// Checks `search-options` globs the way project search builds them.
+fn validate_search_globs(globs: &[String]) -> Result<()> {
+    util::paths::PathMatcher::new(globs, util::paths::PathStyle::local())
+        .map_err(|error| anyhow!("invalid glob: {error}"))?;
     Ok(())
 }
 
@@ -296,7 +316,7 @@ impl wit::Host for WasmState {
             return Ok(Err(error.to_string()));
         }
         let limit = match validate_limit(limit)
-            .and_then(|limit| validate_globs(std::slice::from_ref(&glob)).map(|()| limit))
+            .and_then(|limit| WorkspaceGlobs::new(std::slice::from_ref(&glob)).map(|_| limit))
         {
             Ok(limit) => limit,
             Err(error) => return Ok(Err(error.to_string())),
@@ -334,8 +354,8 @@ impl wit::Host for WasmState {
             if query.is_empty() {
                 bail!("the search query is empty");
             }
-            validate_globs(&options.include_globs)?;
-            validate_globs(&options.exclude_globs)?;
+            validate_search_globs(&options.include_globs)?;
+            validate_search_globs(&options.exclude_globs)?;
             Ok(limit)
         });
         let limit = match checked {
@@ -435,7 +455,7 @@ fn watch_files(state: &mut LatheState, globs: Vec<String>) -> Result<()> {
             globs.len()
         );
     }
-    validate_globs(&globs)?;
+    WorkspaceGlobs::new(&globs)?;
     // No capability check: revoking `workspace:read` reloads the extension,
     // and failing here would break its startup. Dispatch checks the grant.
     state.file_watch_globs = Some(globs);
@@ -517,9 +537,30 @@ mod tests {
     }
 
     #[test]
-    fn test_truncate_line() {
-        assert_eq!(truncate_line("héllo", 3), "hél");
-        assert_eq!(truncate_line("abc", 5), "abc");
+    fn test_workspace_globs() {
+        let globs = |globs: &[&str]| {
+            WorkspaceGlobs::new(
+                &globs
+                    .iter()
+                    .map(|glob| glob.to_string())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        let toml = globs(&["src/*.toml"]);
+        assert!(toml.is_match("src/a.toml"));
+        assert!(!toml.is_match("src/a/b.toml"));
+        let rust = globs(&["**/*.rs"]);
+        assert!(rust.is_match("main.rs"));
+        assert!(rust.is_match("crates/foo/src/main.rs"));
+        // A plain path is a glob like any other, not a prefix or suffix.
+        assert!(!globs(&["src"]).is_match("src/main.rs"));
+        assert!(!globs(&["main.rs"]).is_match("crates/foo/src/main.rs"));
+        assert!(globs(&["src/**"]).is_match("src/a/b.rs"));
+        // `\\` escapes everywhere.
+        assert!(globs(&["\\*.rs"]).is_match("*.rs"));
+        assert!(!globs(&["\\*.rs"]).is_match("a.rs"));
+        assert!(WorkspaceGlobs::new(&["[".to_string()]).is_err());
     }
 
     #[test]

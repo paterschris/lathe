@@ -169,7 +169,7 @@ pub fn is_version_compatible(
 /// so changes that arrive while it reloads can join them.
 struct MissedFileChanges {
     interrupt: wasm_host::lathe::InterruptHandle,
-    matcher: Arc<util::paths::PathMatcher>,
+    matcher: Arc<wasm_host::lathe_workspace::WorkspaceGlobs>,
     changes: wasm_host::lathe_workspace::PendingFileChanges,
 }
 
@@ -1781,7 +1781,7 @@ impl ExtensionStore {
                 pending.mark_truncated();
             }
             for change in &changes {
-                if matcher.is_match_std_path(Path::new(&change.location.path)) {
+                if matcher.is_match(&change.location.path) {
                     pending.push(change.clone());
                 }
             }
@@ -1803,10 +1803,7 @@ impl ExtensionStore {
                 missed.changes.mark_truncated();
             }
             for change in &changes {
-                if missed
-                    .matcher
-                    .is_match_std_path(Path::new(&change.location.path))
-                {
+                if missed.matcher.is_match(&change.location.path) {
                     missed.changes.push(change.clone());
                 }
             }

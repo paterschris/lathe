@@ -466,7 +466,8 @@ interface workspace {
 
     /// Files in the folders open in the window the user is working in whose
     /// path within their folder matches `glob`, such as `**/*.rs` or
-    /// `src/*.toml`. Git-ignored files, private files, and files Lathe doesn't
+    /// `src/*.toml`. In a glob, `*` and `?` stay within one folder, `**`
+    /// matches any number of folders, and `\` escapes the next character. Git-ignored files, private files, and files Lathe doesn't
     /// scan (the `file_scan_exclusions` setting) are left out. Sorted by
     /// folder, then path one component at a time, so `src/main.rs` comes
     /// before `src.rs`. At most `limit` files, which may be up to 10,000.
@@ -480,9 +481,14 @@ interface workspace {
         /// Search git-ignored files too.
         include-ignored: bool,
         /// Globs a file's path within its folder must match one of. Empty
-        /// for every file.
+        /// for every file. These follow the rules of the include and exclude
+        /// fields of Lathe's project search, which differ from `find-files`:
+        /// `*` also matches across `/`, so `src/*.toml` matches
+        /// `src/a/b.toml`, and a glob that is a plain path also matches paths
+        /// that start or end with it, so `src` matches everything under
+        /// `src/` and `main.rs` matches `crates/foo/src/main.rs`.
         include-globs: list<string>,
-        /// Globs that leave a file out.
+        /// Globs that leave a file out, with the same rules.
         exclude-globs: list<string>,
     }
 
@@ -525,7 +531,9 @@ interface workspace {
     /// is refused, any version is stale or any range is invalid, nothing
     /// changes. Each file's edits are one undoable change in that file.
     ///
-    /// With `save`, the edited files are saved. Without it they are left
+    /// With `save`, the edited files are saved. The call is refused if any
+    /// of them has unsaved changes, or changed on disk while open, since
+    /// saving would write those too; edit without `save` then. Without it they are left
     /// with unsaved changes, and any that weren't open are opened in tabs in
     /// the window the user is working in, without taking focus, so the
     /// changes are visible and can't be lost.
@@ -547,7 +555,8 @@ interface workspace {
     }
 
     /// Asks Lathe to call `workspace-handler.on-files-changed` for files
-    /// whose path within their folder matches one of `globs`. Up to 32 globs.
+    /// whose path within their folder matches one of `globs`, with the same
+    /// glob rules as `find-files`. Up to 32 globs.
     /// Only allowed while the extension initializes.
     watch-files: func(globs: list<string>) -> result<_, string>;
 }

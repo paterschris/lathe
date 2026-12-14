@@ -112,6 +112,18 @@ pub fn apply_edit(
                 if buffer.read_only() {
                     bail!("{name} is read-only");
                 }
+                // Saving would write the user's own unsaved work too, or
+                // overwrite a newer version on disk without asking them.
+                if save && buffer.has_conflict() {
+                    bail!(
+                        "{name} changed on disk since it was opened; call apply-edit without `save` to leave saving to the user"
+                    );
+                }
+                if save && buffer.is_dirty() {
+                    bail!(
+                        "{name} has unsaved changes; call apply-edit without `save` to leave saving to the user"
+                    );
+                }
                 let text = buffer.text();
                 if let Some(version) = edit.version
                     && version != text_version(&text)

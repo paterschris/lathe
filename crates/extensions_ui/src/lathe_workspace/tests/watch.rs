@@ -122,3 +122,54 @@ async fn test_eligible_file_changes(cx: &mut TestAppContext) {
         "a renamed file is still tracked under its new name"
     );
 }
+
+#[gpui::test]
+async fn test_tracking_starts_on_first_change(cx: &mut TestAppContext) {
+    let (fs, project, _workspace) = setup(cx).await;
+    let seen_handle = Arc::new(parking_lot::Mutex::new(
+        Vec::<(String, LatheFileChangeKind)>::new(),
+    ));
+    // Nothing tracked up front, as when no extension watched until now.
+    let mut eligible = EligibleFiles::default();
+    let _subscription = cx.update({
+        let seen = seen_handle.clone();
+        |cx| {
+            cx.subscribe(&project, move |project, event, cx| {
+                if let project::Event::WorktreeUpdatedEntries(worktree_id, changes) = event {
+                    let Some(worktree) = project.read(cx).worktree_for_id(*worktree_id, cx) else {
+                        return;
+                    };
+                    let worktree = worktree.read(cx);
+                    if !eligible.has(*worktree_id) {
+                        eligible.resync_before(worktree, Path::new("/root"), changes);
+                    }
+                    let changes = eligible.apply(worktree, Path::new("/root"), changes);
+                    for change in changes {
+                        seen.lock().push((change.location.path, change.kind));
+                    }
+                }
+            })
+        }
+    });
+
+    fs.insert_file("/root/new.rs", b"new".to_vec()).await;
+    cx.run_until_parked();
+    assert_eq!(
+        std::mem::take(&mut *seen_handle.lock()),
+        vec![("new.rs".to_string(), LatheFileChangeKind::Created)],
+        "a file added in the first batch is still created"
+    );
+
+    fs.remove_file(Path::new("/root/b.rs"), Default::default())
+        .await
+        .unwrap();
+    fs.remove_file(Path::new("/root/.env"), Default::default())
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        std::mem::take(&mut *seen_handle.lock()),
+        vec![("b.rs".to_string(), LatheFileChangeKind::Deleted)],
+        "once tracking, deletions are checked as before"
+    );
+}

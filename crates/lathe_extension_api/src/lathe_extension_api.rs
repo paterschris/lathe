@@ -135,7 +135,8 @@ pub fn read_file(path: &str) -> Result<FileContent> {
 
 /// Files in the folders open in the window the user is working in whose path
 /// within their folder matches `glob`, such as `**/*.rs`, leaving out
-/// git-ignored files. At most `limit` (up to 10,000). Needs `workspace:read`.
+/// git-ignored files. `*` and `?` stay within one folder, `**` matches any
+/// number of folders. At most `limit` (up to 10,000). Needs `workspace:read`.
 pub fn find_files(glob: &str, limit: u32) -> Result<Vec<FileLocation>> {
     wit::lathe::extension0_2_0::workspace::find_files(glob, limit)
 }
@@ -162,7 +163,8 @@ pub struct FileEdit {
 
 /// Edits several files at once. Everything is checked first, so either every
 /// file changes or none does. Each file's edits are one undoable change in
-/// it. With `save`, the files are saved; otherwise they keep unsaved changes
+/// it. With `save`, the files are saved, and the call is refused if any of
+/// them has unsaved changes or changed on disk while open; otherwise they keep unsaved changes
 /// and open in tabs without taking focus. Only works while handling
 /// something the user did: a command, a view event or a status item click.
 /// Needs `workspace:write`.
@@ -188,7 +190,7 @@ pub fn apply_edit(edits: &[FileEdit], save: bool) -> Result<()> {
 }
 
 /// Sets the handler that runs when files whose path within their folder
-/// matches one of `globs` (up to 32) are created, changed or deleted on disk,
+/// matches one of `globs` (up to 32, with [`find_files`]'s glob rules) are created, changed or deleted on disk,
 /// in any folder open in Lathe. Changes arrive in batches once they pause.
 /// The second argument is `true` when more than 1,000 files changed and only
 /// the first 1,000 are listed. Needs `workspace:read`. Call it while the

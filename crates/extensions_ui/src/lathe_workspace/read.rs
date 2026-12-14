@@ -7,7 +7,7 @@ use extension_host::wasm_host::lathe::{
     LatheFileContent, LatheFileLocation, LatheSearchMatch, LatheSearchOptions, LatheSearchResults,
 };
 use extension_host::wasm_host::lathe_workspace::{
-    MAX_FILE_BYTES, MAX_LINE_TEXT_CHARS, text_version, truncate_line,
+    MAX_FILE_BYTES, MAX_LINE_TEXT_CHARS, WorkspaceGlobs, text_version,
 };
 use gpui::{AnyWindowHandle, App, AsyncApp, Entity, Task};
 use language::{Buffer, LineEnding, ToOffset as _, ToPointUtf16 as _};
@@ -94,8 +94,7 @@ pub fn find_files(
 ) -> Result<Vec<LatheFileLocation>> {
     let project = window_project(window, cx)?;
     let project = project.read(cx);
-    let matcher = PathMatcher::new([glob.as_str()], project.path_style(cx))
-        .map_err(|error| anyhow!("invalid glob {glob:?}: {error}"))?;
+    let matcher = WorkspaceGlobs::new(std::slice::from_ref(&glob))?;
     // Folders in order, and each folder's files in the order the worktree
     // keeps them (by path, a folder's contents right after it), so listing
     // can stop at the limit instead of collecting everything first.
@@ -108,7 +107,7 @@ pub fn find_files(
     for worktree in worktrees {
         let root = canonical_root(worktree, cx);
         let matching = worktree.files(false, 0).filter(|entry| {
-            matcher.is_match(&entry.path) && is_eligible_file(worktree, &root, entry)
+            matcher.is_match(entry.path.as_unix_str()) && is_eligible_file(worktree, &root, entry)
         });
         for entry in matching {
             if files.len() == limit {
@@ -298,17 +297,20 @@ fn push_matches(
         let end = range.end.to_offset(&snapshot);
         let point = range.start.to_point_utf16(&snapshot);
         let row = point.row;
+        // Only as much of the line as is kept: a minified file is one huge
+        // line, and copying all of it for every match would stall the UI.
         let line_start = snapshot.point_to_offset(language::Point::new(row, 0));
-        let line_end = snapshot.point_to_offset(language::Point::new(row, snapshot.line_len(row)));
         let line_text = snapshot
-            .text_for_range(line_start..line_end)
+            .chars_at(line_start)
+            .take_while(|ch| *ch != '\n')
+            .take(MAX_LINE_TEXT_CHARS)
             .collect::<String>();
         found.matches.push(LatheSearchMatch {
             location: location.clone(),
             range: start..end,
             line: row + 1,
             column: point.column + 1,
-            line_text: truncate_line(&line_text, MAX_LINE_TEXT_CHARS),
+            line_text,
         });
     }
     false
