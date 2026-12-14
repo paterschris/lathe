@@ -7344,6 +7344,7 @@ dependencies = [
  "smallvec",
  "smol",
  "task",
+ "telemetry",
  "theme",
  "theme_settings",
  "time",

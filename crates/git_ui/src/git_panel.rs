@@ -7948,9 +7948,6 @@ impl GitPanel {
                                     Tooltip::for_action("Open Git Graph", &Open, cx)
                                 })
                                 .on_click(|_, window, cx| {
-                                    telemetry::lathe_feature_used(
-                                        telemetry::LatheFeature::GitGraph,
-                                    );
                                     window.dispatch_action(Open.boxed_clone(), cx)
                                 }),
                         ),
