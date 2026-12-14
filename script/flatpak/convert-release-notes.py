@@ -79,9 +79,9 @@ if __name__ == "__main__":
     date = release_info["published_at"]
 
     release_info_str = f"<release version=\"{version}\" date=\"{date}\">\n"
-    release_info_str += f"    <description>\n"
+    release_info_str += "    <description>\n"
     release_info_str += textwrap.indent(body, " " * 8)
-    release_info_str += f"    </description>\n"
+    release_info_str += "    </description>\n"
     release_info_str += f"    <url>https://github.com/zed-industries/zed/releases/tag/{tag}</url>\n"
     release_info_str += "</release>\n"
 

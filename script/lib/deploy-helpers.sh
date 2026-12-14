@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 function export_vars_for_environment {
   local environment=$1
   local env_file="crates/collab/k8s/environments/${environment}.sh"
@@ -5,7 +6,7 @@ function export_vars_for_environment {
     echo "Invalid environment name '${environment}'" >&2
     exit 1
   fi
-  export $(grep -v '^#' $env_file | grep -v '^[[:space:]]*$')
+  export $(grep -v '^#' "$env_file" | grep -v '^[[:space:]]*$')
 }
 
 function target_zed_kube_cluster {

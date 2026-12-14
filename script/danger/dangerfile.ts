@@ -1,7 +1,6 @@
 import { danger, message, fail, schedule } from "danger";
+import { prHygiene } from "danger-plugin-pr-hygiene";
 import { releaseNotesSection, releaseNotesEntries } from "../lib/release-notes";
-
-const { prHygiene } = require("danger-plugin-pr-hygiene");
 
 prHygiene({
   prefixPattern: /^([a-z\d\(\)_\s]+):(.*)/g,
@@ -122,7 +121,7 @@ const readmeModified =
 if (readmeModified) {
   schedule(async () => {
     const readmeDiff = await danger.git.diffForFile("README.md");
-    if (readmeDiff && readmeDiff.added.includes(SELF_REVIEW_MARKER)) {
+    if (readmeDiff?.added.includes(SELF_REVIEW_MARKER)) {
       fail(
         "Please self-review your PR before submitting — README.md contains a line that asks to be removed which you should have spotted.",
       );
@@ -146,7 +145,7 @@ if (agentsMdDeleted) {
 } else if (agentsMdChanged) {
   schedule(async () => {
     const rulesDiff = await danger.git.diffForFile("AGENTS.md");
-    if (rulesDiff && rulesDiff.removed.includes(SELF_REVIEW_MARKER) && !rulesDiff.added.includes(SELF_REVIEW_MARKER)) {
+    if (rulesDiff?.removed.includes(SELF_REVIEW_MARKER) && !rulesDiff.added.includes(SELF_REVIEW_MARKER)) {
       fail(
         [
           "This PR removes the mandatory agent self-review rule from `AGENTS.md` (the `> [!IMPORTANT]` README marker rule).",
