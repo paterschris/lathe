@@ -1,5 +1,3 @@
-//! Detecting Xcode, iOS simulator runtimes and CocoaPods, and installing the iOS runtime.
-
 use super::*;
 
 /// What the Apple toolchain probe found. Everything here is Apple-managed

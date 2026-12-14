@@ -1,5 +1,3 @@
-//! Finding a workspace's repositories, connecting to their hosts and listing their pull requests.
-
 use super::*;
 
 /// A repository of an open workspace, captured on the main thread for a

@@ -1,5 +1,3 @@
-//! Terminal screens and scrollback as styled lines for phones.
-
 use super::*;
 
 /// Turns terminal cells into a line of text and its styled spans, in the

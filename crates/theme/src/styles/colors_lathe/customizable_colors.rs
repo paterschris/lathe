@@ -1,5 +1,3 @@
-//! Player colors and every customizable color, read from and written to theme styles.
-
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

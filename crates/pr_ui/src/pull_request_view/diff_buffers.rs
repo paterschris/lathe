@@ -1,5 +1,3 @@
-//! Buffers and buffer diffs synthesized from the patch, with the read-only file they report.
-
 use super::*;
 
 pub(super) async fn build_buffer(

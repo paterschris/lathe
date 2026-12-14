@@ -1,5 +1,3 @@
-//! Customizable status colors.
-
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EnumIter, AsRefStr)]

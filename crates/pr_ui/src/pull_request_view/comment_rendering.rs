@@ -1,5 +1,3 @@
-//! Rendering descriptions, comment threads, reviewer chips and the new comment composer.
-
 use super::*;
 
 /// Full markdown styling for PR descriptions and comments: prose body in the UI

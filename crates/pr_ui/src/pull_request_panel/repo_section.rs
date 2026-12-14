@@ -1,5 +1,3 @@
-//! Repository sections, and the state filters and sort orders they list pull requests by.
-
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

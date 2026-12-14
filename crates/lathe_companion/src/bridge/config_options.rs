@@ -1,5 +1,3 @@
-//! Conversion of agent session config options into the phone protocol.
-
 use super::*;
 
 /// The thread's model and effort choices, as the phone sees them. Modes and

@@ -1,5 +1,3 @@
-//! Terminal messages: terminal lists, styled output and keys.
-
 use super::*;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

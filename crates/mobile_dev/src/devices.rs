@@ -1,5 +1,3 @@
-//! Simulators, emulators and physical devices: booting, polling and selection.
-
 use super::*;
 
 impl MobileDevPanel {

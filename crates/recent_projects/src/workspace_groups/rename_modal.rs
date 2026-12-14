@@ -1,5 +1,3 @@
-//! The modal that renames a workspace group.
-
 use super::*;
 
 pub struct RenameWorkspaceGroupModal {

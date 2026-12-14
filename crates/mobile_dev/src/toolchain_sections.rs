@@ -1,5 +1,3 @@
-//! The panel's log, toolchain and install sections.
-
 use super::*;
 
 impl MobileDevPanel {

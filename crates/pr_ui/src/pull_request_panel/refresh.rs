@@ -1,5 +1,3 @@
-//! Loading pull requests: syncing sections with the git store, refreshing, paging and review enrichment.
-
 use super::*;
 
 impl PullRequestPanel {

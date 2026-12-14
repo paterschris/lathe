@@ -1,5 +1,3 @@
-//! Workspace actions that drive the mobile panel.
-
 use super::*;
 
 pub(super) fn register_workspace_actions(

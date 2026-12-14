@@ -1,5 +1,3 @@
-//! Streaming logcat and iOS device logs into the panel.
-
 use super::*;
 
 impl MobileDevPanel {

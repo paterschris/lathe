@@ -1,5 +1,3 @@
-//! Refreshing items Lathe shares with Zed, and the database scopes they live in.
-
 use super::*;
 
 /// Copies every config and data file Zed changed after Lathe's copy was made,

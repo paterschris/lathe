@@ -1,5 +1,3 @@
-//! Parsing unified diffs and reconstructing each file's old and new text from them.
-
 use super::*;
 
 /// One line within a hunk. The text *includes* the original line content

@@ -1,5 +1,3 @@
-//! Reading Android and iOS native project files: schemes, application ids, flavors and bundle identifiers.
-
 use super::*;
 
 /// Shared schemes only (under `xcshareddata`), which is what

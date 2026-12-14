@@ -1,5 +1,3 @@
-//! Reviewing, merging and changing a pull request's state, and refreshing it from the host.
-
 use super::*;
 
 impl PullRequestView {

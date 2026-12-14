@@ -1,5 +1,3 @@
-//! Replying to review threads and composing new comments on the diff.
-
 use super::*;
 
 impl PullRequestView {

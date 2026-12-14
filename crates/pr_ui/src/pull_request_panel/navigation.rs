@@ -1,5 +1,3 @@
-//! Keyboard navigation and the per-row actions the context menu exposes.
-
 use super::*;
 
 impl PullRequestPanel {

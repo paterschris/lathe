@@ -1,5 +1,3 @@
-//! The view's layout, author actions menu, reviewer and agent actions, body and diff editor.
-
 use super::*;
 
 impl PullRequestView {

@@ -1,5 +1,3 @@
-//! Copying, cloning and merging folders and files from Zed's data.
-
 use super::*;
 
 pub(super) fn copy_config(roots: &Roots, report: &mut ImportReport) -> Result<()> {

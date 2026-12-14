@@ -1,5 +1,3 @@
-//! Resolving review comments into threads anchored on lines of the diff.
-
 use super::*;
 
 /// Per-file buffer captured while building the diff multibuffer, used to anchor

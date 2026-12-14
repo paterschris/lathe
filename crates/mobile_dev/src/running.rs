@@ -1,5 +1,3 @@
-//! Building and running the app, project scripts, Metro, and the terminals they run in.
-
 use super::*;
 
 impl MobileDevPanel {

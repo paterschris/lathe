@@ -1,5 +1,3 @@
-//! Copying Zed's databases and repairing ones Zed left mid-write.
-
 use super::*;
 
 /// Copies a SQLite database with the online backup API. A plain file copy can

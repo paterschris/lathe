@@ -1,5 +1,3 @@
-//! Building the read-only multibuffer of per-file diffs the view shows.
-
 use super::*;
 
 /// Builds a read-only multibuffer of per-file diffs, the same kind the git panel

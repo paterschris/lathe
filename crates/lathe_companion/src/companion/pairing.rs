@@ -1,5 +1,3 @@
-//! Pairing a phone: the QR handshake, approving or refusing it, and revoking devices.
-
 use super::*;
 
 impl Companion {

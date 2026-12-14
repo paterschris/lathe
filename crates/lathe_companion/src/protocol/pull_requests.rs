@@ -1,5 +1,3 @@
-//! Pull request messages: lists, details, files and review comments.
-
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

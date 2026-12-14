@@ -1,5 +1,3 @@
-//! Moving data out of the folder older Linux builds shared with Zed.
-
 use super::*;
 
 /// Every platform puts the app's directories in a folder named after

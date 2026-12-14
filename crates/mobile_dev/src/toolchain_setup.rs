@@ -1,5 +1,3 @@
-//! Detecting the Android and Apple toolchains and offering, running and reporting their installs.
-
 use super::*;
 
 impl MobileDevPanel {

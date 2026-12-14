@@ -1,5 +1,3 @@
-//! The view's header: title, state, reviewers, checks and actions.
-
 use super::*;
 
 impl PullRequestView {

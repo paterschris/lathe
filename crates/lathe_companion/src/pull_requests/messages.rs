@@ -1,5 +1,3 @@
-//! Host pull request data as phone messages: summaries, details and diffs cut to fit a frame.
-
 use super::*;
 
 fn state(state: git::PullRequestState) -> PullRequestState {

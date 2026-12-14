@@ -1,5 +1,3 @@
-//! The steps of the managed Android install: JDK, command-line tools, licenses and SDK packages.
-
 use super::*;
 
 pub(super) async fn install_jdk(

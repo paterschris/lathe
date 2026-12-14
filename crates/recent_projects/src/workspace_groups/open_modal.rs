@@ -1,5 +1,3 @@
-//! The modal that opens, deletes and manages saved workspace groups.
-
 use super::*;
 
 pub struct OpenWorkspaceGroupModal {

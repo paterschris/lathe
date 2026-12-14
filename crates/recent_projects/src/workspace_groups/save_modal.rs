@@ -1,5 +1,3 @@
-//! The modal that saves the current workspace as a group.
-
 use super::*;
 
 pub struct SaveWorkspaceGroupModal {

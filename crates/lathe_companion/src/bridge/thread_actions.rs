@@ -1,5 +1,3 @@
-//! Actions phones take on threads: permissions, config, new threads, renames and prompts.
-
 use super::*;
 
 impl Bridge {

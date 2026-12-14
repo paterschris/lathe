@@ -1,5 +1,3 @@
-//! Terminal lists and terminal output for paired phones.
-
 use super::*;
 
 impl Bridge {

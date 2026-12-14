@@ -1,5 +1,3 @@
-//! Turns agent thread events into entry deltas, status and config updates for phones.
-
 use super::*;
 
 impl Bridge {

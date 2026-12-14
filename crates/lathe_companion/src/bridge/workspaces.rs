@@ -1,5 +1,3 @@
-//! Workspaces and agents as phones see them.
-
 use super::*;
 
 /// Stable id for a set of project folders, so a workspace keeps its id across

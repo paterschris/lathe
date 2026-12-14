@@ -1,5 +1,3 @@
-//! The device section and its Android and Apple device dropdowns.
-
 use super::*;
 
 impl MobileDevPanel {

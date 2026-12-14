@@ -1,5 +1,3 @@
-//! Rendering repository sections and their pull request rows.
-
 use super::*;
 
 impl PullRequestPanel {

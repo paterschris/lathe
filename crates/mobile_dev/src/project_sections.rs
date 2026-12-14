@@ -1,5 +1,3 @@
-//! The panel's project, scripts, terminals and README sections, and the panel's layout.
-
 use super::*;
 
 impl MobileDevPanel {

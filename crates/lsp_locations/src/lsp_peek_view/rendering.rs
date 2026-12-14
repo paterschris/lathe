@@ -1,5 +1,3 @@
-//! Drawing the peek view: its header, location list, divider and the element that keeps it above the minimap.
-
 use super::*;
 
 impl PeekView {

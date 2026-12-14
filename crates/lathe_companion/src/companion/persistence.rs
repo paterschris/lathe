@@ -1,5 +1,3 @@
-//! The desktop's identity, name and paired devices, as stored between launches.
-
 use super::*;
 
 /// "Lathe Beta on Chris's MacBook Pro". Each channel pairs separately, so the

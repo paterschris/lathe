@@ -1,5 +1,3 @@
-//! The title bar button that shows whether paired phones are connected.
-
 use super::*;
 
 /// Phone icon in the title bar while the companion is on. Its color shows the

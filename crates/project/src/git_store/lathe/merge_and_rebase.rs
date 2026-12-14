@@ -1,5 +1,3 @@
-//! Cherry-picks, reverts, merges and rebases, and resolving the conflicts they leave.
-
 use super::*;
 
 impl crate::git_store::Repository {

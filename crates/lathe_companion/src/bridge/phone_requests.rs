@@ -1,5 +1,3 @@
-//! Requests from phones: dispatch, thread subscriptions and history paging.
-
 use super::*;
 
 impl Bridge {

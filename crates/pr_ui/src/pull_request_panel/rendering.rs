@@ -1,5 +1,3 @@
-//! Rendering the panel's header, filters, failures and messages.
-
 use super::*;
 
 impl PullRequestPanel {

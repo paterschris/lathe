@@ -1,5 +1,3 @@
-//! The panel's actions section and project name.
-
 use super::*;
 
 impl MobileDevPanel {

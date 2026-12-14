@@ -1,5 +1,3 @@
-//! How Search Everywhere's rows are matched, rendered and confirmed in the picker.
-
 use super::*;
 
 fn render_source_match<D: PickerDelegate>(
