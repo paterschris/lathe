@@ -467,7 +467,7 @@ impl NotebookEditor {
             let cell = notebook_cells[index].clone();
             let cell_id = cell.id();
             cell_order.push(cell_id.clone());
-            let backing = shadow.backing_for(cell_id, &project, cx);
+            let backing = shadow.backing_for(cell_id, &project, &languages, cx);
             let cell_entity =
                 Cell::load(&cell, &languages, backing, notebook_language.clone(), window, cx);
 
@@ -1500,7 +1500,6 @@ impl NotebookEditor {
             return;
         }
         let new_cell_id: CellId = Uuid::new_v4().into();
-        let languages = self.languages.clone();
         let notebook_language = self.notebook_language.clone();
 
         // The cell needs a range in the shared buffer before its editor can excerpt
@@ -1509,7 +1508,7 @@ impl NotebookEditor {
         let after = self.cell_order.get(self.selected_cell_index).cloned();
         self.shadow
             .insert_code_cell(new_cell_id.clone(), after.as_ref(), cx);
-        let backing = self.shadow.backing_for(&new_cell_id, &self.project, cx);
+        let backing = self.shadow.backing_for(&new_cell_id, &self.project, &self.languages, cx);
         let metadata: nbformat::v4::CellMetadata =
             serde_json::from_str("{}").expect("empty object should parse");
 
@@ -1520,7 +1519,6 @@ impl NotebookEditor {
                 metadata,
                 String::new(),
                 backing,
-                languages,
                 notebook_language,
                 window,
                 cx,
@@ -2090,7 +2088,7 @@ impl NotebookEditor {
         for cell in &cells {
             let cell_id = cell.id();
             cell_order.push(cell_id.clone());
-            let backing = self.shadow.backing_for(cell_id, &project, cx);
+            let backing = self.shadow.backing_for(cell_id, &project, &languages, cx);
             let entity = Cell::load(
                 cell,
                 &languages,
@@ -3306,7 +3304,7 @@ impl Item for NotebookEditor {
                 for cell in notebook.cells.iter() {
                     let cell_id = cell.id();
                     cell_order.push(cell_id.clone());
-                    let backing = this.shadow.backing_for(cell_id, &this.project, cx);
+                    let backing = this.shadow.backing_for(cell_id, &this.project, &languages, cx);
                     let cell_entity = Cell::load(
                         cell,
                         &languages,

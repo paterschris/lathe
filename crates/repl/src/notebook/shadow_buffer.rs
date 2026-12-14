@@ -14,7 +14,7 @@ use std::ops::Range;
 
 use collections::HashMap;
 use gpui::{App, Entity};
-use language::{Anchor, Buffer, Language, Point, ToOffset as _, ToPoint as _};
+use language::{Anchor, Buffer, Language, LanguageRegistry, Point, ToOffset as _, ToPoint as _};
 use nbformat::v4::{Cell, CellId, CellType};
 use project::{Project, ProjectPath};
 use util::rel_path::RelPath;
@@ -303,6 +303,7 @@ impl ShadowBuffer {
         &self,
         cell_id: &CellId,
         project: &Entity<Project>,
+        languages: &Arc<LanguageRegistry>,
         cx: &App,
     ) -> CellBacking {
         match self.source_range(cell_id, cx) {
@@ -311,7 +312,9 @@ impl ShadowBuffer {
                 range,
                 project: project.clone(),
             },
-            None => CellBacking::Local,
+            None => CellBacking::Local {
+                languages: languages.clone(),
+            },
         }
     }
 

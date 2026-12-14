@@ -656,24 +656,24 @@ impl DapStore {
             unimplemented!("Starting session on remote side");
         };
 
-        Arc::new(DapAdapterDelegate::new(
-            local_store.fs.clone(),
-            worktree.read(cx).snapshot(),
+        Arc::new(DapAdapterDelegate {
+            fs: local_store.fs.clone(),
+            worktree: worktree.read(cx).snapshot(),
             console,
-            local_store.node_runtime.clone(),
-            local_store.environment.entity_id(),
-            local_store.http_client.clone(),
-            local_store.toolchain_store.clone(),
-            local_store
+            node_runtime: local_store.node_runtime.clone(),
+            resource_permission_source: local_store.environment.entity_id(),
+            http_client: local_store.http_client.clone(),
+            toolchain_store: local_store.toolchain_store.clone(),
+            load_shell_env_task: local_store
                 .environment
                 .update(cx, |env, cx| env.worktree_environment(worktree.clone(), cx)),
-            local_store.is_headless,
-            ProjectSettings::get_global(cx).allow_binary_downloads,
-            ProjectSettings::get_global(cx)
+            is_headless: local_store.is_headless,
+            allow_binary_downloads: ProjectSettings::get_global(cx).allow_binary_downloads,
+            download_consent: ProjectSettings::get_global(cx)
                 .prompt_before_binary_downloads
                 .then(|| BinaryDownloadConsent::requester(cx))
                 .flatten(),
-        ))
+        })
     }
 
     pub fn resolve_inline_value_locations(
@@ -1016,36 +1016,6 @@ pub struct DapAdapterDelegate {
     is_headless: bool,
     allow_binary_downloads: bool,
     download_consent: Option<ConsentRequester>,
-}
-
-impl DapAdapterDelegate {
-    pub fn new(
-        fs: Arc<dyn Fs>,
-        worktree: worktree::Snapshot,
-        status: mpsc::UnboundedSender<String>,
-        node_runtime: Entity<ManagedResourceStore>,
-        resource_permission_source: gpui::EntityId,
-        http_client: Arc<dyn HttpClient>,
-        toolchain_store: Arc<dyn LanguageToolchainStore>,
-        load_shell_env_task: Shared<Task<Option<HashMap<String, String>>>>,
-        is_headless: bool,
-        allow_binary_downloads: bool,
-        download_consent: Option<ConsentRequester>,
-    ) -> Self {
-        Self {
-            fs,
-            console: status,
-            worktree,
-            http_client,
-            node_runtime,
-            resource_permission_source,
-            toolchain_store,
-            load_shell_env_task,
-            is_headless,
-            allow_binary_downloads,
-            download_consent,
-        }
-    }
 }
 
 #[async_trait]

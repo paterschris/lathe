@@ -257,7 +257,6 @@ impl Cell {
                         metadata.clone(),
                         text,
                         backing,
-                        languages.clone(),
                         notebook_language,
                         window,
                         cx,
@@ -767,7 +766,7 @@ impl EventEmitter<CellEvent> for CodeCell {}
 pub(super) enum CellBacking {
     /// Used when the notebook has no shared buffer, such as a cell created before the
     /// projection exists.
-    Local,
+    Local { languages: Arc<LanguageRegistry> },
     Shared {
         buffer: Entity<Buffer>,
         range: Range<Point>,
@@ -804,7 +803,6 @@ impl CodeCell {
         metadata: CellMetadata,
         source: String,
         backing: CellBacking,
-        languages: Arc<LanguageRegistry>,
         notebook_language: Shared<Task<Option<Arc<Language>>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -812,7 +810,7 @@ impl CodeCell {
         // A cell backed by the shared buffer takes its language from that buffer, which
         // the notebook sets once for every cell at a time.
         let (multi_buffer, project, local_buffer, reparse_task) = match backing {
-            CellBacking::Local => {
+            CellBacking::Local { languages } => {
                 let (buffer, reparse_task) = new_cell_buffer(&source, languages, cx);
                 let multi_buffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
                 (multi_buffer, None, Some(buffer), reparse_task)
@@ -1744,8 +1742,7 @@ mod tests {
                     uuid::Uuid::new_v4().into(),
                     metadata,
                     "Some *emphasized* text".to_string(),
-                    CellBacking::Local,
-                    languages,
+                    CellBacking::Local { languages },
                     notebook_language,
                     window,
                     cx,
