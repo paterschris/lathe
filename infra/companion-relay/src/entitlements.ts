@@ -165,7 +165,7 @@ export class Entitlements {
 // Returns the time the configured entitlement is active until, `null` for no
 // expiry, or `undefined` when it isn't active.
 export function activeUntil(body: unknown, now: number): number | null | undefined {
-  const entitlement = (body as { subscriber?: { entitlements?: Record<string, unknown> } })?.subscriber?.entitlements?.[ENTITLEMENT] as
+  const entitlement = (body as { subscriber?: { entitlements?: Record<string, unknown> } } | null | undefined)?.subscriber?.entitlements?.[ENTITLEMENT] as
     | { expires_date?: string | null; grace_period_expires_date?: string | null }
     | undefined;
   if (!entitlement) return undefined;
@@ -248,7 +248,9 @@ export async function handleWebhook(request: Request, deps: WebhookDeps): Promis
           await Promise.all(desktops.map((desktopId) => deps.expireOnDesktop(desktopId, deviceId)));
         }),
       );
-    })().catch((error) => console.error("companion relay: webhook follow-up failed", error)),
+    })().catch((error: unknown) => {
+      console.error("companion relay: webhook follow-up failed", error);
+    }),
   );
   return new Response("ok");
 }

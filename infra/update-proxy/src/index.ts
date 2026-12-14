@@ -35,7 +35,11 @@ function recordPing(request: Request, env: Env, kind: PingKind): void {
 // GitHub Pages already serves the registry from a CDN, so this route only
 // counts the fetch and passes the index (and its ETag revalidation) through.
 async function serveRegistry(request: Request, env: Env, context: ExecutionContext): Promise<Response> {
-  context.waitUntil(Promise.resolve().then(() => recordPing(request, env, "registry")).catch(() => {}));
+  context.waitUntil(Promise.resolve().then(() => {
+    recordPing(request, env, "registry");
+  }).catch((error: unknown) => {
+    console.error("update proxy: recording a registry ping failed", error);
+  }));
 
   const headers = new Headers({ "User-Agent": "lathe-update-proxy" });
   const ifNoneMatch = request.headers.get("If-None-Match");
@@ -74,7 +78,11 @@ export default {
     }
     if (pathname === "/extensions/index.json") return serveRegistry(request, env, context);
 
-    context.waitUntil(Promise.resolve().then(() => recordPing(request, env, "update")).catch(() => {}));
+    context.waitUntil(Promise.resolve().then(() => {
+      recordPing(request, env, "update");
+    }).catch((error: unknown) => {
+      console.error("update proxy: recording an update ping failed", error);
+    }));
 
     const cache = caches.default;
     const cacheKey = new Request(new URL("/releases", request.url).toString());
@@ -109,7 +117,9 @@ export default {
       });
       const response = new Response(body, { status: upstream.status, headers: responseHeaders });
       // Keep a stale copy for outages; freshness is tracked independently of cache expiry.
-      context.waitUntil(cache.put(cacheKey, response.clone()).catch(() => {}));
+      context.waitUntil(cache.put(cacheKey, response.clone()).catch((error: unknown) => {
+        console.error("update proxy: caching releases failed", error);
+      }));
       return publicResponse(response);
     } catch {
       return cached ? publicResponse(cached) : new Response("GitHub unavailable", { status: 502 });
