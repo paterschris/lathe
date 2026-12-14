@@ -414,20 +414,13 @@ pub trait GitHostingProvider {
     }
 
     /// Create a NEW top-level inline review comment on a diff line (as opposed to
-    /// `post_review_comment`, which replies to an existing thread). `line` is the
-    /// 1-based line number on `side` of the diff for `path`; `commit_id` is the
-    /// head commit the comment anchors to (required by GitHub, ignored by hosts
-    /// that anchor by line alone). Hosts without inline review comments report
-    /// "not supported".
+    /// `post_review_comment`, which replies to an existing thread). Hosts without
+    /// inline review comments report "not supported".
     async fn create_review_comment(
         &self,
         _remote: &ParsedGitRemote,
         _number: u32,
-        _commit_id: SharedString,
-        _path: SharedString,
-        _line: u32,
-        _side: DiffCommentSide,
-        _body: SharedString,
+        _comment: NewReviewComment,
         _auth: Option<GitHostAuth>,
         _http_client: Arc<dyn HttpClient>,
     ) -> Result<()> {
@@ -469,6 +462,20 @@ pub trait GitHostingProvider {
 pub enum DiffCommentSide {
     Right,
     Left,
+}
+
+/// A new top-level inline review comment, as passed to
+/// [`GitHostingProvider::create_review_comment`].
+#[derive(Debug, Clone)]
+pub struct NewReviewComment {
+    /// The head commit the comment anchors to. Required by GitHub, ignored by
+    /// hosts that anchor by line alone.
+    pub commit_id: SharedString,
+    pub path: SharedString,
+    /// 1-based line number on `side` of the diff for `path`.
+    pub line: u32,
+    pub side: DiffCommentSide,
+    pub body: SharedString,
 }
 
 #[derive(Default, Deref, DerefMut)]

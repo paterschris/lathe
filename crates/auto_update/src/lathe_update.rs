@@ -259,17 +259,17 @@ async fn get_releases(
     }
 }
 
+/// The channel, OS and architecture to match come from `ping`, which already
+/// reports them to the update proxy.
 pub async fn get_release_asset(
     http_client: Arc<HttpClientWithUrl>,
     api_url: &str,
-    channel: ReleaseChannel,
     version: Option<&str>,
     asset: &str,
-    os: &str,
-    arch: &str,
     prefer_appimage: bool,
     ping: &UpdatePing,
 ) -> Result<ReleaseAsset> {
+    let channel = ping.channel;
     let releases = get_releases(http_client, api_url, Some(ping)).await?;
     let release = match version {
         // The remote server must be the exact build the client was released
@@ -288,7 +288,7 @@ pub async fn get_release_asset(
             .with_context(|| format!("no release matched channel {:?} at {api_url}", channel))?,
     };
 
-    let asset = select_asset(&release, asset, os, arch, prefer_appimage)?;
+    let asset = select_asset(&release, asset, &ping.os, &ping.arch, prefer_appimage)?;
 
     // tag_name like "v0.234.7" -> semver "0.234.7".
     let version = release.tag_name.trim_start_matches('v').to_string();

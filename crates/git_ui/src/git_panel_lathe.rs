@@ -1170,7 +1170,6 @@ impl super::GitPanel {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
-        let repo_id = repo.read(cx).id;
         let source_is_current = repo
             .read(cx)
             .branch
@@ -1187,7 +1186,6 @@ impl super::GitPanel {
                     source_is_current,
                     target.clone(),
                     target.clone(),
-                    repo_id,
                     git_store,
                     repo,
                     workspace_weak,

@@ -15,8 +15,8 @@ use util::ResultExt as _;
 
 use git::{
     BuildCommitPermalinkParams, BuildPermalinkParams, DiffCommentSide, GitHostAuth,
-    GitHostAuthKind, GitHostingProvider, NewPullRequest, ParsedGitRemote, PullRequest,
-    PullRequestAuthError, PullRequestChecks, PullRequestDetail, PullRequestListFilter,
+    GitHostAuthKind, GitHostingProvider, NewPullRequest, NewReviewComment, ParsedGitRemote,
+    PullRequest, PullRequestAuthError, PullRequestChecks, PullRequestDetail, PullRequestListFilter,
     PullRequestMergeMethod, PullRequestReviewComment, PullRequestReviewVerdict,
     PullRequestReviewer, PullRequestState, PullRequestSummary, RemoteUrl, RepositoryAccess,
     ReviewerCandidate,
@@ -1035,14 +1035,17 @@ impl GitHostingProvider for Github {
         &self,
         remote: &ParsedGitRemote,
         number: u32,
-        commit_id: SharedString,
-        path: SharedString,
-        line: u32,
-        side: DiffCommentSide,
-        body: SharedString,
+        comment: NewReviewComment,
         auth: Option<GitHostAuth>,
         http_client: Arc<dyn HttpClient>,
     ) -> Result<()> {
+        let NewReviewComment {
+            commit_id,
+            path,
+            line,
+            side,
+            body,
+        } = comment;
         let api = self.api_base()?;
         let url = format!(
             "{api}/repos/{owner}/{repo}/pulls/{number}/comments",

@@ -5772,7 +5772,6 @@ impl GitGraph {
                         source_is_current,
                         target_branch.clone(),
                         target_branch.clone(),
-                        repo_id,
                         git_store,
                         repository,
                         workspace_for_modal,

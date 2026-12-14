@@ -17,8 +17,8 @@ use util::ResultExt as _;
 
 use git::{
     BuildCommitPermalinkParams, BuildPermalinkParams, DiffCommentSide, GitHostAuth,
-    GitHostAuthKind, GitHostingProvider, NewPullRequest, ParsedGitRemote, PullRequest,
-    PullRequestAuthError, PullRequestChecks, PullRequestDetail, PullRequestListFilter,
+    GitHostAuthKind, GitHostingProvider, NewPullRequest, NewReviewComment, ParsedGitRemote,
+    PullRequest, PullRequestAuthError, PullRequestChecks, PullRequestDetail, PullRequestListFilter,
     PullRequestMergeMethod, PullRequestReviewComment, PullRequestReviewVerdict,
     PullRequestReviewer, PullRequestState, PullRequestSummary, RemoteUrl, RepositoryAccess,
     ReviewerCandidate,
@@ -1103,14 +1103,17 @@ impl GitHostingProvider for Bitbucket {
         &self,
         remote: &ParsedGitRemote,
         number: u32,
-        _commit_id: SharedString,
-        path: SharedString,
-        line: u32,
-        side: DiffCommentSide,
-        body: SharedString,
+        comment: NewReviewComment,
         auth: Option<GitHostAuth>,
         http_client: Arc<dyn HttpClient>,
     ) -> Result<()> {
+        let NewReviewComment {
+            path,
+            line,
+            side,
+            body,
+            ..
+        } = comment;
         if self.is_self_hosted() {
             bail!("pull request operations are only supported on Bitbucket Cloud");
         }

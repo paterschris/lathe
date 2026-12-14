@@ -778,11 +778,13 @@ impl PullRequestView {
                 .create_review_comment(
                     &remote,
                     number,
-                    commit_id,
-                    path.into(),
-                    line,
-                    side,
-                    body.into(),
+                    git::NewReviewComment {
+                        commit_id,
+                        path: path.into(),
+                        line,
+                        side,
+                        body: body.into(),
+                    },
                     auth,
                     http_client,
                 )

@@ -263,14 +263,16 @@ pub(crate) fn handle(
                     .create_review_comment(
                         &host.remote,
                         number,
-                        head,
-                        path.into(),
-                        line,
-                        match side {
-                            DiffSide::New => git::DiffCommentSide::Right,
-                            DiffSide::Old => git::DiffCommentSide::Left,
+                        git::NewReviewComment {
+                            commit_id: head,
+                            path: path.into(),
+                            line,
+                            side: match side {
+                                DiffSide::New => git::DiffCommentSide::Right,
+                                DiffSide::Old => git::DiffCommentSide::Left,
+                            },
+                            body: body.into(),
                         },
-                        body.into(),
                         host.auth,
                         http_client,
                     )
