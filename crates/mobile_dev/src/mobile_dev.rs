@@ -62,7 +62,7 @@ use crate::build::{BuildKind, MobilePlatform};
 use crate::commands::ResolvedCommand;
 use crate::mobile_project::{MobileProject, ProjectKind};
 
-use workspace_actions::{register_workspace_actions};
+use workspace_actions::register_workspace_actions;
 
 const PANEL_KEY: &str = "MobileDevPanel";
 const DEVICE_POLL_INTERVAL: Duration = Duration::from_secs(2);

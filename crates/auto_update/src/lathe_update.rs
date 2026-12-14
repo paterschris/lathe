@@ -397,8 +397,7 @@ mod tests {
             "lathe-remote-server-linux-x86_64.gz",
             "lathe-remote-server-linux-aarch64.gz",
         ]);
-        let remote_server =
-            select_asset(&release, "zed-remote-server", "linux", "x86_64", false)?;
+        let remote_server = select_asset(&release, "zed-remote-server", "linux", "x86_64", false)?;
         assert_eq!(remote_server.name, "lathe-remote-server-linux-x86_64.gz");
         let app = select_asset(&release, "zed", "linux", "x86_64", false)?;
         assert_eq!(app.name, "Lathe-1.13.0-x86_64-linux.tar.gz");

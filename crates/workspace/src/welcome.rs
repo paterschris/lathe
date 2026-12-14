@@ -18,9 +18,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings::{DefaultOpenBehavior, Settings};
 use std::path::{Path, PathBuf};
-use ui::{
-    ButtonLike, Divider, DividerColor, KeyBinding, StatefulInteractiveElement, prelude::*,
-};
+use ui::{ButtonLike, Divider, DividerColor, KeyBinding, StatefulInteractiveElement, prelude::*};
 use util::ResultExt;
 use zed_actions::{
     Extensions, OpenKeymap, OpenOnboarding, OpenSettings, assistant::ToggleFocus, command_palette,
@@ -590,7 +588,10 @@ impl Render for WelcomePage {
                                             .full_width()
                                             .label_size(LabelSize::XSmall)
                                             .on_click(|_, window, cx| {
-                                                window.dispatch_action(OpenOnboarding.boxed_clone(), cx);
+                                                window.dispatch_action(
+                                                    OpenOnboarding.boxed_clone(),
+                                                    cx,
+                                                );
                                             }),
                                     ),
                                 )

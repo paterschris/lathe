@@ -437,7 +437,10 @@ mod tests {
                 .as_str()
                 .map(str::to_string)
         };
-        assert_eq!(open_kind("App First Opened").as_deref(), Some("first_launch"));
+        assert_eq!(
+            open_kind("App First Opened").as_deref(),
+            Some("first_launch")
+        );
         assert_eq!(
             open_kind("App First Opened For Release Channel").as_deref(),
             Some("first_launch_for_channel")

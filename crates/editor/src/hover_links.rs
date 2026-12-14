@@ -1,8 +1,7 @@
 use crate::{
     Anchor, DisplayPoint, Editor, EditorSettings, EditorSnapshot, FindAllReferences,
     GoToDefinition, GoToTypeDefinition, GotoDefinitionKind, HighlightKey, Navigated,
-    PointForPosition, SelectPhase,
-    editor_settings::GoToDefinitionFallback, scroll::ScrollAmount,
+    PointForPosition, SelectPhase, editor_settings::GoToDefinitionFallback, scroll::ScrollAmount,
 };
 use gpui::{
     Action, App, AsyncWindowContext, Context, Entity, Focusable, HighlightStyle, Modifiers, Pixels,

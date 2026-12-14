@@ -14,12 +14,12 @@ pub mod pane_group;
 pub mod path_list {
     pub use util::path_list::{PathList, SerializedPathList};
 }
+pub mod binary_download_modal;
 pub mod path_link;
 mod persistence;
 pub mod portable_workspace;
 pub mod recent_files;
 pub mod searchable;
-pub mod binary_download_modal;
 pub mod security_modal;
 pub mod shared_screen;
 pub use shared_screen::SharedScreen;
@@ -105,11 +105,11 @@ use postage::stream::Stream;
 use project::{
     DirectoryLister, PathChange, Project, ProjectEntryId, ProjectHost, ProjectPath, ResolvedPath,
     UpdatedEntriesSet, Worktree, WorktreeId, WorktreeSettings,
+    binary_download_consent::{BinaryDownloadConsent, PendingRequestsChanged},
     debugger::{breakpoint_store::BreakpointStoreEvent, session::ThreadStatus},
     git_store::{GitStoreEvent, RepositoryEvent},
     project_settings::ProjectSettings,
     toolchain_store::ToolchainStoreEvent,
-    binary_download_consent::{BinaryDownloadConsent, PendingRequestsChanged},
     trusted_worktrees::{TrustedWorktrees, TrustedWorktreesEvent},
 };
 use release_channel::ReleaseChannel;
@@ -171,16 +171,16 @@ pub use workspace_settings::{
 };
 use zed_actions::{Spawn, auto_update::Check, feedback::FileBugReport, theme::ToggleMode};
 
-use crate::{dock::PanelSizeState, item::ItemBufferKind, notifications::NotificationId};
 use crate::{
+    binary_download_modal::BinaryDownloadModal,
     persistence::{
         SerializedAxis,
         model::{SerializedItem, SerializedPane, SerializedPaneGroup, add_saved_rows},
     },
-    binary_download_modal::BinaryDownloadModal,
     security_modal::SecurityModal,
     workspace_error::{ErrorAction, ErrorSeverity, WorkspaceError},
 };
+use crate::{dock::PanelSizeState, item::ItemBufferKind, notifications::NotificationId};
 
 pub const SERIALIZATION_THROTTLE_TIME: Duration = Duration::from_millis(200);
 pub const MAX_RECENT_SELECTIONS: usize = 20;
@@ -1904,7 +1904,9 @@ impl FloatingWindowManager {
         {
             let manager = cx.default_global::<Self>();
             if manager.windows.contains_key(&window_id) {
-                return Err(anyhow!("floating window {window_id:?} is already registered"));
+                return Err(anyhow!(
+                    "floating window {window_id:?} is already registered"
+                ));
             }
 
             manager.windows.insert(
@@ -1955,8 +1957,7 @@ impl FloatingWindowManager {
     }
 
     pub(crate) fn return_to_source(window_id: WindowId, cx: &mut App) -> bool {
-        let Some(floating_window) = cx.default_global::<Self>().windows.remove(&window_id)
-        else {
+        let Some(floating_window) = cx.default_global::<Self>().windows.remove(&window_id) else {
             return false;
         };
 
@@ -3265,7 +3266,8 @@ impl Workspace {
         }
         // Recorded as an explicit `None` rather than removed: the stored value
         // may still be in the key-value store until the delete below lands.
-        self.panel_dock_positions.insert(panel_key.to_string(), None);
+        self.panel_dock_positions
+            .insert(panel_key.to_string(), None);
         cx.notify();
 
         let Some(workspace_id) = self.database_id().map(|id| i64::from(id).to_string()) else {
@@ -14607,8 +14609,10 @@ mod tests {
             })
             .expect("the target window should have a workspace");
         assert_eq!(
-            target_workspace
-                .read_with(cx, |workspace, cx| workspace.active_pane().read(cx).items_len()),
+            target_workspace.read_with(cx, |workspace, cx| workspace
+                .active_pane()
+                .read(cx)
+                .items_len()),
             2,
             "the window should now hold both views"
         );
@@ -14637,9 +14641,8 @@ mod tests {
         let project = Project::test(fs, None, cx).await;
         let (multi_workspace, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
-        let workspace = multi_workspace.read_with(cx, |multi_workspace, _| {
-            multi_workspace.workspace().clone()
-        });
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
         let item = cx.new(TestItem::new);
 
         workspace.update_in(cx, |workspace, window, cx| {
@@ -14678,12 +14681,17 @@ mod tests {
             "the new window should come to the front, not hide behind the source window"
         );
         assert_eq!(
-            workspace.read_with(cx, |workspace, cx| workspace.active_pane().read(cx).items_len()),
+            workspace.read_with(cx, |workspace, cx| workspace
+                .active_pane()
+                .read(cx)
+                .items_len()),
             1
         );
         assert_eq!(
-            floating_workspace
-                .read_with(cx, |workspace, cx| workspace.active_pane().read(cx).items_len()),
+            floating_workspace.read_with(cx, |workspace, cx| workspace
+                .active_pane()
+                .read(cx)
+                .items_len()),
             1
         );
         assert_ne!(
@@ -14701,7 +14709,7 @@ mod tests {
                     .read(cx)
                     .active_item()
                     .expect("floating item")
-                .item_id()
+                    .item_id()
             })
         );
 
@@ -14713,7 +14721,10 @@ mod tests {
         cx.executor().run_until_parked();
 
         assert_eq!(
-            workspace.read_with(cx, |workspace, cx| workspace.active_pane().read(cx).items_len()),
+            workspace.read_with(cx, |workspace, cx| workspace
+                .active_pane()
+                .read(cx)
+                .items_len()),
             1,
             "closing the floating editor must leave its source tab open"
         );
@@ -14721,30 +14732,25 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_floating_window_manager_returns_contents_before_closing(
-        cx: &mut TestAppContext,
-    ) {
+    async fn test_floating_window_manager_returns_contents_before_closing(cx: &mut TestAppContext) {
         init_test(cx);
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
-        let source_window = cx.add_window(|window, cx| {
-            MultiWorkspace::test_new(project.clone(), window, cx)
-        });
+        let source_window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let source_workspace = source_window
             .update(cx, |multi_workspace, _, _| {
                 multi_workspace.workspace().clone()
             })
             .expect("source workspace window should exist");
-        let source_pane = source_workspace.read_with(cx, |workspace, _| {
-            workspace.active_pane().clone()
-        });
+        let source_pane =
+            source_workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
         let app_state =
             source_workspace.read_with(cx, |workspace, _| workspace.app_state().clone());
         let floating_window = cx.add_window(|window, cx| {
-            let workspace = cx.new(|cx| {
-                Workspace::new_floating(project.clone(), app_state.clone(), window, cx)
-            });
+            let workspace = cx
+                .new(|cx| Workspace::new_floating(project.clone(), app_state.clone(), window, cx));
             MultiWorkspace::new(workspace, window, cx)
         });
         let floating_window_id = floating_window.window_id();
@@ -14783,9 +14789,7 @@ mod tests {
         cx.run_until_parked();
 
         assert!(returned.get());
-        assert!(!cx.update(|cx| {
-            FloatingWindowManager::is_registered(floating_window_id, cx)
-        }));
+        assert!(!cx.update(|cx| { FloatingWindowManager::is_registered(floating_window_id, cx) }));
         assert_eq!(cx.update(|cx| cx.windows()).len(), 1);
     }
 
@@ -14795,23 +14799,20 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
-        let source_window = cx.add_window(|window, cx| {
-            MultiWorkspace::test_new(project.clone(), window, cx)
-        });
+        let source_window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let source_workspace = source_window
             .update(cx, |multi_workspace, _, _| {
                 multi_workspace.workspace().clone()
             })
             .expect("source workspace window should exist");
-        let source_pane = source_workspace.read_with(cx, |workspace, _| {
-            workspace.active_pane().clone()
-        });
+        let source_pane =
+            source_workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
         let app_state =
             source_workspace.read_with(cx, |workspace, _| workspace.app_state().clone());
         let floating_window = cx.add_window(|window, cx| {
-            let workspace = cx.new(|cx| {
-                Workspace::new_floating(project.clone(), app_state.clone(), window, cx)
-            });
+            let workspace = cx
+                .new(|cx| Workspace::new_floating(project.clone(), app_state.clone(), window, cx));
             MultiWorkspace::new(workspace, window, cx)
         });
         let floating_window_id = floating_window.window_id();
@@ -14833,9 +14834,7 @@ mod tests {
             .expect("floating window should register successfully");
         cx.run_until_parked();
 
-        assert!(!cx.update(|cx| {
-            FloatingWindowManager::is_registered(floating_window_id, cx)
-        }));
+        assert!(!cx.update(|cx| { FloatingWindowManager::is_registered(floating_window_id, cx) }));
         assert_eq!(cx.update(|cx| cx.windows()).len(), 1);
     }
 
@@ -14847,17 +14846,15 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
-        let source_window = cx.add_window(|window, cx| {
-            MultiWorkspace::test_new(project.clone(), window, cx)
-        });
+        let source_window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let source_workspace = source_window
             .update(cx, |multi_workspace, _, _| {
                 multi_workspace.workspace().clone()
             })
             .expect("source workspace window should exist");
-        let source_pane = source_workspace.read_with(cx, |workspace, _| {
-            workspace.active_pane().clone()
-        });
+        let source_pane =
+            source_workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
         let app_state =
             source_workspace.read_with(cx, |workspace, _| workspace.app_state().clone());
         let returned_item = cx.new(TestItem::new);
@@ -14912,9 +14909,7 @@ mod tests {
 
         assert!(returned.get());
         assert!(floating_window.update(cx, |_, _, _| ()).is_ok());
-        assert!(!cx.update(|cx| {
-            FloatingWindowManager::is_registered(floating_window_id, cx)
-        }));
+        assert!(!cx.update(|cx| { FloatingWindowManager::is_registered(floating_window_id, cx) }));
         assert_eq!(cx.update(|cx| cx.windows()).len(), 2);
     }
 
@@ -14926,23 +14921,20 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
-        let source_window = cx.add_window(|window, cx| {
-            MultiWorkspace::test_new(project.clone(), window, cx)
-        });
+        let source_window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let source_workspace = source_window
             .update(cx, |multi_workspace, _, _| {
                 multi_workspace.workspace().clone()
             })
             .expect("source workspace window should exist");
-        let source_pane = source_workspace.read_with(cx, |workspace, _| {
-            workspace.active_pane().clone()
-        });
+        let source_pane =
+            source_workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
         let app_state =
             source_workspace.read_with(cx, |workspace, _| workspace.app_state().clone());
         let floating_window = cx.add_window(|window, cx| {
-            let workspace = cx.new(|cx| {
-                Workspace::new_floating(project.clone(), app_state.clone(), window, cx)
-            });
+            let workspace = cx
+                .new(|cx| Workspace::new_floating(project.clone(), app_state.clone(), window, cx));
             MultiWorkspace::new(workspace, window, cx)
         });
         let floating_window_id = floating_window.window_id();
@@ -14965,9 +14957,7 @@ mod tests {
             .expect("source window should exist");
         cx.run_until_parked();
 
-        assert!(!cx.update(|cx| {
-            FloatingWindowManager::is_registered(floating_window_id, cx)
-        }));
+        assert!(!cx.update(|cx| { FloatingWindowManager::is_registered(floating_window_id, cx) }));
         assert_eq!(cx.update(|cx| cx.windows()).len(), 1);
     }
 
@@ -19211,12 +19201,16 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project_a = Project::test(fs.clone(), [], cx).await;
-        let (mw_a, cx) = cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+        let (mw_a, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
         let workspace_a = mw_a.read_with(cx, |mw, _| mw.workspace().clone());
 
         // No placement recorded yet: the panel follows the global setting.
         workspace_a.update(cx, |workspace, cx| {
-            assert_eq!(workspace.panel_dock_position(TestPanel::panel_key(), cx), None);
+            assert_eq!(
+                workspace.panel_dock_position(TestPanel::panel_key(), cx),
+                None
+            );
         });
 
         workspace_a.update(cx, |workspace, cx| {
@@ -19231,7 +19225,8 @@ mod tests {
         // A second workspace must not inherit the first one's placement. This is
         // the whole point: the global setting is shared, the placement is not.
         let project_b = Project::test(fs, [], cx).await;
-        let (mw_b, cx_b) = cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_b, window, cx));
+        let (mw_b, cx_b) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_b, window, cx));
         let workspace_b = mw_b.read_with(cx_b, |mw, _| mw.workspace().clone());
         workspace_b.update(cx_b, |workspace, cx| {
             assert_eq!(
@@ -19244,7 +19239,10 @@ mod tests {
         // Clearing returns the workspace to following the global setting.
         workspace_a.update(cx, |workspace, cx| {
             workspace.clear_panel_dock_position(TestPanel::panel_key(), cx);
-            assert_eq!(workspace.panel_dock_position(TestPanel::panel_key(), cx), None);
+            assert_eq!(
+                workspace.panel_dock_position(TestPanel::panel_key(), cx),
+                None
+            );
         });
     }
 
@@ -19277,7 +19275,10 @@ mod tests {
             assert!(dock.is_panel_visible(top.panel_id()));
             assert!(dock.is_panel_visible(bottom.panel_id()));
             assert!(!dock.is_panel_visible(other.panel_id()));
-            assert!(bottom.read(cx).active, "the split panel is told it is active");
+            assert!(
+                bottom.read(cx).active,
+                "the split panel is told it is active"
+            );
         });
 
         // Activating the split panel leaves the layout alone.
@@ -19431,7 +19432,9 @@ mod tests {
         // Asking for the top half of a panel in the bottom half swaps them.
         workspace.update_in(cx, |workspace, window, cx| {
             let left = workspace.left_dock().clone();
-            left.update(cx, |dock, cx| dock.place_panel(1, DockSlot::Primary, window, cx));
+            left.update(cx, |dock, cx| {
+                dock.place_panel(1, DockSlot::Primary, window, cx)
+            });
             let left = left.read(cx);
             assert_eq!(left.slot_of(left_b.panel_id()), Some(DockSlot::Primary));
             assert_eq!(left.slot_of(left_a.panel_id()), Some(DockSlot::Secondary));
@@ -19440,15 +19443,33 @@ mod tests {
         // "Bottom Right" on a panel from the bottom dock moves it under the
         // right dock's panel once the move lands.
         workspace.update_in(cx, |workspace, window, cx| {
-            workspace.move_panel_to(right_a.panel_id(), DockPosition::Right, DockSlot::Primary, window, cx);
-            workspace.move_panel_to(mover.panel_id(), DockPosition::Right, DockSlot::Secondary, window, cx);
+            workspace.move_panel_to(
+                right_a.panel_id(),
+                DockPosition::Right,
+                DockSlot::Primary,
+                window,
+                cx,
+            );
+            workspace.move_panel_to(
+                mover.panel_id(),
+                DockPosition::Right,
+                DockSlot::Secondary,
+                window,
+                cx,
+            );
         });
         cx.run_until_parked();
         workspace.update_in(cx, |workspace, _, cx| {
             let right = workspace.right_dock().read(cx);
             assert_eq!(right.slot_of(right_a.panel_id()), Some(DockSlot::Primary));
             assert_eq!(right.slot_of(mover.panel_id()), Some(DockSlot::Secondary));
-            assert!(workspace.left_dock().read(cx).panel::<TestPanel>().is_some());
+            assert!(
+                workspace
+                    .left_dock()
+                    .read(cx)
+                    .panel::<TestPanel>()
+                    .is_some()
+            );
         });
     }
 
@@ -20624,7 +20645,12 @@ mod tests {
         cx.dispatch_action(MoveFocusedPanelToNextPosition);
         workspace.update(cx, |workspace, cx| {
             assert!(workspace.left_dock().read(cx).is_open());
-            assert_eq!(workspace.panel_dock_position(TestPanel::panel_key(), cx).unwrap_or(DockPosition::Right), DockPosition::Left);
+            assert_eq!(
+                workspace
+                    .panel_dock_position(TestPanel::panel_key(), cx)
+                    .unwrap_or(DockPosition::Right),
+                DockPosition::Left
+            );
         });
 
         // Dispatch the `MoveFocusedPanelToNextPosition` action, moving the
@@ -20633,7 +20659,12 @@ mod tests {
         cx.dispatch_action(MoveFocusedPanelToNextPosition);
         workspace.update(cx, |workspace, cx| {
             assert!(workspace.bottom_dock().read(cx).is_open());
-            assert_eq!(workspace.panel_dock_position(TestPanel::panel_key(), cx).unwrap_or(DockPosition::Right), DockPosition::Bottom);
+            assert_eq!(
+                workspace
+                    .panel_dock_position(TestPanel::panel_key(), cx)
+                    .unwrap_or(DockPosition::Right),
+                DockPosition::Bottom
+            );
         });
 
         // Dispatch the `MoveFocusedPanelToNextPosition` action again, this time
@@ -20641,7 +20672,12 @@ mod tests {
         cx.dispatch_action(MoveFocusedPanelToNextPosition);
         workspace.update(cx, |workspace, cx| {
             assert!(workspace.right_dock().read(cx).is_open());
-            assert_eq!(workspace.panel_dock_position(TestPanel::panel_key(), cx).unwrap_or(DockPosition::Right), DockPosition::Right);
+            assert_eq!(
+                workspace
+                    .panel_dock_position(TestPanel::panel_key(), cx)
+                    .unwrap_or(DockPosition::Right),
+                DockPosition::Right
+            );
         });
 
         // Remove focus from the panel, ensuring that, if the panel is not
@@ -20654,7 +20690,12 @@ mod tests {
         cx.dispatch_action(MoveFocusedPanelToNextPosition);
         workspace.update(cx, |workspace, cx| {
             assert!(workspace.right_dock().read(cx).is_open());
-            assert_eq!(workspace.panel_dock_position(TestPanel::panel_key(), cx).unwrap_or(DockPosition::Right), DockPosition::Right);
+            assert_eq!(
+                workspace
+                    .panel_dock_position(TestPanel::panel_key(), cx)
+                    .unwrap_or(DockPosition::Right),
+                DockPosition::Right
+            );
         });
     }
 

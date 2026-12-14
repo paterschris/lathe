@@ -396,15 +396,15 @@ impl Output {
                     display_id,
                 }
             }
-            Some(MediaType::Png(data)) | Some(MediaType::Jpeg(data)) | Some(MediaType::Gif(data)) => {
-                match ImageView::from(data) {
-                    Ok(view) => Output::Image {
-                        content: cx.new(|_| view),
-                        display_id,
-                    },
-                    Err(error) => Output::Message(format!("Failed to load image: {}", error)),
-                }
-            }
+            Some(MediaType::Png(data))
+            | Some(MediaType::Jpeg(data))
+            | Some(MediaType::Gif(data)) => match ImageView::from(data) {
+                Ok(view) => Output::Image {
+                    content: cx.new(|_| view),
+                    display_id,
+                },
+                Err(error) => Output::Message(format!("Failed to load image: {}", error)),
+            },
             Some(MediaType::Svg(source)) => match ImageView::from_svg(source, cx) {
                 Ok(view) => Output::Image {
                     content: cx.new(|_| view),
@@ -576,8 +576,8 @@ impl ExecutionView {
                 }
             }
             JupyterMessageContent::ErrorOutput(result) => {
-                let terminal =
-                    cx.new(|cx| TerminalOutput::from(&join_traceback(&result.traceback), window, cx));
+                let terminal = cx
+                    .new(|cx| TerminalOutput::from(&join_traceback(&result.traceback), window, cx));
 
                 Output::ErrorOutput(ErrorView {
                     ename: result.ename.clone(),
@@ -907,7 +907,9 @@ mod tests {
     #[test]
     fn test_html_needs_scripting_is_case_insensitive() {
         assert!(html_needs_scripting("<SCRIPT>x</SCRIPT>"));
-        assert!(html_needs_scripting("<div></div><script src='x.js'></script>"));
+        assert!(html_needs_scripting(
+            "<div></div><script src='x.js'></script>"
+        ));
         assert!(!html_needs_scripting("<p>no scripting here</p>"));
         assert!(!html_needs_scripting(
             "<table><tr><td>describe your script</td></tr></table>"

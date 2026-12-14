@@ -232,7 +232,12 @@ impl GitHostingProvider for Gitlab {
         for variant in variants {
             let url = format!(
                 "{api}/projects/{project}/merge_requests?{}",
-                query.iter().chain(&variant).cloned().collect::<Vec<_>>().join("&")
+                query
+                    .iter()
+                    .chain(&variant)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("&")
             );
             let request = gitlab_request(GitlabMethod::Get, &url, &auth, None)?;
             let bytes = gitlab_send(
@@ -516,12 +521,14 @@ impl GitHostingProvider for Gitlab {
                 // Only positioned notes anchor to the diff; an unpositioned one
                 // is a general MR comment, which the view renders at file top.
                 let (line, side) = match position {
-                    Some(GitlabNotePosition { new_line: Some(line), .. }) => {
-                        (Some(*line), Some(DiffCommentSide::Right))
-                    }
-                    Some(GitlabNotePosition { old_line: Some(line), .. }) => {
-                        (Some(*line), Some(DiffCommentSide::Left))
-                    }
+                    Some(GitlabNotePosition {
+                        new_line: Some(line),
+                        ..
+                    }) => (Some(*line), Some(DiffCommentSide::Right)),
+                    Some(GitlabNotePosition {
+                        old_line: Some(line),
+                        ..
+                    }) => (Some(*line), Some(DiffCommentSide::Left)),
                     _ => (None, None),
                 };
                 comments.push(PullRequestReviewComment {

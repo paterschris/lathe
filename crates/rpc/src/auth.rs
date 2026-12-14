@@ -2,8 +2,8 @@ use anyhow::{Context as _, Result};
 use base64::prelude::*;
 use rand::prelude::*;
 use rsa::pkcs1::{DecodeRsaPublicKey, EncodeRsaPublicKey};
-use rsa::traits::PaddingScheme;
 use rsa::sha2::Sha256;
+use rsa::traits::PaddingScheme;
 use rsa::{Oaep, PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
 use std::convert::{Infallible, TryFrom};
 

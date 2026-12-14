@@ -153,8 +153,13 @@ impl CellOutput {
             nbformat::v4::Output::Error(error) => Output::ErrorOutput(ErrorView {
                 ename: error.ename.clone(),
                 evalue: error.evalue.clone(),
-                traceback: cx
-                    .new(|cx| TerminalOutput::from(&crate::outputs::join_traceback(&error.traceback), window, cx)),
+                traceback: cx.new(|cx| {
+                    TerminalOutput::from(
+                        &crate::outputs::join_traceback(&error.traceback),
+                        window,
+                        cx,
+                    )
+                }),
             }),
         };
 
@@ -394,9 +399,7 @@ pub trait RenderableCell: Render {
                             // cell is visible while scrolling past it.
                             .w(px(if has_changes { 2. } else { 1. }))
                             .h_full()
-                            .when(has_changes, |this| {
-                                this.bg(cx.theme().status().modified)
-                            })
+                            .when(has_changes, |this| this.bg(cx.theme().status().modified))
                             .when(!has_changes && is_selected, |this| {
                                 this.bg(cx.theme().colors().icon_accent)
                             })
@@ -985,12 +988,7 @@ impl CodeCell {
             .any(|output| matches!(output.source, nbformat::v4::Output::Error(_)))
     }
 
-    fn push_output(
-        &mut self,
-        output: nbformat::v4::Output,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
+    fn push_output(&mut self, output: nbformat::v4::Output, window: &mut Window, cx: &mut App) {
         self.outputs.push(CellOutput::new(output, window, cx));
     }
 
@@ -1421,17 +1419,15 @@ impl Render for CodeCell {
                                                     h_flex()
                                                         .gap_1()
                                                         .items_center()
-                                                        .child(
-                                                            if self.has_error_output() {
-                                                                Icon::new(IconName::Close)
-                                                                    .size(IconSize::XSmall)
-                                                                    .color(Color::Error)
-                                                            } else {
-                                                                Icon::new(IconName::Check)
-                                                                    .size(IconSize::XSmall)
-                                                                    .color(Color::Success)
-                                                            },
-                                                        )
+                                                        .child(if self.has_error_output() {
+                                                            Icon::new(IconName::Close)
+                                                                .size(IconSize::XSmall)
+                                                                .color(Color::Error)
+                                                        } else {
+                                                            Icon::new(IconName::Check)
+                                                                .size(IconSize::XSmall)
+                                                                .color(Color::Success)
+                                                        })
                                                         .child(
                                                             div()
                                                                 .text_xs()

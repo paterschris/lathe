@@ -1614,7 +1614,9 @@ impl super::GitPanel {
         let mut fetch_tasks = Vec::with_capacity(total);
         for repo in repo_entities {
             let askpass = self.askpass_delegate("git fetch", window, cx);
-            let receiver = repo.update(cx, |repo, cx| repo.fetch(FetchOptions::All, Some(askpass), cx));
+            let receiver = repo.update(cx, |repo, cx| {
+                repo.fetch(FetchOptions::All, Some(askpass), cx)
+            });
             fetch_tasks.push(receiver);
         }
 

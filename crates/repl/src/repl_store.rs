@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use collections::{HashMap, HashSet};
+use command_palette_hooks::CommandPaletteFilter;
 use futures::FutureExt;
 use futures::future::Shared;
-use command_palette_hooks::CommandPaletteFilter;
 use gpui::{
     App, Context, Entity, EntityId, Global, SharedString, Subscription, Task, TaskExt, prelude::*,
 };
@@ -590,10 +590,9 @@ mod tests {
                 store
                     .worktree_roots
                     .insert(worktree_id, Arc::from(Path::new("/project")));
-                store.kernel_specifications_for_worktree.insert(
-                    worktree_id,
-                    vec![outside.clone(), inside.clone()],
-                );
+                store
+                    .kernel_specifications_for_worktree
+                    .insert(worktree_id, vec![outside.clone(), inside.clone()]);
                 // Zed's toolchain resolving outside the project is what made the picker
                 // recommend an unrelated environment.
                 store

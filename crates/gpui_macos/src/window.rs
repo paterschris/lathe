@@ -2469,7 +2469,8 @@ impl PlatformWindow for MacWindow {
             // or editor as if the user were drag-selecting past the top edge).
             this.synthetic_drag_counter = this.synthetic_drag_counter.wrapping_add(1);
             let window = this.native_window;
-            let app: *mut AnyObject = unsafe { msg_send![class!(NSApplication), sharedApplication] };
+            let app: *mut AnyObject =
+                unsafe { msg_send![class!(NSApplication), sharedApplication] };
             let event: *mut AnyObject = unsafe { msg_send![app, currentEvent] };
             (window, event)
         };

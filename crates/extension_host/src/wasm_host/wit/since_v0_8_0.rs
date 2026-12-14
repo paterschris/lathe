@@ -16,9 +16,7 @@ use extension::{
 use futures::{AsyncReadExt, io::BufReader, lock::Mutex};
 use gpui::{BackgroundExecutor, SharedString};
 use language::{BinaryStatus, LanguageName, language_settings::AllLanguageSettings};
-use project::binary_download_consent::{
-    BinaryDownloadKind, BinaryDownloadRequest, ConsentOutcome,
-};
+use project::binary_download_consent::{BinaryDownloadKind, BinaryDownloadRequest, ConsentOutcome};
 use project::project_settings::ProjectSettings;
 use semver::Version;
 use std::{

@@ -25,7 +25,6 @@ use workspace::{CloseWindow, FloatingWindowManager, MultiWorkspace, Pane, Worksp
 use crate::TerminalView;
 use crate::terminal_panel::TerminalPanel;
 
-
 /// A terminal that was moved into a floating window, and where it came from.
 ///
 /// `FloatingWindowManager` records one source per window, but a window can be

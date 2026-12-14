@@ -89,7 +89,6 @@ impl InputField {
         self
     }
 
-
     pub fn label_min_width(mut self, width: impl Into<Length>) -> Self {
         self.min_width = width.into();
         self

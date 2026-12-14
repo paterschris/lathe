@@ -1309,10 +1309,11 @@ impl Dock {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(new_position) = workspace
-            .upgrade()
-            .map(|workspace| workspace.read(cx).resolved_panel_position(panel, window, cx))
-        else {
+        let Some(new_position) = workspace.upgrade().map(|workspace| {
+            workspace
+                .read(cx)
+                .resolved_panel_position(panel, window, cx)
+        }) else {
             return;
         };
         if new_position == self.position {

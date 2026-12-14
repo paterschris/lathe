@@ -1,5 +1,6 @@
 pub mod agent_registry_store;
 pub mod agent_server_store;
+pub mod binary_download_consent;
 pub mod bookmark_store;
 pub mod buffer_store;
 pub mod color_extractor;
@@ -20,7 +21,6 @@ pub mod task_store;
 pub mod telemetry_snapshot;
 pub mod terminals;
 pub mod toolchain_store;
-pub mod binary_download_consent;
 pub mod trusted_worktrees;
 pub mod worktree_store;
 

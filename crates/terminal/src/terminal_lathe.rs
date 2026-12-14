@@ -42,7 +42,9 @@ impl Terminal {
             let row = &grid[Line(line)];
             rows.push(
                 (0..columns)
-                    .map(|column| crate::alacritty::terminal_cell_from_alacritty(&row[Column(column)]))
+                    .map(|column| {
+                        crate::alacritty::terminal_cell_from_alacritty(&row[Column(column)])
+                    })
                     .collect(),
             );
             line -= 1;

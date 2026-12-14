@@ -774,11 +774,7 @@ fn first_class_terminal_auth_task(
                 let agent = store
                     .get_external_agent(&agent_id)
                     .context("Agent server not found")?;
-                anyhow::Ok(agent.get_command(
-                    terminal.args.clone(),
-                    login_env,
-                    &mut cx.to_async(),
-                ))
+                anyhow::Ok(agent.get_command(terminal.args.clone(), login_env, &mut cx.to_async()))
             })?
             .context("Failed to get agent command")?
             .await?;

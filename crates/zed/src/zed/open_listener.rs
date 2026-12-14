@@ -892,9 +892,7 @@ async fn open_conflicts_tab(
             git_store
                 .repositories()
                 .values()
-                .find(|repository| {
-                    *repository.read(cx).work_directory_abs_path == *repository_root
-                })
+                .find(|repository| *repository.read(cx).work_directory_abs_path == *repository_root)
                 .cloned()
         })
     };
@@ -987,8 +985,7 @@ fn looks_binary(bytes: &[u8]) -> bool {
 /// line opening a conflict and a later line closing it.
 fn has_conflict_markers(text: &str) -> bool {
     let mut lines = text.lines();
-    lines.any(|line| line.starts_with("<<<<<<<"))
-        && lines.any(|line| line.starts_with(">>>>>>>"))
+    lines.any(|line| line.starts_with("<<<<<<<")) && lines.any(|line| line.starts_with(">>>>>>>"))
 }
 
 /// The directory to open alongside a merge: the repository holding `path`,
@@ -997,7 +994,13 @@ fn has_conflict_markers(text: &str) -> bool {
 async fn merge_tool_project_root(fs: &dyn Fs, path: &Path) -> PathBuf {
     let parent = path.parent().unwrap_or(path);
     for ancestor in parent.ancestors() {
-        if fs.metadata(&ancestor.join(".git")).await.ok().flatten().is_some() {
+        if fs
+            .metadata(&ancestor.join(".git"))
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
             return ancestor.to_path_buf();
         }
     }

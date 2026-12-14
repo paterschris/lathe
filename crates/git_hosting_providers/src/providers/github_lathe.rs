@@ -85,7 +85,9 @@ impl Github {
         let mut numbers = HashSet::default();
         for chunk in reviewed.chunks(8) {
             let fetches = chunk.iter().map(|&number| async move {
-                let reviews = self.fetch_reviews(remote, number, auth, http_client).await?;
+                let reviews = self
+                    .fetch_reviews(remote, number, auth, http_client)
+                    .await?;
                 let has_verdict = build_github_reviewers(&reviews, &[], Some(login))
                     .iter()
                     .any(|reviewer| {

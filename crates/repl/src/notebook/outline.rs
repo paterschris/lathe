@@ -70,8 +70,7 @@ impl NotebookOutline {
             selected_index,
         };
 
-        let picker =
-            cx.new(|cx| Picker::uniform_list(delegate, window, cx).max_height(rems(20.)));
+        let picker = cx.new(|cx| Picker::uniform_list(delegate, window, cx).max_height(rems(20.)));
 
         Self { picker }
     }
@@ -103,9 +102,7 @@ pub struct NotebookOutlineDelegate {
 
 impl NotebookOutlineDelegate {
     fn dismiss(&self, cx: &mut Context<Picker<Self>>) {
-        self.outline
-            .update(cx, |_, cx| cx.emit(DismissEvent))
-            .ok();
+        self.outline.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
         cx.emit(DismissEvent);
     }
 }
@@ -157,7 +154,9 @@ impl PickerDelegate for NotebookOutlineDelegate {
                     string: candidate.string.clone(),
                 })
                 .collect();
-            self.selected_index = self.selected_index.min(self.matches.len().saturating_sub(1));
+            self.selected_index = self
+                .selected_index
+                .min(self.matches.len().saturating_sub(1));
             cx.notify();
             return Task::ready(());
         }

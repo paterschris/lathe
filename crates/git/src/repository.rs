@@ -3541,18 +3541,24 @@ impl GitRepository for RealGitRepository {
                 is_trusted,
             );
             let result = git
-                .run_remote_command_with_progress(Some(askpass), &env, &["pull"], progress_tx, |command| {
-                if rebase {
-                    command.arg("--rebase");
-                }
+                .run_remote_command_with_progress(
+                    Some(askpass),
+                    &env,
+                    &["pull"],
+                    progress_tx,
+                    |command| {
+                        if rebase {
+                            command.arg("--rebase");
+                        }
 
-                command
-                    .arg(remote_name)
-                    .args(branch_name)
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-            })
-            .await;
+                        command
+                            .arg(remote_name)
+                            .args(branch_name)
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped());
+                    },
+                )
+                .await;
 
             match result {
                 Ok(output) => Ok(output),

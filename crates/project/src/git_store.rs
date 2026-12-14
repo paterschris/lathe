@@ -43,9 +43,9 @@ use git::{
     repository::{
         Branch, BranchesScanResult, CommitData, CommitDetails, CommitFileStatus, CommitOptions,
         CommitSummary, ConflictResolutionAction, ConflictSideNames, ConflictStages,
-        ConflictingOperation, CreateWorktreeTarget, DiffStatType, DiffType, FetchOptions, GitAccess,
-        GitCommitTemplate, GitProgressEvent, GitRepository, InitialGraphCommitData, LogOrder,
-        LogSource, MergeOptions, PushOptions, RebaseInProgressAction, RebaseOptions,
+        ConflictingOperation, CreateWorktreeTarget, DiffStatType, DiffType, FetchOptions,
+        GitAccess, GitCommitTemplate, GitProgressEvent, GitRepository, InitialGraphCommitData,
+        LogOrder, LogSource, MergeOptions, PushOptions, RebaseInProgressAction, RebaseOptions,
         RebaseTodoEntry, ReflogEntry, Remote, RemoteCommandOutput, RepoPath, ResetMode,
         SearchCommitArgs, Tag, UpstreamTrackingStatus, WholeFileResolution,
         Worktree as GitWorktree, delete_branch_flag, is_binary_content,
@@ -9160,7 +9160,12 @@ impl Repository {
             // runs without a status, so it doesn't relay progress either.
             let progress_tx = show_progress.then(|| {
                 let (progress_tx, progress_rx) = smol::channel::unbounded();
-                lathe::spawn_progress_relay("git fetch", this_weak.clone(), progress_rx, cx.clone());
+                lathe::spawn_progress_relay(
+                    "git fetch",
+                    this_weak.clone(),
+                    progress_rx,
+                    cx.clone(),
+                );
                 progress_tx
             });
 

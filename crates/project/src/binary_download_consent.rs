@@ -378,7 +378,10 @@ mod tests {
         let mut approvals = HashMap::default();
         approvals.insert(Arc::from("rust-analyzer"), Arc::from("0.3.2000"));
 
-        assert!(is_approved(&approvals, &request("rust-analyzer", "0.3.2000")));
+        assert!(is_approved(
+            &approvals,
+            &request("rust-analyzer", "0.3.2000")
+        ));
         // An update is new code that was never reviewed, so it must ask again.
         assert!(!is_approved(
             &approvals,
@@ -392,7 +395,10 @@ mod tests {
         let mut approvals = HashMap::default();
         approvals.insert(Arc::from("rust-analyzer"), Arc::from(ALWAYS));
 
-        assert!(is_approved(&approvals, &request("rust-analyzer", "0.3.2000")));
+        assert!(is_approved(
+            &approvals,
+            &request("rust-analyzer", "0.3.2000")
+        ));
         assert!(is_approved(
             &approvals,
             &request("rust-analyzer", "0.3.2100")

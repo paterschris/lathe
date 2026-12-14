@@ -10550,7 +10550,8 @@ mod tests {
             "the `other` chip should sit beside its commit's row in filter mode ({chip:?} vs {first_row:?})"
         );
         assert!(
-            cx.debug_bounds("git-graph-ref-chip-0-HEAD -> main").is_none(),
+            cx.debug_bounds("git-graph-ref-chip-0-HEAD -> main")
+                .is_none(),
             "a commit hidden by the filter should not keep a chip in the gutter"
         );
     }
