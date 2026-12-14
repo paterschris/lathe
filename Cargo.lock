@@ -14369,6 +14369,7 @@ name = "pr_ui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "buffer_diff",
  "collections",
  "db",
@@ -14393,6 +14394,7 @@ dependencies = [
  "theme_settings",
  "ui",
  "ui_input",
+ "url",
  "util",
  "workspace",
  "zed_actions",

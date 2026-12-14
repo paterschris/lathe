@@ -28,18 +28,30 @@ pub(super) struct ParsedDiffFile {
     /// Repo-relative path. For renames the *new* path is used; for deletions,
     /// which have no new path, the old one.
     pub(super) path: String,
-    /// Repo-relative pre-image path from the `--- a/` line, or `None` when the
-    /// file is new in this diff.
+    /// Repo-relative pre-image path, or `None` when the file is new in this diff.
     pub(super) old_path: Option<String>,
-    /// The file is removed by this diff (its `+++` line is `/dev/null`).
+    /// The file is removed by this diff.
     pub(super) deleted: bool,
+    /// Git reported the file as binary, so there is no text to show.
+    pub(super) binary: bool,
+    /// The host listed this file as changed but withheld its patch, so its
+    /// changes have to be loaded from full content.
+    pub(super) patch_omitted: bool,
     pub(super) hunks: Vec<ParsedDiffHunk>,
 }
 
+impl ParsedDiffFile {
+    /// The pre-image path when it differs from the current one.
+    pub(super) fn renamed_from(&self) -> Option<&str> {
+        self.old_path
+            .as_deref()
+            .filter(|old_path| *old_path != self.path)
+    }
+}
+
 /// Walk a unified diff string and split it into files and hunks. Handles the
-/// shape produced by `git diff` and the GitHub `.diff` endpoint. Binary file
-/// markers and rename headers are tolerated but skipped; they show up as
-/// files with no hunks.
+/// shape produced by `git diff` and the GitHub `.diff` endpoint. Binary files,
+/// pure renames, and mode changes show up as files with no hunks.
 pub(super) fn parse_unified_diff(text: &str) -> Vec<ParsedDiffFile> {
     let mut files: Vec<ParsedDiffFile> = Vec::new();
     let mut current_file: Option<ParsedDiffFile> = None;
@@ -56,38 +68,18 @@ pub(super) fn parse_unified_diff(text: &str) -> Vec<ParsedDiffFile> {
                 files.push(file);
             }
             current_hunk = None;
-            // `diff --git a/foo b/bar` — take everything after the final space
-            // before the `b/` prefix. The `+++ b/...` line that follows is
-            // more reliable, so just start with an empty path and let the
-            // `+++` handler fill it.
-            let _ = rest;
+            // Binary files, renames, and mode changes have no `---`/`+++` lines,
+            // so their paths come from this header; the `---`/`+++` lines, when
+            // present, are more reliable and override it.
+            let (old_path, path) = parse_git_header_paths(rest).unwrap_or_default();
             current_file = Some(ParsedDiffFile {
-                path: String::new(),
-                old_path: None,
+                path,
+                old_path: Some(old_path).filter(|old_path| !old_path.is_empty()),
                 deleted: false,
+                binary: false,
+                patch_omitted: false,
                 hunks: Vec::new(),
             });
-        } else if current_hunk.is_none()
-            && let Some(path) = line.strip_prefix("--- a/")
-        {
-            if let Some(file) = current_file.as_mut() {
-                file.old_path = Some(path.to_string());
-            }
-        } else if current_hunk.is_none()
-            && let Some(path) = line.strip_prefix("+++ b/")
-        {
-            if let Some(file) = current_file.as_mut() {
-                file.path = path.to_string();
-            }
-        } else if current_hunk.is_none() && line.starts_with("+++ ") {
-            // `+++ /dev/null` marks a deletion; the file keeps its old path so it
-            // still renders (and can be fetched) under its real name.
-            if let Some(file) = current_file.as_mut()
-                && file.path.is_empty()
-            {
-                file.deleted = true;
-                file.path = file.old_path.clone().unwrap_or_default();
-            }
         } else if line.starts_with("@@") {
             if let (Some(file), Some(hunk)) = (current_file.as_mut(), current_hunk.take()) {
                 file.hunks.push(hunk);
@@ -107,6 +99,11 @@ pub(super) fn parse_unified_diff(text: &str) -> Vec<ParsedDiffFile> {
             }
             // Lines starting with `\` (e.g. "\ No newline at end of file") are
             // dropped to keep the rendered diff clean.
+        } else if let Some(file) = current_file.as_mut() {
+            // Only header lines reach here: everything after a file's first `@@`
+            // belongs to a hunk, so source lines that happen to start with `+++ `
+            // or `--- ` are never mistaken for headers.
+            apply_file_header_line(file, line);
         }
     }
 
@@ -121,6 +118,56 @@ pub(super) fn parse_unified_diff(text: &str) -> Vec<ParsedDiffFile> {
     }
 
     files
+}
+
+fn apply_file_header_line(file: &mut ParsedDiffFile, line: &str) {
+    if line == PATCH_OMITTED_MARKER {
+        file.patch_omitted = true;
+    } else if line.starts_with("new file mode") || line == "--- /dev/null" {
+        file.old_path = None;
+    } else if line.starts_with("deleted file mode") || line == "+++ /dev/null" {
+        file.deleted = true;
+        if let Some(old_path) = file.old_path.clone()
+            && file.path.is_empty()
+        {
+            file.path = old_path;
+        }
+    } else if let Some(path) = line
+        .strip_prefix("--- a/")
+        .or_else(|| line.strip_prefix("rename from "))
+    {
+        file.old_path = Some(path.to_string());
+    } else if let Some(path) = line
+        .strip_prefix("+++ b/")
+        .or_else(|| line.strip_prefix("rename to "))
+    {
+        file.path = path.to_string();
+    } else if line.starts_with("Binary files ") || line == "GIT binary patch" {
+        file.binary = true;
+    }
+}
+
+/// Splits the `a/<old> b/<new>` part of a `diff --git` line. A path may itself
+/// contain ` b/`; when the file isn't renamed both halves are equal, which pins
+/// down the split, and otherwise the first ` b/` is taken.
+fn parse_git_header_paths(rest: &str) -> Option<(String, String)> {
+    let rest = rest.strip_prefix("a/")?;
+    let separator = " b/";
+    if rest.len() >= separator.len() && (rest.len() - separator.len()).is_multiple_of(2) {
+        let half = (rest.len() - separator.len()) / 2;
+        if rest.is_char_boundary(half)
+            && rest.get(half..half + separator.len()) == Some(separator)
+            && rest.get(..half) == rest.get(half + separator.len()..)
+        {
+            let path = rest.get(..half)?.to_string();
+            return Some((path.clone(), path));
+        }
+    }
+    let split = rest.find(separator)?;
+    Some((
+        rest.get(..split)?.to_string(),
+        rest.get(split + separator.len()..)?.to_string(),
+    ))
 }
 
 /// Extracts the new-file start line from a `@@ -a,b +c,d @@` hunk header.
@@ -218,6 +265,10 @@ pub(super) struct DiffBuildContext {
     pub(super) remote: ParsedGitRemote,
     pub(super) head_sha: Option<String>,
     pub(super) base_sha: Option<String>,
+    /// Revision to read patch-omitted files' pre-image from: the merge base,
+    /// or `base_sha` when the host can't report one. Filled in only when some
+    /// file needs it.
+    pub(super) unpatched_base: Option<String>,
     pub(super) auth: Option<GitHostAuth>,
     pub(super) http_client: Arc<dyn HttpClient>,
 }

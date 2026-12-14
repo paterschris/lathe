@@ -15,11 +15,11 @@ use util::ResultExt as _;
 
 use git::{
     BuildCommitPermalinkParams, BuildPermalinkParams, DiffCommentSide, GitHostAuth,
-    GitHostAuthKind, GitHostingProvider, NewPullRequest, NewReviewComment, ParsedGitRemote,
-    PullRequest, PullRequestAuthError, PullRequestChecks, PullRequestDetail, PullRequestListFilter,
-    PullRequestMergeMethod, PullRequestReviewComment, PullRequestReviewVerdict,
-    PullRequestReviewer, PullRequestState, PullRequestSummary, RemoteUrl, RepositoryAccess,
-    ReviewerCandidate,
+    GitHostAuthKind, GitHostingProvider, NewPullRequest, NewReviewComment, PATCH_OMITTED_MARKER,
+    ParsedGitRemote, PullRequest, PullRequestAuthError, PullRequestChecks, PullRequestDetail,
+    PullRequestListFilter, PullRequestMergeMethod, PullRequestReviewComment,
+    PullRequestReviewVerdict, PullRequestReviewer, PullRequestState, PullRequestSummary, RemoteUrl,
+    RepositoryAccess, ReviewerCandidate,
 };
 
 use crate::get_host_from_git_remote_url;
@@ -753,6 +753,18 @@ impl GitHostingProvider for Github {
         self.fetch_pull_request_files_diff(remote, number, &auth, &http_client)
             .await
             .with_context(|| format!("per-file fallback after: {diff_error}"))
+    }
+
+    async fn merge_base(
+        &self,
+        remote: &ParsedGitRemote,
+        base: &str,
+        head: &str,
+        auth: Option<GitHostAuth>,
+        http_client: Arc<dyn HttpClient>,
+    ) -> Result<Option<String>> {
+        self.fetch_merge_base(remote, base, head, &auth, &http_client)
+            .await
     }
 
     async fn get_file_content(

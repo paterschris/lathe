@@ -325,7 +325,7 @@ impl PullRequestView {
                 provider.get_pull_request_diff(&remote, number, auth.clone(), http_client.clone());
             let (detail, comments, diff) =
                 futures::future::join3(detail_fut, comments_fut, diff_fut).await;
-            let (files, diff_error) = match diff {
+            let (files, mut diff_error) = match diff {
                 Ok(text) => (parse_unified_diff(&text), None),
                 Err(error) => {
                     log::warn!("loading PR #{number} diff failed: {error:?}");
@@ -355,7 +355,7 @@ impl PullRequestView {
                 .flatten();
             // Everything needed to fetch full file content on demand, so review
             // comments on unchanged lines can be anchored to their exact line.
-            let build_context = DiffBuildContext {
+            let mut build_context = DiffBuildContext {
                 provider: provider.clone(),
                 remote: clone_remote(&remote),
                 head_sha: detail
@@ -366,23 +366,37 @@ impl PullRequestView {
                     .as_ref()
                     .ok()
                     .map(|detail| detail.base_sha.to_string()),
+                unpatched_base: None,
                 auth,
                 http_client,
             };
+            build_context.unpatched_base = unpatched_base_revision(&files, &build_context).await;
             // Build a read-only multibuffer of per-file diffs so the editor can
             // render them with the gutter, syntax highlighting, and red/green
             // styling the git panel uses for staged changes. Files that carry
             // review comments are built from full content (windowed to the
             // relevant rows) so the comments anchor to their exact line.
-            let (multibuffer, file_maps) = match project {
-                Some(project) if !files.is_empty() || !comments.is_empty() => {
-                    build_diff_multibuffer(&files, &comments, &build_context, project, cx)
-                        .await
-                        .log_err()
-                        .unwrap_or((None, Vec::new()))
-                }
-                _ => (None, Vec::new()),
+            let mut built = BuiltDiff {
+                multibuffer: None,
+                file_maps: Vec::new(),
+                skipped: Vec::new(),
             };
+            if let Some(project) = project
+                && (!files.is_empty() || !comments.is_empty())
+            {
+                match build_diff_multibuffer(&files, &comments, &build_context, project, cx).await {
+                    Ok(result) => built = result,
+                    Err(error) => {
+                        log::warn!("building PR #{number} diff failed: {error:?}");
+                        diff_error.get_or_insert_with(|| format!("{error:#}").into());
+                    }
+                }
+            }
+            let BuiltDiff {
+                multibuffer,
+                file_maps,
+                skipped,
+            } = built;
             this.update(cx, |this, cx| {
                 let language_registry = this
                     .workspace
@@ -408,6 +422,7 @@ impl PullRequestView {
                 this.diff_file_maps = file_maps;
                 this.diff_files = files;
                 this.diff_error = diff_error;
+                this.skipped_diff_files = skipped;
                 this.diff_multibuffer = multibuffer;
                 this.diff_editor = None;
                 // The diff editor is rebuilt by `ensure_diff_editor`, so drop any

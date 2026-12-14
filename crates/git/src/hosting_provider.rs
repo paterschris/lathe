@@ -79,6 +79,11 @@ impl<'a> BuildPermalinkParams<'a> {
     }
 }
 
+/// Header line in a pull request's unified diff for a file whose patch the host
+/// withheld (GitHub omits it when a single file's diff is too large). Git never
+/// emits this line, so it can't collide with a real diff header.
+pub const PATCH_OMITTED_MARKER: &str = "Patch omitted by host";
+
 /// A Git hosting provider.
 #[async_trait]
 pub trait GitHostingProvider {
@@ -243,7 +248,9 @@ pub trait GitHostingProvider {
 
     /// Fetch the unified-diff representation of a pull request. Returned as a
     /// raw string so callers can hand it to the existing diff plumbing without
-    /// imposing a structured shape here.
+    /// imposing a structured shape here. A file whose changes the host lists but
+    /// whose patch it withholds carries a [`PATCH_OMITTED_MARKER`] header line
+    /// and no hunks, so callers know to load it from full content.
     async fn get_pull_request_diff(
         &self,
         _remote: &ParsedGitRemote,
@@ -263,6 +270,20 @@ pub trait GitHostingProvider {
         _http_client: Arc<dyn HttpClient>,
     ) -> Result<Vec<PullRequestReviewComment>> {
         Ok(Vec::new())
+    }
+
+    /// The merge base of `base` and `head`, which is what a pull request's diff
+    /// is computed against. `None` when the host can't report it, in which case
+    /// callers fall back to `base` itself.
+    async fn merge_base(
+        &self,
+        _remote: &ParsedGitRemote,
+        _base: &str,
+        _head: &str,
+        _auth: Option<GitHostAuth>,
+        _http_client: Arc<dyn HttpClient>,
+    ) -> Result<Option<String>> {
+        Ok(None)
     }
 
     /// Fetch the full UTF-8 content of a file at a given revision (commit SHA or

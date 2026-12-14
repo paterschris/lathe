@@ -7,8 +7,8 @@ use editor::{
     multibuffer_context_lines,
 };
 use git::{
-    DiffCommentSide, GitHostAuth, GitHostingProvider, ParsedGitRemote, PullRequestDetail,
-    PullRequestMergeMethod, PullRequestReviewComment, PullRequestReviewVerdict,
+    DiffCommentSide, GitHostAuth, GitHostingProvider, PATCH_OMITTED_MARKER, ParsedGitRemote,
+    PullRequestDetail, PullRequestMergeMethod, PullRequestReviewComment, PullRequestReviewVerdict,
     PullRequestReviewer, PullRequestState,
 };
 use gpui::{
@@ -55,7 +55,9 @@ use comment_threads::{
     resolve_comment_threads,
 };
 use diff_buffers::{PrDiffFile, build_buffer, build_buffer_diff};
-use diff_multibuffer::build_diff_multibuffer;
+use diff_multibuffer::{
+    BuiltDiff, SkippedDiffFile, build_diff_multibuffer, unpatched_base_revision,
+};
 use diff_parsing::{
     DiffBuildContext, FILE_NAMESPACE_SORT_PREFIX, ParsedDiffFile, ParsedDiffHunk, ParsedDiffLine,
     ReconstructedFile, parse_unified_diff, reconstruct_file_texts,
@@ -78,6 +80,8 @@ pub struct PullRequestView {
     /// Why the diff could not be fetched, shown in place of the file list so a
     /// failed load never reads as a pull request with no changes.
     diff_error: Option<SharedString>,
+    /// Changed files the diff editor couldn't show, listed above it.
+    skipped_diff_files: Vec<SkippedDiffFile>,
     /// Multibuffer of synthesized per-file diffs, built off the unified patch in
     /// `refresh`. The editor over it is created lazily in `render`, which has the
     /// `Window` that `Editor::for_multibuffer` requires.
@@ -168,6 +172,7 @@ impl PullRequestView {
             description_md: None,
             diff_files: Vec::new(),
             diff_error: None,
+            skipped_diff_files: Vec::new(),
             diff_multibuffer: None,
             diff_editor: None,
             comment_threads: Vec::new(),
