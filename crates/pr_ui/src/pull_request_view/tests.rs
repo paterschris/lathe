@@ -102,9 +102,11 @@ fn parses_added_and_deleted_files() {
     let files = parse_unified_diff(diff);
     assert_eq!(files.len(), 2);
     assert_eq!(files[0].path, "added.txt");
-    // A deletion has no `+++ b/` line, so the `/dev/null` marker stands in
-    // as the path and the file still appears in the list.
-    assert_eq!(files[1].path, "/dev/null");
+    assert!(!files[0].deleted);
+    assert_eq!(files[0].old_path, None);
+    // A deletion has no `+++ b/` line, so it keeps its old path.
+    assert_eq!(files[1].path, "gone.txt");
+    assert!(files[1].deleted);
     assert_eq!(rendered(&files[1].hunks[0].lines), vec!["-bye"]);
 }
 

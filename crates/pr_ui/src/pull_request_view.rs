@@ -75,6 +75,9 @@ pub struct PullRequestView {
     /// loads so the entity persists across frames.
     description_md: Option<Entity<Markdown>>,
     diff_files: Vec<ParsedDiffFile>,
+    /// Why the diff could not be fetched, shown in place of the file list so a
+    /// failed load never reads as a pull request with no changes.
+    diff_error: Option<SharedString>,
     /// Multibuffer of synthesized per-file diffs, built off the unified patch in
     /// `refresh`. The editor over it is created lazily in `render`, which has the
     /// `Window` that `Editor::for_multibuffer` requires.
@@ -164,6 +167,7 @@ impl PullRequestView {
             detail: None,
             description_md: None,
             diff_files: Vec::new(),
+            diff_error: None,
             diff_multibuffer: None,
             diff_editor: None,
             comment_threads: Vec::new(),

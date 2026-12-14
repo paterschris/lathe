@@ -342,7 +342,20 @@ impl Render for PullRequestView {
         let header = self.render_header(detail, in_flight, description, cx);
         let editor_bg = cx.theme().colors().editor_background;
         let diff_editor = self.diff_editor.clone();
-        let loading = self.loading;
+        let empty_diff_message: SharedString = if self.loading {
+            "Loading changes…".into()
+        } else if let Some(error) = self.diff_error.clone() {
+            format!("Couldn't load this pull request's changes: {error}").into()
+        } else if !self.diff_files.is_empty() {
+            format!(
+                "None of the {} changed files could be rendered; see the log for details.",
+                self.diff_files.len()
+            )
+            .into()
+        } else {
+            "No file changes to display.".into()
+        };
+        let diff_failed = !self.loading && self.diff_error.is_some();
 
         v_flex()
             .size_full()
@@ -354,14 +367,16 @@ impl Render for PullRequestView {
             .map(|this| match diff_editor {
                 Some(editor) => this.child(div().flex_1().min_h_0().w_full().child(editor)),
                 None => this.child(
-                    v_flex().flex_1().items_center().justify_center().child(
-                        Label::new(if loading {
-                            "Loading changes…"
+                    v_flex()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .p_4()
+                        .child(Label::new(empty_diff_message).color(if diff_failed {
+                            Color::Error
                         } else {
-                            "No file changes to display."
-                        })
-                        .color(Color::Muted),
-                    ),
+                            Color::Muted
+                        })),
                 ),
             })
             .into_any_element()

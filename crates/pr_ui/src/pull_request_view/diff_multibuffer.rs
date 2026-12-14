@@ -40,7 +40,17 @@ pub(super) async fn build_diff_multibuffer(
             .filter(|comment| paths_match(&file.path, comment.path.as_ref()))
             .collect();
 
-        let map = if comments_for_file.is_empty() {
+        let map = if comments_for_file.is_empty() && file.hunks.is_empty() {
+            add_unpatched_file(
+                &multibuffer,
+                file,
+                build_context,
+                worktree_id,
+                &language_registry,
+                cx,
+            )
+            .await
+        } else if comments_for_file.is_empty() {
             add_patch_file(&multibuffer, file, worktree_id, &language_registry, cx).await
         } else {
             handled_paths.insert(file.path.clone());
@@ -164,6 +174,89 @@ async fn add_patch_file(
         line_to_row,
         old_line_to_row,
         full_content: false,
+    }))
+}
+
+/// Builds a changed file that arrived without hunks (GitHub omits the patch for
+/// a file whose own diff is too large, and for binaries) by diffing its full
+/// base and head content. The base is fetched at the target branch's tip, since
+/// there is no patch to undo against the head; a pure rename with identical
+/// content has nothing to show and is skipped.
+async fn add_unpatched_file(
+    multibuffer: &Entity<MultiBuffer>,
+    file: &ParsedDiffFile,
+    build_context: &DiffBuildContext,
+    worktree_id: WorktreeId,
+    language_registry: &Arc<LanguageRegistry>,
+    cx: &mut AsyncApp,
+) -> Result<Option<DiffFileMap>> {
+    let head_text = if file.deleted {
+        String::new()
+    } else {
+        let head_sha = build_context
+            .head_sha
+            .as_deref()
+            .context("pull request head SHA unavailable")?;
+        build_context
+            .provider
+            .get_file_content(
+                &build_context.remote,
+                &file.path,
+                head_sha,
+                build_context.auth.clone(),
+                build_context.http_client.clone(),
+            )
+            .await?
+    };
+    let base_text = match (file.old_path.as_deref(), build_context.base_sha.as_deref()) {
+        (Some(old_path), Some(base_sha)) => Some(
+            build_context
+                .provider
+                .get_file_content(
+                    &build_context.remote,
+                    old_path,
+                    base_sha,
+                    build_context.auth.clone(),
+                    build_context.http_client.clone(),
+                )
+                .await?,
+        ),
+        (Some(_), None) => anyhow::bail!("pull request base SHA unavailable"),
+        (None, _) => None,
+    };
+    if base_text.as_deref() == Some(head_text.as_str()) {
+        return Ok(None);
+    }
+
+    let Ok(rel_path) = RelPath::from_unix_str(&file.path) else {
+        return Ok(None);
+    };
+    let rel_path: Arc<RelPath> = rel_path.into();
+    let blob = pr_diff_file(rel_path.clone(), worktree_id, file.deleted, &file.path);
+    let buffer = build_buffer(head_text, blob, language_registry, cx).await?;
+    let buffer_diff = build_buffer_diff(base_text, &buffer, language_registry, cx).await?;
+    let file_diff = buffer_diff.clone();
+
+    let excerpt_buffer = buffer.clone();
+    multibuffer.update(cx, |multibuffer, cx| {
+        let snapshot = excerpt_buffer.read(cx).snapshot();
+        let excerpt_ranges = vec![Point::zero()..snapshot.max_point()];
+        multibuffer.set_excerpts_for_path(
+            PathKey::with_sort_prefix(FILE_NAMESPACE_SORT_PREFIX, rel_path.clone()),
+            excerpt_buffer,
+            excerpt_ranges,
+            multibuffer_context_lines(cx),
+            cx,
+        );
+        multibuffer.add_diff(buffer_diff, cx);
+    });
+    Ok(Some(DiffFileMap {
+        path: file.path.clone(),
+        buffer,
+        diff: Some(file_diff),
+        line_to_row: HashMap::default(),
+        old_line_to_row: HashMap::default(),
+        full_content: true,
     }))
 }
 

@@ -736,8 +736,23 @@ impl GitHostingProvider for Github {
             &auth,
             None,
         )?;
-        let bytes = github_send(&http_client, request, "fetching GitHub pull request diff").await?;
-        String::from_utf8(bytes).context("GitHub pull request diff was not valid UTF-8")
+        let diff_error =
+            match github_send(&http_client, request, "fetching GitHub pull request diff").await {
+                Ok(bytes) => {
+                    return String::from_utf8(bytes)
+                        .context("GitHub pull request diff was not valid UTF-8");
+                }
+                Err(error) => error,
+            };
+        if diff_error.downcast_ref::<PullRequestAuthError>().is_some() {
+            return Err(diff_error);
+        }
+        // The `.diff` media type refuses pull requests over 20,000 changed lines
+        // (or 300 files) with a 406. The paginated files endpoint has no line cap,
+        // so rebuild the unified diff from its per-file patches instead.
+        self.fetch_pull_request_files_diff(remote, number, &auth, &http_client)
+            .await
+            .with_context(|| format!("per-file fallback after: {diff_error}"))
     }
 
     async fn get_file_content(

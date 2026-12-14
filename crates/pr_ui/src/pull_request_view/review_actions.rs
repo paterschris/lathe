@@ -325,11 +325,11 @@ impl PullRequestView {
                 provider.get_pull_request_diff(&remote, number, auth.clone(), http_client.clone());
             let (detail, comments, diff) =
                 futures::future::join3(detail_fut, comments_fut, diff_fut).await;
-            let files = match diff {
-                Ok(text) => parse_unified_diff(&text),
+            let (files, diff_error) = match diff {
+                Ok(text) => (parse_unified_diff(&text), None),
                 Err(error) => {
                     log::warn!("loading PR #{number} diff failed: {error:?}");
-                    Vec::new()
+                    (Vec::new(), Some(SharedString::from(format!("{error:#}"))))
                 }
             };
             let comments = match comments {
@@ -407,6 +407,7 @@ impl PullRequestView {
                     resolve_comment_threads(&comments, &file_maps, multibuffer.as_ref(), cx);
                 this.diff_file_maps = file_maps;
                 this.diff_files = files;
+                this.diff_error = diff_error;
                 this.diff_multibuffer = multibuffer;
                 this.diff_editor = None;
                 // The diff editor is rebuilt by `ensure_diff_editor`, so drop any

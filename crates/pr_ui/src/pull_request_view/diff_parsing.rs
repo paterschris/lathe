@@ -25,14 +25,20 @@ pub(super) struct ParsedDiffHunk {
 
 #[derive(Debug, Clone)]
 pub(super) struct ParsedDiffFile {
-    /// Repo-relative path. For renames the *new* path is used.
+    /// Repo-relative path. For renames the *new* path is used; for deletions,
+    /// which have no new path, the old one.
     pub(super) path: String,
+    /// Repo-relative pre-image path from the `--- a/` line, or `None` when the
+    /// file is new in this diff.
+    pub(super) old_path: Option<String>,
+    /// The file is removed by this diff (its `+++` line is `/dev/null`).
+    pub(super) deleted: bool,
     pub(super) hunks: Vec<ParsedDiffHunk>,
 }
 
 /// Walk a unified diff string and split it into files and hunks. Handles the
 /// shape produced by `git diff` and the GitHub `.diff` endpoint. Binary file
-/// markers and rename headers are tolerated but skipped — they show up as
+/// markers and rename headers are tolerated but skipped; they show up as
 /// files with no hunks.
 pub(super) fn parse_unified_diff(text: &str) -> Vec<ParsedDiffFile> {
     let mut files: Vec<ParsedDiffFile> = Vec::new();
@@ -57,18 +63,30 @@ pub(super) fn parse_unified_diff(text: &str) -> Vec<ParsedDiffFile> {
             let _ = rest;
             current_file = Some(ParsedDiffFile {
                 path: String::new(),
+                old_path: None,
+                deleted: false,
                 hunks: Vec::new(),
             });
-        } else if let Some(path) = line.strip_prefix("+++ b/") {
+        } else if current_hunk.is_none()
+            && let Some(path) = line.strip_prefix("--- a/")
+        {
+            if let Some(file) = current_file.as_mut() {
+                file.old_path = Some(path.to_string());
+            }
+        } else if current_hunk.is_none()
+            && let Some(path) = line.strip_prefix("+++ b/")
+        {
             if let Some(file) = current_file.as_mut() {
                 file.path = path.to_string();
             }
-        } else if line.starts_with("+++ ") {
-            // Handle `+++ /dev/null` for deletions.
+        } else if current_hunk.is_none() && line.starts_with("+++ ") {
+            // `+++ /dev/null` marks a deletion; the file keeps its old path so it
+            // still renders (and can be fetched) under its real name.
             if let Some(file) = current_file.as_mut()
                 && file.path.is_empty()
             {
-                file.path = line.trim_start_matches("+++ ").to_string();
+                file.deleted = true;
+                file.path = file.old_path.clone().unwrap_or_default();
             }
         } else if line.starts_with("@@") {
             if let (Some(file), Some(hunk)) = (current_file.as_mut(), current_hunk.take()) {
