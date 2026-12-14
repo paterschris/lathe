@@ -14,7 +14,7 @@ Per-platform notes are under [Install](#install). Windows needs an extra paragra
 
 This is a personal fork. I maintain it because I wanted a handful of editor tweaks and didn't want to wait on upstream review for each one, or make the case that every one of them belongs in Zed's product scope. Most of them don't. Zed is still the real project here; Lathe just tracks it and layers my stuff on top.
 
-**Platforms:** macOS (Apple Silicon), Linux (x86_64 and arm64), Windows (x86_64 and arm64, experimental).
+**Platforms:** macOS (Apple Silicon and Intel), Linux (x86_64 and arm64), Windows (x86_64 and arm64, experimental).
 
 **Stability:** I use this as my daily editor, which is most of the QA it gets. Upstream syncs break things now and then. Bug reports welcome.
 
@@ -53,7 +53,7 @@ brew install --cask lathe
 
 From [Releases](https://github.com/paterschris/lathe/releases):
 
-- **macOS**: grab the `.dmg`, open it, drag **Lathe.app** to `/Applications`. There's a `.zip` too if you'd rather. Both are code-signed and notarized by Apple.
+- **macOS**: grab the `.dmg` (`aarch64` for Apple Silicon, `x86_64` for Intel), open it, drag **Lathe.app** to `/Applications`. There's a `.zip` too if you'd rather. Both are code-signed and notarized by Apple.
 - **Linux**: the `.AppImage` (`chmod +x` it and run it; in-app updates replace the file in place), or the `.tar.gz`, extracted wherever you want it. Or build from source and use the install script below. Runtime requirements are the same as upstream Zed's: the host's ALSA (`libasound2` on Debian/Ubuntu, `alsa-lib` on Fedora/Arch) and working Vulkan drivers. Any normal desktop distro already has both.
 - **Windows**: setup `.exe` or `.zip`, x86_64 or arm64. SmartScreen will probably still warn you, so read [Installing on Windows](#installing-on-windows) first.
 
