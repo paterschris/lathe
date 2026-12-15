@@ -154,7 +154,9 @@ def output_of(command: list[str]) -> str:
 def build_eval_cli(build_request: dict[str, Any]) -> dict[str, Any]:
     def run(command: list[str], **kwargs: Any) -> None:
         print(f"+ {shlex.join(command)}", flush=True)
-        subprocess.run(command, check=True, **kwargs)
+        # Commands are argument lists (no shell), and the only request values in
+        # them, base_sha and repo_url, are validated below before any git call.
+        subprocess.run(command, check=True, **kwargs)  # nosec B603 # nosemgrep
 
     reload_volume()
 
