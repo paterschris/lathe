@@ -250,6 +250,81 @@ impl PullRequestView {
         self.diff_editor = Some(editor);
     }
 
+    /// Lists what the diff below leaves out, so a partial diff never reads as the
+    /// whole pull request: a load error (when review comments still produced an
+    /// editor), files the host didn't return, and files that couldn't be shown.
+    fn render_diff_notices(
+        &self,
+        detail: &PullRequestDetail,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        const MAX_LISTED_FILES: usize = 20;
+        if self.loading {
+            return None;
+        }
+        let mut notices: Vec<(SharedString, Color)> = Vec::new();
+        if let Some(error) = self.diff_error.as_ref()
+            && self.diff_editor.is_some()
+        {
+            notices.push((
+                format!("Couldn't load this pull request's changes: {error}").into(),
+                Color::Error,
+            ));
+        }
+        let returned_files = self.diff_files.len();
+        let changed_files = detail.changed_files as usize;
+        if self.diff_error.is_none() && changed_files > returned_files {
+            notices.push((
+                format!(
+                    "The host returned {returned_files} of {changed_files} changed files; the rest aren't shown."
+                )
+                .into(),
+                Color::Warning,
+            ));
+        }
+        if !self.skipped_diff_files.is_empty() {
+            let count = self.skipped_diff_files.len();
+            notices.push((
+                format!(
+                    "{count} changed {} not shown below:",
+                    if count == 1 { "file is" } else { "files are" }
+                )
+                .into(),
+                Color::Warning,
+            ));
+            for skipped in self.skipped_diff_files.iter().take(MAX_LISTED_FILES) {
+                notices.push((
+                    format!("    {}: {}", skipped.path, skipped.reason).into(),
+                    Color::Muted,
+                ));
+            }
+            if count > MAX_LISTED_FILES {
+                notices.push((
+                    format!("    and {} more", count - MAX_LISTED_FILES).into(),
+                    Color::Muted,
+                ));
+            }
+        }
+        if notices.is_empty() {
+            return None;
+        }
+        Some(
+            v_flex()
+                .w_full()
+                .px_4()
+                .py_2()
+                .gap_0p5()
+                .border_b_1()
+                .border_color(cx.theme().colors().border_variant)
+                .children(
+                    notices
+                        .into_iter()
+                        .map(|(text, color)| Label::new(text).size(LabelSize::Small).color(color)),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// Bitbucket's PR detail endpoint omits additions/deletions/file counts, so
     /// fall back to counting them from the parsed unified diff for the header.
     pub(super) fn computed_diff_stats(&self) -> (usize, u32, u32) {
@@ -342,26 +417,43 @@ impl Render for PullRequestView {
         let header = self.render_header(detail, in_flight, description, cx);
         let editor_bg = cx.theme().colors().editor_background;
         let diff_editor = self.diff_editor.clone();
-        let loading = self.loading;
+        let empty_diff_message: SharedString = if self.loading {
+            "Loading changes…".into()
+        } else if let Some(error) = self.diff_error.clone() {
+            format!("Couldn't load this pull request's changes: {error}").into()
+        } else if !self.diff_files.is_empty() {
+            format!(
+                "None of the {} changed files can be shown here.",
+                self.diff_files.len()
+            )
+            .into()
+        } else {
+            "No file changes to display.".into()
+        };
+        let diff_failed = !self.loading && self.diff_error.is_some();
+        let notices = self.render_diff_notices(detail, cx);
 
         v_flex()
             .size_full()
             .bg(editor_bg)
             .child(header)
             .child(Divider::horizontal())
+            .children(notices)
             // Inline comments render anchored inside the diff editor itself; the
             // description now lives in the header strip above the action buttons.
             .map(|this| match diff_editor {
                 Some(editor) => this.child(div().flex_1().min_h_0().w_full().child(editor)),
                 None => this.child(
-                    v_flex().flex_1().items_center().justify_center().child(
-                        Label::new(if loading {
-                            "Loading changes…"
+                    v_flex()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .p_4()
+                        .child(Label::new(empty_diff_message).color(if diff_failed {
+                            Color::Error
                         } else {
-                            "No file changes to display."
-                        })
-                        .color(Color::Muted),
-                    ),
+                            Color::Muted
+                        })),
                 ),
             })
             .into_any_element()

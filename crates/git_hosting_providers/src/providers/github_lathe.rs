@@ -324,6 +324,86 @@ impl Github {
         serde_json::from_slice(&bytes).context("parsing GitHub reviews")
     }
 
+    /// The merge base of two commits, from the compare endpoint. `per_page=1`
+    /// keeps the commit list short; the merge base is reported regardless.
+    pub(super) async fn fetch_merge_base(
+        &self,
+        remote: &ParsedGitRemote,
+        base: &str,
+        head: &str,
+        auth: &Option<GitHostAuth>,
+        http_client: &Arc<dyn HttpClient>,
+    ) -> Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct GithubComparison {
+            merge_base_commit: Option<GithubCommitRef>,
+        }
+        #[derive(Deserialize)]
+        struct GithubCommitRef {
+            sha: String,
+        }
+        let api = self.api_base()?;
+        let url = format!(
+            "{api}/repos/{owner}/{repo}/compare/{base}...{head}?per_page=1",
+            owner = remote.owner,
+            repo = remote.repo,
+        );
+        let request = github_request(
+            GithubMethod::Get,
+            &url,
+            "application/vnd.github+json",
+            auth,
+            None,
+        )?;
+        let bytes = github_send(http_client, request, "comparing GitHub commits").await?;
+        let comparison: GithubComparison =
+            serde_json::from_slice(&bytes).context("parsing GitHub commit comparison")?;
+        Ok(comparison.merge_base_commit.map(|commit| commit.sha))
+    }
+
+    /// Rebuilds a pull request's unified diff from the paginated files endpoint,
+    /// for pull requests too large for the `.diff` media type. GitHub lists at
+    /// most 3,000 files there and omits `patch` for files whose own diff is too
+    /// large (or binary); those still get a header so the caller can load them
+    /// from full content.
+    pub(super) async fn fetch_pull_request_files_diff(
+        &self,
+        remote: &ParsedGitRemote,
+        number: u32,
+        auth: &Option<GitHostAuth>,
+        http_client: &Arc<dyn HttpClient>,
+    ) -> Result<String> {
+        const PER_PAGE: usize = 100;
+        const MAX_PAGES: usize = 30;
+        let api = self.api_base()?;
+        let mut diff = String::new();
+        for page in 1..=MAX_PAGES {
+            let url = format!(
+                "{api}/repos/{owner}/{repo}/pulls/{number}/files?per_page={PER_PAGE}&page={page}",
+                owner = remote.owner,
+                repo = remote.repo,
+            );
+            let request = github_request(
+                GithubMethod::Get,
+                &url,
+                "application/vnd.github+json",
+                auth,
+                None,
+            )?;
+            let bytes =
+                github_send(http_client, request, "fetching GitHub pull request files").await?;
+            let files: Vec<GithubPullRequestFile> =
+                serde_json::from_slice(&bytes).context("parsing GitHub pull request files")?;
+            for file in &files {
+                file.append_unified_diff(&mut diff);
+            }
+            if files.len() < PER_PAGE {
+                break;
+            }
+        }
+        Ok(diff)
+    }
+
     pub(super) async fn remove_review_with_verdict(
         &self,
         remote: &ParsedGitRemote,
@@ -755,6 +835,52 @@ pub(super) struct GithubReview {
     state: String,
 }
 
+/// One entry from `GET /repos/{owner}/{repo}/pulls/{number}/files`.
+#[derive(Deserialize)]
+pub(super) struct GithubPullRequestFile {
+    filename: String,
+    status: String,
+    #[serde(default)]
+    previous_filename: Option<String>,
+    #[serde(default)]
+    patch: Option<String>,
+    /// Added plus deleted lines. Zero with no `patch` means there is nothing to
+    /// show as text (a binary file or a pure rename); nonzero with no `patch`
+    /// means GitHub withheld a diff that was too large.
+    #[serde(default)]
+    changes: u64,
+}
+
+impl GithubPullRequestFile {
+    /// Appends this file as a `git diff`-shaped section. The files endpoint's
+    /// `patch` is only the hunks, so the `diff --git`/`---`/`+++` headers the
+    /// parser keys on are synthesized from the file's status, plus
+    /// [`PATCH_OMITTED_MARKER`] when GitHub withheld a patch it has.
+    pub(super) fn append_unified_diff(&self, diff: &mut String) {
+        let new_path = self.filename.as_str();
+        let old_path = self.previous_filename.as_deref().unwrap_or(new_path);
+        diff.push_str(&format!("diff --git a/{old_path} b/{new_path}\n"));
+        match self.status.as_str() {
+            "added" => diff.push_str(&format!("--- /dev/null\n+++ b/{new_path}\n")),
+            "removed" => diff.push_str(&format!("--- a/{old_path}\n+++ /dev/null\n")),
+            _ => diff.push_str(&format!("--- a/{old_path}\n+++ b/{new_path}\n")),
+        }
+        match self.patch.as_deref() {
+            Some(patch) => {
+                diff.push_str(patch);
+                if !patch.ends_with('\n') {
+                    diff.push('\n');
+                }
+            }
+            None if self.changes > 0 => {
+                diff.push_str(PATCH_OMITTED_MARKER);
+                diff.push('\n');
+            }
+            None => {}
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct GithubReviewComment {
     id: u64,
@@ -807,6 +933,166 @@ mod tests {
 
     use super::*;
     use http_client::FakeHttpClient;
+
+    #[test]
+    fn oversized_diff_falls_back_to_per_file_patches() {
+        let client: Arc<dyn HttpClient> = FakeHttpClient::create(|request| async move {
+            let accept = request
+                .headers()
+                .get("Accept")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            let (status, body) = if accept.contains("diff") {
+                (
+                    406,
+                    r#"{"message":"Sorry, the diff exceeded the maximum number of lines (20000)"}"#,
+                )
+            } else {
+                (
+                    200,
+                    r#"[
+                        {"filename":"src/main.rs","status":"modified","patch":"@@ -1 +1 @@\n-old\n+new"},
+                        {"filename":"new.txt","status":"added","patch":"@@ -0,0 +1 @@\n+hi"},
+                        {"filename":"gone.txt","status":"removed","patch":"@@ -1 +0,0 @@\n-bye"},
+                        {"filename":"renamed.rs","previous_filename":"original.rs","status":"renamed","changes":0},
+                        {"filename":"logo.png","status":"modified","changes":0},
+                        {"filename":"huge.json","status":"modified","changes":48000}
+                    ]"#,
+                )
+            };
+            Ok(http_client::Response::builder()
+                .status(status)
+                .body(body.into())
+                .unwrap())
+        });
+        let remote = ParsedGitRemote {
+            owner: "acme".into(),
+            repo: "widgets".into(),
+        };
+        let diff = futures::executor::block_on(Github::public_instance().get_pull_request_diff(
+            &remote,
+            54,
+            Some(GitHostAuth::Bearer("token".into())),
+            client,
+        ))
+        .unwrap();
+        assert_eq!(
+            diff,
+            concat!(
+                "diff --git a/src/main.rs b/src/main.rs\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@\n-old\n+new\n",
+                "diff --git a/new.txt b/new.txt\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+hi\n",
+                "diff --git a/gone.txt b/gone.txt\n--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n",
+                "diff --git a/original.rs b/renamed.rs\n--- a/original.rs\n+++ b/renamed.rs\n",
+                "diff --git a/logo.png b/logo.png\n--- a/logo.png\n+++ b/logo.png\n",
+                "diff --git a/huge.json b/huge.json\n--- a/huge.json\n+++ b/huge.json\n",
+                "Patch omitted by host\n",
+            )
+        );
+    }
+
+    #[test]
+    fn auth_failure_on_the_diff_is_not_retried_per_file() {
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let client: Arc<dyn HttpClient> = FakeHttpClient::create({
+            let requests = requests.clone();
+            move |_request| {
+                let requests = requests.clone();
+                async move {
+                    requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(http_client::Response::builder()
+                        .status(401)
+                        .body(r#"{"message":"Bad credentials"}"#.into())
+                        .unwrap())
+                }
+            }
+        });
+        let remote = ParsedGitRemote {
+            owner: "acme".into(),
+            repo: "widgets".into(),
+        };
+        let error = futures::executor::block_on(
+            Github::public_instance().get_pull_request_diff(&remote, 54, None, client),
+        )
+        .unwrap_err();
+        assert!(error.downcast_ref::<PullRequestAuthError>().is_some());
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn per_file_fallback_pages_until_a_short_page() {
+        let pages = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let client: Arc<dyn HttpClient> = FakeHttpClient::create({
+            let pages = pages.clone();
+            move |request| {
+                let pages = pages.clone();
+                async move {
+                    let uri = request.uri().to_string();
+                    if !uri.contains("/files?") {
+                        return Ok(http_client::Response::builder()
+                            .status(406)
+                            .body(r#"{"message":"too large"}"#.into())
+                            .unwrap());
+                    }
+                    let page: usize = uri
+                        .rsplit("page=")
+                        .next()
+                        .and_then(|page| page.parse().ok())
+                        .unwrap();
+                    pages.lock().unwrap().push(page);
+                    let count = if page == 1 { 100 } else { 1 };
+                    let files = (0..count)
+                        .map(|index| {
+                            format!(
+                                r#"{{"filename":"p{page}_{index}.txt","status":"added","patch":"@@ -0,0 +1 @@\n+x"}}"#
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    Ok(http_client::Response::builder()
+                        .status(200)
+                        .body(format!("[{files}]").into())
+                        .unwrap())
+                }
+            }
+        });
+        let remote = ParsedGitRemote {
+            owner: "acme".into(),
+            repo: "widgets".into(),
+        };
+        let diff = futures::executor::block_on(
+            Github::public_instance().get_pull_request_diff(&remote, 54, None, client),
+        )
+        .unwrap();
+        assert_eq!(*pages.lock().unwrap(), vec![1, 2]);
+        assert_eq!(diff.matches("diff --git ").count(), 101);
+        assert!(diff.contains("+++ b/p2_0.txt\n"));
+    }
+
+    #[test]
+    fn merge_base_comes_from_the_compare_endpoint() {
+        let client: Arc<dyn HttpClient> = FakeHttpClient::create(|request| async move {
+            assert!(
+                request
+                    .uri()
+                    .path()
+                    .ends_with("/repos/acme/widgets/compare/base123...head456")
+            );
+            Ok(http_client::Response::builder()
+                .status(200)
+                .body(r#"{"merge_base_commit":{"sha":"mergebase789"}}"#.into())
+                .unwrap())
+        });
+        let remote = ParsedGitRemote {
+            owner: "acme".into(),
+            repo: "widgets".into(),
+        };
+        let merge_base = futures::executor::block_on(
+            Github::public_instance().merge_base(&remote, "base123", "head456", None, client),
+        )
+        .unwrap();
+        assert_eq!(merge_base.as_deref(), Some("mergebase789"));
+    }
 
     fn github_repository_access(status: u16, body: &'static str) -> Option<RepositoryAccess> {
         let client: Arc<dyn HttpClient> = FakeHttpClient::create(move |_request| async move {
