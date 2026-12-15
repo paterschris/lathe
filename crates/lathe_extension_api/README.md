@@ -330,7 +330,8 @@ lathe_extension_api::apply_edit(&edits, false)?;
   window the user is working in, and must be inside a folder open in a Lathe
   window on this machine. Files covered by the `private_files` setting (like
   `.env`), `..`, and symlinks that lead outside the folder or to a private
-  file are refused.
+  file are refused, as are files with more than one name (hard links), since
+  their other names could be private or elsewhere.
   Remote projects aren't covered yet. Results give each file's
   `abs_path`, its `path` within its folder, and the `folder`.
 - **`read_file(path)`** returns the text with `\n` line endings, a

@@ -165,6 +165,10 @@ pub trait Fs: Send + Sync {
     /// On Windows, junctions and other name surrogate reparse points (e.g. mount points) count too.
     /// Errors when `path` does not exist.
     async fn is_symlink(&self, path: &Path) -> Result<bool>;
+    /// How many names (hard links) the file at `path` has, following a final
+    /// symlink. A file with more than one can be reached under names a path
+    /// check never sees.
+    async fn hard_link_count(&self, path: &Path) -> Result<u64>;
     async fn read_link(&self, path: &Path) -> Result<PathBuf>;
     async fn read_dir(
         &self,
@@ -1302,6 +1306,23 @@ impl Fs for RealFs {
         Ok(metadata.file_type().is_symlink())
     }
 
+    async fn hard_link_count(&self, path: &Path) -> Result<u64> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let path = path.to_owned();
+            let metadata = self
+                .executor
+                .spawn(async move { std::fs::metadata(&path) })
+                .await?;
+            Ok(metadata.nlink())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            hard_link_count(path).await
+        }
+    }
+
     async fn read_link(&self, path: &Path) -> Result<PathBuf> {
         let path = path.to_owned();
         let path = self
@@ -1630,6 +1651,9 @@ struct FakeFsState {
     // rather than its path: a file created in place of a removed one is unlocked.
     file_locks: std::collections::HashMap<u64, FakeFileLockHolders>,
     file_lock_waiters: Vec<futures::channel::oneshot::Sender<()>>,
+    /// Link counts to report for files, by real path; others have one. The
+    /// fake can't make hard links, so tests set this instead.
+    hard_link_counts: std::collections::HashMap<PathBuf, u64>,
 }
 
 #[cfg(feature = "test-support")]
@@ -2132,6 +2156,7 @@ impl FakeFs {
             case_sensitive: true,
             file_locks: Default::default(),
             file_lock_waiters: Vec::new(),
+            hard_link_counts: Default::default(),
         }));
         let native_watcher = fs_watcher::OsWatcher::with_backend(
             fs_watcher::OsWatcherKind::Native,
@@ -2151,6 +2176,14 @@ impl FakeFs {
             native_watcher,
             poll_watcher,
         })
+    }
+
+    /// Makes the file at `path` (a real path) report `count` hard links.
+    pub fn set_hard_link_count(&self, path: impl AsRef<Path>, count: u64) {
+        self.state
+            .lock()
+            .hard_link_counts
+            .insert(normalize_path(path.as_ref()), count);
     }
 
     /// Configures whether the fake filesystem reports as case-sensitive.
@@ -3701,6 +3734,12 @@ impl Fs for FakeFs {
         Ok(entry.is_symlink())
     }
 
+    async fn hard_link_count(&self, path: &Path) -> Result<u64> {
+        let path = self.canonicalize(path).await?;
+        let state = self.state.lock();
+        Ok(state.hard_link_counts.get(&path).copied().unwrap_or(1))
+    }
+
     async fn read_link(&self, path: &Path) -> Result<PathBuf> {
         self.simulate_random_delay().await;
         let path = normalize_path(path);
@@ -4003,6 +4042,34 @@ async fn file_id(path: impl AsRef<Path>) -> Result<u64> {
         unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle() as _), &mut info)? };
 
         Ok(((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64))
+    })
+    .await
+}
+
+#[cfg(target_os = "windows")]
+async fn hard_link_count(path: impl AsRef<Path>) -> Result<u64> {
+    use std::os::windows::io::AsRawHandle;
+
+    use smol::fs::windows::OpenOptionsExt;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
+        },
+    };
+
+    let file = smol::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)
+        .await?;
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    smol::unblock(move || {
+        // SAFETY: the handle is open for as long as `file` lives, and `info`
+        // is a valid place for the result, as in `file_id`.
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle() as _), &mut info)? };
+        Ok(info.nNumberOfLinks as u64)
     })
     .await
 }

@@ -433,7 +433,9 @@ interface agents {
 /// A path is absolute, or relative to a folder open in the window the user is
 /// working in. It must be inside a folder open in a Lathe window on this
 /// machine, and files Lathe treats as private (the `private_files` setting,
-/// such as `.env`) are refused. Remote projects aren't covered yet.
+/// such as `.env`) are refused, as are files with more than one name (hard
+/// links), whose other names could be private or elsewhere. Remote projects
+/// aren't covered yet.
 ///
 /// Text uses `\n` line endings whatever the file on disk uses, and byte
 /// offsets count into that text.

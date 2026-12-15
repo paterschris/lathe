@@ -320,6 +320,17 @@ pub(super) async fn check_real_file(
             "{display} is not a regular file"
         )));
     }
+    // Another name for the file could be private or outside the folder, and
+    // nothing short of searching the whole disk finds it.
+    let links = fs
+        .hard_link_count(&real_path)
+        .await
+        .map_err(RealFileError::Refused)?;
+    if links > 1 {
+        return Err(RealFileError::Refused(anyhow!(
+            "{display} has other names (hard links), so extensions can't use it"
+        )));
+    }
     let key = if case_sensitive {
         real_path.clone()
     } else {
