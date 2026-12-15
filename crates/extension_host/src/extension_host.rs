@@ -173,6 +173,14 @@ struct MissedFileChanges {
     changes: wasm_host::lathe_workspace::PendingFileChanges,
 }
 
+/// A diagnostics change delivery on its way to an extension: the servers
+/// the instance was given, and those that changed since.
+#[derive(Default)]
+struct DiagnosticsInFlight {
+    delivered: BTreeSet<String>,
+    waiting: BTreeSet<String>,
+}
+
 /// A file change delivery on its way to an extension: what the instance
 /// was given, and what arrived for it since.
 struct FilesInFlight {
@@ -212,12 +220,13 @@ pub struct ExtensionStore {
     /// follow an interrupted handler; cleared when the extension is installed,
     /// upgraded, rebuilt or uninstalled.
     lathe_events_paused: HashSet<Arc<str>>,
-    /// Extensions with a diagnostics change on its way, holding the servers
-    /// that changed since, to send together once it returns.
-    lathe_diagnostics_in_flight: HashMap<Arc<str>, BTreeSet<String>>,
-    /// Diagnostics changes an extension never handled because its handler
-    /// timed out, with the interrupted instance's handle, to resend once a
-    /// new instance has loaded.
+    /// Extensions with a diagnostics change on its way to their loaded
+    /// instance, holding the servers that changed since, to send together
+    /// once it returns.
+    lathe_diagnostics_in_flight: HashMap<Arc<str>, DiagnosticsInFlight>,
+    /// Diagnostics changes waiting for an extension's next instance: what a
+    /// timed-out or unloaded instance never finished, and what changed while
+    /// it reloaded, with that instance's handle.
     lathe_diagnostics_after_reload:
         HashMap<Arc<str>, (wasm_host::lathe::InterruptHandle, BTreeSet<String>)>,
     /// Extensions with a file change delivery on its way to their loaded
@@ -1590,9 +1599,12 @@ impl ExtensionStore {
 
     /// Whether any loaded extension wants to hear about diagnostics changes.
     pub fn wants_lathe_diagnostics(&self) -> bool {
-        self.wasm_extensions
-            .iter()
-            .any(|(manifest, extension)| self.listens_for_lathe_diagnostics(manifest, extension))
+        self.lathe_diagnostics_after_reload
+            .keys()
+            .any(|extension_id| !self.lathe_events_paused.contains(extension_id))
+            || self.wasm_extensions.iter().any(|(manifest, extension)| {
+                self.listens_for_lathe_diagnostics(manifest, extension)
+            })
     }
 
     fn listens_for_lathe_diagnostics(
@@ -1644,24 +1656,63 @@ impl ExtensionStore {
         }
         targets.retain(|(extension_id, _)| {
             match self.lathe_diagnostics_in_flight.get_mut(extension_id) {
-                Some(waiting) => {
-                    waiting.extend(servers.iter().cloned());
+                Some(in_flight) => {
+                    in_flight.waiting.extend(servers.iter().cloned());
                     false
                 }
                 None => true,
             }
         });
-        if targets.is_empty() {
+        // An extension is unloaded for part of a reload. What changes then
+        // waits for the new instance with the rest.
+        if only.is_none() {
+            for (extension_id, (_, missed)) in &mut self.lathe_diagnostics_after_reload {
+                let loaded = self
+                    .wasm_extensions
+                    .iter()
+                    .any(|(manifest, _)| &manifest.id == extension_id);
+                if loaded || self.lathe_events_paused.contains(extension_id) {
+                    continue;
+                }
+                missed.extend(servers.iter().cloned());
+            }
+        }
+        // An instance that timed out stays loaded until its reload unloads
+        // it: what changes meanwhile waits for the new one, not the stopped
+        // one. Once the new one is here, what it missed comes with this.
+        let mut deliveries_to_start = Vec::new();
+        for (extension_id, extension) in targets {
+            let mut extension_servers = servers.clone();
+            let replaced = match self.lathe_diagnostics_after_reload.get_mut(&extension_id) {
+                Some((interrupted, missed)) if interrupted.is_same(&extension.lathe_interrupt) => {
+                    missed.extend(servers.iter().cloned());
+                    continue;
+                }
+                Some(_) => true,
+                None => false,
+            };
+            if replaced
+                && let Some((_, missed)) = self.lathe_diagnostics_after_reload.remove(&extension_id)
+            {
+                extension_servers.extend(missed);
+            }
+            deliveries_to_start.push((extension_id, extension, extension_servers));
+        }
+        if deliveries_to_start.is_empty() {
             return Task::ready(());
         }
 
         let executor = cx.background_executor().clone();
-        let deliveries = targets
+        let deliveries = deliveries_to_start
             .into_iter()
-            .map(|(extension_id, extension)| {
-                self.lathe_diagnostics_in_flight
-                    .insert(extension_id.clone(), BTreeSet::new());
-                let servers = servers.clone();
+            .map(|(extension_id, extension, servers)| {
+                self.lathe_diagnostics_in_flight.insert(
+                    extension_id.clone(),
+                    DiagnosticsInFlight {
+                        delivered: servers.clone(),
+                        waiting: BTreeSet::new(),
+                    },
+                );
                 let executor = executor.clone();
                 let (done_tx, done_rx) = oneshot::channel::<()>();
                 cx.spawn(async move |this, cx| {
@@ -1676,7 +1727,7 @@ impl ExtensionStore {
                         .update(cx, |this, cx| {
                             this.finish_lathe_diagnostics_delivery(
                                 extension_id,
-                                extension.lathe_interrupt.clone(),
+                                &extension.lathe_interrupt,
                                 servers,
                                 outcome,
                                 cx,
@@ -1703,14 +1754,24 @@ impl ExtensionStore {
     fn finish_lathe_diagnostics_delivery(
         &mut self,
         extension_id: Arc<str>,
-        interrupt: wasm_host::lathe::InterruptHandle,
+        interrupt: &wasm_host::lathe::InterruptHandle,
         servers: BTreeSet<String>,
         outcome: Option<Result<()>>,
         cx: &mut Context<Self>,
     ) -> Option<Task<()>> {
-        let mut waiting = self
+        let is_current = self.wasm_extensions.iter().any(|(manifest, loaded)| {
+            manifest.id == extension_id && loaded.lathe_interrupt.is_same(interrupt)
+        });
+        if !is_current {
+            // Unloaded while this handler ran, as with file changes: the
+            // unload already took what it was given and what queued behind
+            // it, and a stopped handler counts no strike.
+            return None;
+        }
+        let waiting = self
             .lathe_diagnostics_in_flight
             .remove(&extension_id)
+            .map(|in_flight| in_flight.waiting)
             .unwrap_or_default();
         let timed_out = outcome.is_none();
         self.record_lathe_event_outcome(extension_id.clone(), "a diagnostics change", outcome, cx);
@@ -1721,12 +1782,21 @@ impl ExtensionStore {
             // recorded stops that resend.
             interrupt.interrupt();
             drop(self.reload(Some(extension_id.clone()), cx));
-            waiting.extend(servers);
+            if self.lathe_events_paused.contains(&extension_id) {
+                self.lathe_diagnostics_after_reload.remove(&extension_id);
+                return None;
+            }
+            let mut missed = self
+                .lathe_diagnostics_after_reload
+                .remove(&extension_id)
+                .map(|(_, missed)| missed)
+                .unwrap_or_default();
+            missed.extend(servers);
+            missed.extend(waiting);
+            // Keyed to the instance that just timed out, whatever an older
+            // entry said.
             self.lathe_diagnostics_after_reload
-                .entry(extension_id)
-                .or_insert_with(|| (interrupt, BTreeSet::new()))
-                .1
-                .extend(waiting);
+                .insert(extension_id, (interrupt.clone(), missed));
             return None;
         }
         if waiting.is_empty() {
@@ -3064,6 +3134,39 @@ impl ExtensionStore {
                 )
             })
             .collect::<Vec<_>>();
+        // Diagnostics deliveries go the same way.
+        let unloading_diagnostics = self
+            .wasm_extensions
+            .iter()
+            .filter(|(manifest, _)| extensions_to_unload.contains(&manifest.id))
+            .map(|(manifest, extension)| {
+                let listening_again = extensions_to_load.contains(&manifest.id)
+                    && self.listens_for_lathe_diagnostics(manifest, extension);
+                (
+                    manifest.id.clone(),
+                    extension.lathe_interrupt.clone(),
+                    listening_again,
+                )
+            })
+            .collect::<Vec<_>>();
+        for (extension_id, interrupt, listening_again) in unloading_diagnostics {
+            let in_flight = self.lathe_diagnostics_in_flight.remove(&extension_id);
+            if in_flight.is_some() {
+                interrupt.interrupt();
+            }
+            if !listening_again {
+                self.lathe_diagnostics_after_reload.remove(&extension_id);
+                continue;
+            }
+            let held = self
+                .lathe_diagnostics_after_reload
+                .entry(extension_id)
+                .or_insert_with(|| (interrupt, BTreeSet::new()));
+            if let Some(in_flight) = in_flight {
+                held.1.extend(in_flight.delivered);
+                held.1.extend(in_flight.waiting);
+            }
+        }
         for (extension_id, interrupt, matcher) in unloading {
             let in_flight = self.lathe_files_in_flight.remove(&extension_id);
             if in_flight.is_some() {
@@ -3426,6 +3529,23 @@ impl ExtensionStore {
                             missed.interrupt.is_same(current) || !missed.changes.is_empty()
                         })
                     });
+                let listening = this
+                    .wasm_extensions
+                    .iter()
+                    .filter(|(manifest, extension)| {
+                        this.listens_for_lathe_diagnostics(manifest, extension)
+                    })
+                    .map(|(manifest, extension)| {
+                        (manifest.id.clone(), extension.lathe_interrupt.clone())
+                    })
+                    .collect::<HashMap<_, _>>();
+                this.lathe_diagnostics_after_reload.retain(
+                    |extension_id, (interrupted, missed)| {
+                        listening.get(extension_id).is_some_and(|current| {
+                            interrupted.is_same(current) || !missed.is_empty()
+                        })
+                    },
+                );
                 // Observers (extension previews waiting at startup, for one)
                 // rely on this to learn that extensions finished loading.
                 cx.notify();
