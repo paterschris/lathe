@@ -1,7 +1,7 @@
 //! See [Telemetry in Zed](https://zed.dev/docs/telemetry) for additional information.
 use futures::channel::mpsc;
 pub use serde_json;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 pub use telemetry_events::FlexibleEvent as Event;
 
 /// Macro to create telemetry events and send them to the telemetry queue.
@@ -64,3 +64,54 @@ pub fn init(tx: mpsc::UnboundedSender<Event>) {
 }
 
 static TELEMETRY_QUEUE: OnceLock<mpsc::UnboundedSender<Event>> = OnceLock::new();
+
+/// Lathe-only features whose use is counted. Labels are fixed here, never built from user
+/// input, because they're exported to Lathe's usage analytics as-is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LatheFeature {
+    GitGraph,
+    GitExplorer,
+    MergeEditor,
+    InteractiveRebase,
+    PullRequestReview,
+    PeekDefinition,
+    ThemeCustomizer,
+    MobileDevices,
+    ExtraWindow,
+    GitUndo,
+    SearchEverywhere,
+}
+
+impl LatheFeature {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GitGraph => "git_graph",
+            Self::GitExplorer => "git_explorer",
+            Self::MergeEditor => "merge_editor",
+            Self::InteractiveRebase => "interactive_rebase",
+            Self::PullRequestReview => "pr_review",
+            Self::PeekDefinition => "peek_definition",
+            Self::ThemeCustomizer => "theme_customizer",
+            Self::MobileDevices => "mobile_devices",
+            Self::ExtraWindow => "extra_window",
+            Self::GitUndo => "git_undo",
+            Self::SearchEverywhere => "search_everywhere",
+        }
+    }
+}
+
+/// Records that a Lathe feature was used. Only the first use of each feature in an app
+/// session is sent, so the event says which features a person uses, not how often, and
+/// call sites in hot paths stay cheap.
+pub fn lathe_feature_used(feature: LatheFeature) {
+    static REPORTED: Mutex<Vec<LatheFeature>> = Mutex::new(Vec::new());
+    let Ok(mut reported) = REPORTED.lock() else {
+        return;
+    };
+    if reported.contains(&feature) {
+        return;
+    }
+    reported.push(feature);
+    drop(reported);
+    event!("Lathe Feature Used", feature = feature.label());
+}

@@ -101,9 +101,8 @@ pub struct LanguageServerBinary {
 /// Asks the user whether a specific language server download may proceed, resolving to `true` when
 /// it is allowed. Supplied by the project layer, which owns the settings and the prompt UI; the
 /// adapter layer only knows what it is about to download, not how consent is obtained.
-pub type DownloadConsent = Arc<
-    dyn Fn(DownloadConsentRequest) -> futures::future::BoxFuture<'static, bool> + Send + Sync,
->;
+pub type DownloadConsent =
+    Arc<dyn Fn(DownloadConsentRequest) -> futures::future::BoxFuture<'static, bool> + Send + Sync>;
 
 /// What the user is being asked to approve.
 #[derive(Debug, Clone)]

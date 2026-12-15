@@ -153,8 +153,13 @@ impl CellOutput {
             nbformat::v4::Output::Error(error) => Output::ErrorOutput(ErrorView {
                 ename: error.ename.clone(),
                 evalue: error.evalue.clone(),
-                traceback: cx
-                    .new(|cx| TerminalOutput::from(&crate::outputs::join_traceback(&error.traceback), window, cx)),
+                traceback: cx.new(|cx| {
+                    TerminalOutput::from(
+                        &crate::outputs::join_traceback(&error.traceback),
+                        window,
+                        cx,
+                    )
+                }),
             }),
         };
 
@@ -257,7 +262,6 @@ impl Cell {
                         metadata.clone(),
                         text,
                         backing,
-                        languages.clone(),
                         notebook_language,
                         window,
                         cx,
@@ -395,9 +399,7 @@ pub trait RenderableCell: Render {
                             // cell is visible while scrolling past it.
                             .w(px(if has_changes { 2. } else { 1. }))
                             .h_full()
-                            .when(has_changes, |this| {
-                                this.bg(cx.theme().status().modified)
-                            })
+                            .when(has_changes, |this| this.bg(cx.theme().status().modified))
                             .when(!has_changes && is_selected, |this| {
                                 this.bg(cx.theme().colors().icon_accent)
                             })
@@ -767,7 +769,7 @@ impl EventEmitter<CellEvent> for CodeCell {}
 pub(super) enum CellBacking {
     /// Used when the notebook has no shared buffer, such as a cell created before the
     /// projection exists.
-    Local,
+    Local { languages: Arc<LanguageRegistry> },
     Shared {
         buffer: Entity<Buffer>,
         range: Range<Point>,
@@ -804,7 +806,6 @@ impl CodeCell {
         metadata: CellMetadata,
         source: String,
         backing: CellBacking,
-        languages: Arc<LanguageRegistry>,
         notebook_language: Shared<Task<Option<Arc<Language>>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -812,7 +813,7 @@ impl CodeCell {
         // A cell backed by the shared buffer takes its language from that buffer, which
         // the notebook sets once for every cell at a time.
         let (multi_buffer, project, local_buffer, reparse_task) = match backing {
-            CellBacking::Local => {
+            CellBacking::Local { languages } => {
                 let (buffer, reparse_task) = new_cell_buffer(&source, languages, cx);
                 let multi_buffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
                 (multi_buffer, None, Some(buffer), reparse_task)
@@ -987,12 +988,7 @@ impl CodeCell {
             .any(|output| matches!(output.source, nbformat::v4::Output::Error(_)))
     }
 
-    fn push_output(
-        &mut self,
-        output: nbformat::v4::Output,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
+    fn push_output(&mut self, output: nbformat::v4::Output, window: &mut Window, cx: &mut App) {
         self.outputs.push(CellOutput::new(output, window, cx));
     }
 
@@ -1423,17 +1419,15 @@ impl Render for CodeCell {
                                                     h_flex()
                                                         .gap_1()
                                                         .items_center()
-                                                        .child(
-                                                            if self.has_error_output() {
-                                                                Icon::new(IconName::Close)
-                                                                    .size(IconSize::XSmall)
-                                                                    .color(Color::Error)
-                                                            } else {
-                                                                Icon::new(IconName::Check)
-                                                                    .size(IconSize::XSmall)
-                                                                    .color(Color::Success)
-                                                            },
-                                                        )
+                                                        .child(if self.has_error_output() {
+                                                            Icon::new(IconName::Close)
+                                                                .size(IconSize::XSmall)
+                                                                .color(Color::Error)
+                                                        } else {
+                                                            Icon::new(IconName::Check)
+                                                                .size(IconSize::XSmall)
+                                                                .color(Color::Success)
+                                                        })
                                                         .child(
                                                             div()
                                                                 .text_xs()
@@ -1744,8 +1738,7 @@ mod tests {
                     uuid::Uuid::new_v4().into(),
                     metadata,
                     "Some *emphasized* text".to_string(),
-                    CellBacking::Local,
-                    languages,
+                    CellBacking::Local { languages },
                     notebook_language,
                     window,
                     cx,

@@ -144,7 +144,8 @@ unsafe fn build_classes() {
             );
             decl.add_method(
                 sel!(handleOpenDocumentsEvent:withReplyEvent:),
-                handle_open_documents_event as extern "C-unwind" fn(_, Sel, *mut AnyObject, *mut AnyObject),
+                handle_open_documents_event
+                    as extern "C-unwind" fn(_, Sel, *mut AnyObject, *mut AnyObject),
             );
 
             decl.add_method(

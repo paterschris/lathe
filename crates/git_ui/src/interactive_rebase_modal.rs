@@ -263,6 +263,7 @@ impl InteractiveRebaseModal {
             cx.emit(DismissEvent);
             return;
         }
+        telemetry::lathe_feature_used(telemetry::LatheFeature::InteractiveRebase);
 
         let todo: Vec<RebaseTodoEntry> = self
             .entries

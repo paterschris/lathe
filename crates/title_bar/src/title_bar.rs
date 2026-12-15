@@ -17,8 +17,8 @@ pub use platform_title_bar::{
     self, DraggedWindowTab, MergeAllWindows, MoveTabToNewWindow, PlatformTitleBar,
     ShowNextWindowTab, ShowPreviousWindowTab,
 };
-use pr_ui::git_integrations_menu;
 use platform_title_bar::{SystemWindowTabs, TitleBarSettings};
+use pr_ui::git_integrations_menu;
 use project::{
     WorktreePaths, delta_checkout_short_name, linked_worktree_short_name, repo_identity_path,
 };

@@ -15,16 +15,16 @@ fi
 
 which cargo-set-version > /dev/null || cargo install cargo-edit
 which jq > /dev/null || brew install jq
-cargo set-version --package $package --bump $version_increment
+cargo set-version --package "$package" --bump "$version_increment"
 cargo check --quiet
 
-new_version=$(script/get-crate-version $package)
+new_version=$(script/get-crate-version "$package")
 branch_name=$(git rev-parse --abbrev-ref HEAD)
 old_sha=$(git rev-parse HEAD)
 tag_name=${tag_prefix}${new_version}${tag_suffix}
 
 git commit --quiet --all --message "${package} ${new_version}"
-git tag ${tag_name}
+git tag "${tag_name}"
 
 if [[ "$gpui_release" == "true" ]]; then
 cat <<MESSAGE

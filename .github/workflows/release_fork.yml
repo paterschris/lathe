@@ -639,8 +639,9 @@ jobs:
               echo "::error::Draft ${tag} was built from ${target}, but this run built ${GITHUB_SHA}."
               exit 1
             fi
-            if [ "$macos_assets" != "3" ]; then
-              echo "::error::Draft ${tag} has ${macos_assets} of the 3 macOS assets."
+            # zip, dmg and remote server, for aarch64 and x86_64.
+            if [ "$macos_assets" != "6" ]; then
+              echo "::error::Draft ${tag} has ${macos_assets} of the 6 macOS assets."
               exit 1
             fi
           fi
@@ -753,6 +754,7 @@ jobs:
       - name: Update Homebrew cask
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: |
           version="$RELEASE_VERSION"
@@ -772,33 +774,71 @@ jobs:
             exit 1
           fi
 
-          asset="Lathe-${version}-aarch64-macos.zip"
-          download="${RUNNER_TEMP}/${asset}"
-
           # Hash what GitHub actually serves, not release-files/. Homebrew
           # verifies the bytes it downloads, so anything that replaces the
           # asset after this job builds it (a re-upload, a notarization
           # redo) has to be reflected here or the cask breaks on install.
           # That drift is what stranded the cask on 0.235.2.
-          curl --fail --silent --show-error --location \
-            --retry 5 --retry-delay 5 --retry-all-errors \
-            -o "$download" \
-            "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${version}/${asset}"
-          sha=$(sha256sum "$download" | cut -d' ' -f1)
+          published_sha() {
+            local download="${RUNNER_TEMP}/$1"
+            curl --fail --silent --show-error --location \
+              --retry 5 --retry-delay 5 --retry-all-errors \
+              -o "$download" \
+              "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${version}/$1"
+            sha256sum "$download" | cut -d' ' -f1
+          }
+
+          arm_sha=$(published_sha "Lathe-${version}-aarch64-macos.zip")
+
+          # script/release-local builds both architectures; the workflow's own
+          # macOS job builds aarch64 only, so Intel is added when it's there.
+          intel_asset="Lathe-${version}-x86_64-macos.zip"
+          release_assets=$(GH_TOKEN="$RELEASE_TOKEN" gh release view "v${version}" \
+            --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          if grep -qx "$intel_asset" <<<"$release_assets"; then
+            intel_sha=$(published_sha "$intel_asset")
+            arch_stanza='  arch arm: "aarch64", intel: "x86_64"'$'\n\n'
+            sha_stanza="  sha256 arm:   \"${arm_sha}\","$'\n'"         intel: \"${intel_sha}\""
+            arch_in_url='#{arch}'
+            depends_stanza=""
+            summary_sha="arm ${arm_sha}, intel ${intel_sha}"
+          else
+            echo "::warning::${intel_asset} is not on the release; the cask stays Apple Silicon only."
+            arch_stanza=""
+            sha_stanza="  sha256 \"${arm_sha}\""
+            arch_in_url="aarch64"
+            depends_stanza='  depends_on arch: :arm64'$'\n\n'
+            summary_sha="${arm_sha}"
+          fi
 
           git clone --quiet "https://x-access-token:${GH_TOKEN}@github.com/paterschris/homebrew-tap.git" "${RUNNER_TEMP}/tap"
           cd "${RUNNER_TEMP}/tap"
 
-          sed -i -E "s|^  version \".*\"$|  version \"${version}\"|" Casks/lathe.rb
-          sed -i -E "s|^  sha256 \".*\"$|  sha256 \"${sha}\"|" Casks/lathe.rb
-
-          # A sed that matches nothing exits 0, which would hand us a
-          # green check and an untouched cask. Confirm both edits landed.
-          if ! grep -qx "  version \"${version}\"" Casks/lathe.rb \
-            || ! grep -qx "  sha256 \"${sha}\"" Casks/lathe.rb; then
-            echo "::error::Failed to rewrite Casks/lathe.rb; its version/sha256 lines no longer match the expected shape."
-            exit 1
-          fi
+          # Written whole rather than edited in place, so the cask can switch
+          # between one architecture and two without a hand edit in the tap.
+          {
+            echo 'cask "lathe" do'
+            printf '%s' "$arch_stanza"
+            echo "  version \"${version}\""
+            echo "$sha_stanza"
+            echo ""
+            echo "  url \"https://github.com/paterschris/lathe/releases/download/v#{version}/Lathe-#{version}-${arch_in_url}-macos.zip\""
+            echo '  name "Lathe"'
+            echo '  desc "Customized code editor forked from Zed with enhanced terminal integration and theme customization"'
+            echo '  homepage "https://github.com/paterschris/lathe"'
+            echo ""
+            printf '%s' "$depends_stanza"
+            echo '  app "Lathe.app"'
+            echo ""
+            echo '  zap trash: ['
+            echo '    "~/.config/lathe",'
+            echo '    "~/Library/Application Support/Lathe",'
+            echo '    "~/Library/Caches/Lathe",'
+            echo '    "~/Library/Logs/Lathe",'
+            echo '    "~/Library/Preferences/dev.lathe.lathe.plist",'
+            echo '  ]'
+            echo 'end'
+          } > Casks/lathe.rb
 
           if git diff --quiet; then
             echo "Cask is already at ${version} with this checksum."
@@ -812,5 +852,5 @@ jobs:
 
           {
             echo ""
-            echo "- **Cask:** bumped to \`${version}\` (\`${sha}\`)"
+            echo "- **Cask:** bumped to \`${version}\` (${summary_sha})"
           } >> "$GITHUB_STEP_SUMMARY"

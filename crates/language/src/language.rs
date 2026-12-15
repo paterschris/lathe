@@ -48,6 +48,7 @@ pub use language_core::{
 };
 
 use futures::future::FutureExt as _;
+use github_releases::GitHubLspBinaryVersion;
 use language_core::highlight_cache::{MAX_TEXT_HIGHLIGHT_ENTRY_BYTES, TextHighlightKey};
 use language_core::highlight_map::HighlightCaptureRef;
 pub use language_core::{
@@ -74,7 +75,6 @@ pub use modeline::{ModelineSettings, parse_modeline};
 use parking_lot::Mutex;
 use regex::Regex;
 pub use runnable::{ResolvedRunnable, RunnableMatchCapture, RunnableRange, RunnableResolver};
-use github_releases::GitHubLspBinaryVersion;
 use semver::Version;
 use serde_json::Value;
 use settings::WorktreeId;
@@ -877,10 +877,7 @@ where
                 };
                 if !consent(request).await {
                     delegate.update_status(name.clone(), BinaryStatus::None);
-                    anyhow::bail!(
-                        "downloading language server {} was not approved",
-                        name.0
-                    );
+                    anyhow::bail!("downloading language server {} was not approved", name.0);
                 }
             } else if !binary_options.allow_binary_download {
                 delegate.update_status(name.clone(), BinaryStatus::None);

@@ -9857,11 +9857,13 @@ impl LspStore {
             .into_iter()
             .flat_map(|local| local.diagnostics.iter())
             .flat_map(|(worktree_id, diagnostics_by_path)| {
-                diagnostics_by_path.iter().flat_map(move |(path, by_server)| {
-                    by_server.iter().map(move |(server_id, entries)| {
-                        (*worktree_id, path, *server_id, entries.as_slice())
+                diagnostics_by_path
+                    .iter()
+                    .flat_map(move |(path, by_server)| {
+                        by_server.iter().map(move |(server_id, entries)| {
+                            (*worktree_id, path, *server_id, entries.as_slice())
+                        })
                     })
-                })
             })
     }
 

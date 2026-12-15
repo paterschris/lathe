@@ -88,10 +88,10 @@ function CheckEnvironmentVariables {
     if ($missingVars.Count -eq 0) {
         $script:canCodeSign = $true
     } else {
-        Write-Host "====== WARNING ======"
-        Write-Host "One or more of the following variables are missing: $($missingVars -join ', ')"
-        Write-Host "This bundle will not be code signed"
-        Write-Host "====== WARNING ======"
+        Write-Output "====== WARNING ======"
+        Write-Output "One or more of the following variables are missing: $($missingVars -join ', ')"
+        Write-Output "This bundle will not be code signed"
+        Write-Output "====== WARNING ======"
     }
 }
 
@@ -354,16 +354,16 @@ function BuildInstaller {
     }
 
     # Execute Inno Setup
-    Write-Host "🚀 Running Inno Setup: $innoSetupPath $innoArgs"
+    Write-Output "🚀 Running Inno Setup: $innoSetupPath $innoArgs"
     $process = Start-Process -FilePath $innoSetupPath -ArgumentList $innoArgs -NoNewWindow -Wait -PassThru
 
     if ($process.ExitCode -eq 0) {
-        Write-Host "✅ Inno Setup successfully compiled the installer"
+        Write-Output "✅ Inno Setup successfully compiled the installer"
         Write-Output "SETUP_PATH=target/$appSetupName.exe" >> $env:GITHUB_ENV
         $script:buildSuccess = $true
     }
     else {
-        Write-Host "❌ Inno Setup failed: $($process.ExitCode)"
+        Write-Output "❌ Inno Setup failed: $($process.ExitCode)"
         $script:buildSuccess = $false
     }
 }

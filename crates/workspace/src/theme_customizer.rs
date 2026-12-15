@@ -37,6 +37,7 @@ actions!(
 pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace.register_action(|workspace, _: &OpenThemeCustomizer, window, cx| {
+            telemetry::lathe_feature_used(telemetry::LatheFeature::ThemeCustomizer);
             let fs = workspace.app_state().fs.clone();
             let customizer = cx.new(|cx| ThemeCustomizer::new(fs, window, cx));
             workspace.add_item_to_active_pane(Box::new(customizer), None, true, window, cx)

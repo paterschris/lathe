@@ -1,11 +1,10 @@
-
 use std::future::Future;
 use std::ops::Range;
 use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{Context as _, Result};
-use collections::HashMap;
 use buffer_diff::BufferDiff;
+use collections::HashMap;
 use editor::SelectionEffects;
 use editor::scroll::Autoscroll;
 use editor::{Editor, EditorMode, MultiBuffer};
@@ -13,10 +12,11 @@ use feature_flags::{FeatureFlagAppExt as _, NotebookFeatureFlag};
 use futures::FutureExt;
 use futures::future::Shared;
 use gpui::{
-    AnyElement, App, Entity, EventEmitter, FocusHandle, Focusable, Global, KeyContext, ListState, Point, Task, list, prelude::*,
+    AnyElement, App, Entity, EventEmitter, FocusHandle, Focusable, Global, KeyContext, ListState,
+    Point, Task, list, prelude::*,
 };
-use jupyter_protocol::JupyterKernelspec;
 use gpui::{Font, Subscription};
+use jupyter_protocol::JupyterKernelspec;
 use language::{HighlightedText, Language, LanguageRegistry};
 use log;
 use project::{Project, ProjectEntryId, ProjectPath};
@@ -202,7 +202,9 @@ async fn load_committed_notebook(
     for attempt in 0..20 {
         if let Some(base) = file_diff.read_with(cx, |diff, cx| {
             let snapshot = diff.snapshot(cx);
-            snapshot.base_text_exists().then(|| snapshot.base_text_string())?
+            snapshot
+                .base_text_exists()
+                .then(|| snapshot.base_text_string())?
         }) {
             log::debug!("notebook: committed text available after {attempt} attempts");
             return Some(base);
@@ -280,16 +282,18 @@ fn cell_label(source: &str) -> Option<String> {
     // The first heading that actually carries text. A bare `#` is an empty heading and
     // must not win over the cell's real content.
     if let Some(heading) = source.lines().find_map(|line| {
-        let rest = line.trim().strip_prefix('#')?.trim_start_matches('#').trim();
+        let rest = line
+            .trim()
+            .strip_prefix('#')?
+            .trim_start_matches('#')
+            .trim();
         (!rest.is_empty()).then(|| rest.to_string())
     }) {
         return Some(truncate(&heading));
     }
 
     if let Some(definition) = source.lines().map(str::trim).find(|line| {
-        line.starts_with("def ")
-            || line.starts_with("class ")
-            || line.starts_with("async def ")
+        line.starts_with("def ") || line.starts_with("class ") || line.starts_with("async def ")
     }) {
         return Some(truncate(definition.trim_end_matches(':')));
     }
@@ -467,9 +471,15 @@ impl NotebookEditor {
             let cell = notebook_cells[index].clone();
             let cell_id = cell.id();
             cell_order.push(cell_id.clone());
-            let backing = shadow.backing_for(cell_id, &project, cx);
-            let cell_entity =
-                Cell::load(&cell, &languages, backing, notebook_language.clone(), window, cx);
+            let backing = shadow.backing_for(cell_id, &project, &languages, cx);
+            let cell_entity = Cell::load(
+                &cell,
+                &languages,
+                backing,
+                notebook_language.clone(),
+                window,
+                cx,
+            );
 
             match &cell_entity {
                 Cell::Code(code_cell) => {
@@ -824,7 +834,6 @@ impl NotebookEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-
         let spec = self.kernel_specification.clone().or_else(|| {
             ReplStore::global(cx)
                 .read(cx)
@@ -1382,7 +1391,9 @@ impl NotebookEditor {
 
         let cell_id = self.cell_order[to].clone();
         // The cell now sits after whatever precedes it in the new order.
-        let after = to.checked_sub(1).map(|index| self.cell_order[index].clone());
+        let after = to
+            .checked_sub(1)
+            .map(|index| self.cell_order[index].clone());
 
         let code_cell = match self.cell_map.get(&cell_id) {
             Some(Cell::Code(cell)) => Some(cell.clone()),
@@ -1397,7 +1408,8 @@ impl NotebookEditor {
         // Tell the list both positions changed, or it keeps rendering the old order.
         let (lower, upper) = (from.min(to), from.max(to));
         self.cell_list.splice(lower..upper + 1, upper - lower + 1);
-        self.cell_list.scroll_to_reveal_item(self.selected_cell_index);
+        self.cell_list
+            .scroll_to_reveal_item(self.selected_cell_index);
         cx.notify();
     }
 
@@ -1500,7 +1512,6 @@ impl NotebookEditor {
             return;
         }
         let new_cell_id: CellId = Uuid::new_v4().into();
-        let languages = self.languages.clone();
         let notebook_language = self.notebook_language.clone();
 
         // The cell needs a range in the shared buffer before its editor can excerpt
@@ -1509,7 +1520,9 @@ impl NotebookEditor {
         let after = self.cell_order.get(self.selected_cell_index).cloned();
         self.shadow
             .insert_code_cell(new_cell_id.clone(), after.as_ref(), cx);
-        let backing = self.shadow.backing_for(&new_cell_id, &self.project, cx);
+        let backing = self
+            .shadow
+            .backing_for(&new_cell_id, &self.project, &self.languages, cx);
         let metadata: nbformat::v4::CellMetadata =
             serde_json::from_str("{}").expect("empty object should parse");
 
@@ -1520,7 +1533,6 @@ impl NotebookEditor {
                 metadata,
                 String::new(),
                 backing,
-                languages,
                 notebook_language,
                 window,
                 cx,
@@ -1784,8 +1796,7 @@ impl NotebookEditor {
         let notebook_path = self.notebook_item.read(cx).project_path.clone();
 
         self._diff_task = cx.spawn(async move |this, cx| {
-            let Some(committed) = load_committed_notebook(&project, notebook_path, cx).await
-            else {
+            let Some(committed) = load_committed_notebook(&project, notebook_path, cx).await else {
                 return;
             };
 
@@ -1849,7 +1860,8 @@ impl NotebookEditor {
 
     /// Debounced so a burst of keystrokes recomputes once.
     fn schedule_diff_recompute(&mut self, cx: &mut Context<Self>) {
-        let (Some(diff), Some(base)) = (self.notebook_diff.clone(), self.notebook_diff_base.clone())
+        let (Some(diff), Some(base)) =
+            (self.notebook_diff.clone(), self.notebook_diff_base.clone())
         else {
             return;
         };
@@ -1994,13 +2006,7 @@ impl NotebookEditor {
         let project = self.project.clone();
         let editor = cx.new(|cx| {
             let multi_buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
-            Editor::new(
-                EditorMode::full(),
-                multi_buffer,
-                Some(project),
-                window,
-                cx,
-            )
+            Editor::new(EditorMode::full(), multi_buffer, Some(project), window, cx)
         });
 
         self.source_editor = Some(editor.clone());
@@ -2090,7 +2096,7 @@ impl NotebookEditor {
         for cell in &cells {
             let cell_id = cell.id();
             cell_order.push(cell_id.clone());
-            let backing = self.shadow.backing_for(cell_id, &project, cx);
+            let backing = self.shadow.backing_for(cell_id, &project, &languages, cx);
             let entity = Cell::load(
                 cell,
                 &languages,
@@ -2104,7 +2110,9 @@ impl NotebookEditor {
 
         self.cell_order = cell_order;
         self.cell_map = cell_map;
-        self.selected_cell_index = self.selected_cell_index.min(self.cell_order.len().saturating_sub(1));
+        self.selected_cell_index = self
+            .selected_cell_index
+            .min(self.cell_order.len().saturating_sub(1));
         self.cell_list = ListState::new(self.cell_order.len(), gpui::ListAlignment::Top, px(1000.));
         cx.notify();
     }
@@ -2561,7 +2569,6 @@ impl NotebookEditor {
             )
     }
 
-
     fn cell_list(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
         list(self.cell_list.clone(), move |index, window, cx| {
@@ -2576,7 +2583,8 @@ impl NotebookEditor {
                 else {
                     return div().into_any_element();
                 };
-                this.render_cell(index, &cell, window, cx).into_any_element()
+                this.render_cell(index, &cell, window, cx)
+                    .into_any_element()
             })
         })
         .size_full()
@@ -2836,22 +2844,15 @@ impl Render for NotebookEditor {
                     .w_full()
                     .h_full()
                     .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .h_full()
-                            .child(match self.view_mode {
-                                NotebookViewMode::Source => self
-                                    .source_editor_or_create(window, cx)
-                                    .into_any_element(),
-                                NotebookViewMode::Cells if self.cell_order.is_empty() => {
-                                    self.render_empty_state(cx).into_any_element()
-                                }
-                                NotebookViewMode::Cells => {
-                                    self.cell_list(window, cx).into_any_element()
-                                }
-                            }),
-                    )
+                    .child(div().flex_1().h_full().child(match self.view_mode {
+                        NotebookViewMode::Source => {
+                            self.source_editor_or_create(window, cx).into_any_element()
+                        }
+                        NotebookViewMode::Cells if self.cell_order.is_empty() => {
+                            self.render_empty_state(cx).into_any_element()
+                        }
+                        NotebookViewMode::Cells => self.cell_list(window, cx).into_any_element(),
+                    }))
                     .child(self.render_notebook_controls(window, cx)),
             )
             .child(self.render_kernel_status_bar(window, cx))
@@ -3306,7 +3307,9 @@ impl Item for NotebookEditor {
                 for cell in notebook.cells.iter() {
                     let cell_id = cell.id();
                     cell_order.push(cell_id.clone());
-                    let backing = this.shadow.backing_for(cell_id, &this.project, cx);
+                    let backing = this
+                        .shadow
+                        .backing_for(cell_id, &this.project, &languages, cx);
                     let cell_entity = Cell::load(
                         cell,
                         &languages,
@@ -3580,10 +3583,11 @@ impl workspace::searchable::SearchableItem for NotebookEditor {
             // Awaited in cell order so the flat match list reads top to bottom,
             // which is what next/previous navigation relies on.
             for (cell_index, task) in searches {
-                matches.extend(task.await.into_iter().map(|range| NotebookSearchMatch {
-                    cell_index,
-                    range,
-                }));
+                matches.extend(
+                    task.await
+                        .into_iter()
+                        .map(|range| NotebookSearchMatch { cell_index, range }),
+                );
             }
             matches
         })
@@ -3698,7 +3702,9 @@ impl KernelSession for NotebookEditor {
     }
 }
 
-pub(crate) fn upgrade_notebook(notebook: nbformat::Notebook) -> anyhow::Result<nbformat::v4::Notebook> {
+pub(crate) fn upgrade_notebook(
+    notebook: nbformat::Notebook,
+) -> anyhow::Result<nbformat::v4::Notebook> {
     match notebook {
         nbformat::Notebook::V4(notebook) => Ok(notebook),
         nbformat::Notebook::V4QuirksMode(notebook) => {
@@ -3853,7 +3859,6 @@ mod tests {
         (editor, cx)
     }
 
-
     #[gpui::test]
     async fn test_reloads_when_the_file_changes_on_disk(cx: &mut TestAppContext) {
         let (notebook, cx) = open_notebook(NOTEBOOK_WITH_ONE_CODE_CELL, cx).await;
@@ -3881,9 +3886,6 @@ mod tests {
             );
         });
     }
-
-
-
 
     #[gpui::test]
     async fn test_saving_after_an_external_change_does_not_restore_the_old_file(
@@ -3932,7 +3934,6 @@ mod tests {
             "saving must not write back the pre-reload cells"
         );
     }
-
 
     #[gpui::test]
     async fn test_clear_outputs_on_save_strips_error_outputs(cx: &mut TestAppContext) {
@@ -4520,7 +4521,6 @@ mod tests {
         );
     }
 
-
     /// The reason the shared buffer exists. Before this, every cell built a detached
     /// `Buffer::local` with no project, so nothing in a cell could reach a language
     /// server: no completions, no diagnostics, no go-to-definition.
@@ -4602,7 +4602,10 @@ mod tests {
 
         assert_eq!(
             texts,
-            vec!["import pandas as pd".to_string(), "pd.DataFrame()".to_string()]
+            vec![
+                "import pandas as pd".to_string(),
+                "pd.DataFrame()".to_string()
+            ]
         );
     }
 
@@ -4645,7 +4648,10 @@ mod tests {
                 source,
                 ..
             }) => {
-                assert!(outputs.is_empty(), "outputs should be stripped: {outputs:?}");
+                assert!(
+                    outputs.is_empty(),
+                    "outputs should be stripped: {outputs:?}"
+                );
                 assert_eq!(*execution_count, None, "execution count should be cleared");
                 assert_eq!(
                     source.concat(),
@@ -4693,11 +4699,16 @@ mod tests {
                 vec!["cell-two".to_string(), "cell-one".to_string()],
                 "the cell list should be reordered"
             );
-            assert_eq!(notebook.selected_cell_index, 0, "selection follows the cell");
+            assert_eq!(
+                notebook.selected_cell_index, 0,
+                "selection follows the cell"
+            );
 
             let shared = notebook.shadow.buffer().read(cx).text();
             let second = shared.find("pd.DataFrame()").expect("cell two in buffer");
-            let first = shared.find("import pandas as pd").expect("cell one in buffer");
+            let first = shared
+                .find("import pandas as pd")
+                .expect("cell one in buffer");
             assert!(
                 second < first,
                 "the shared buffer should reflect the new order:\n{shared}"
@@ -4718,7 +4729,10 @@ mod tests {
         });
         assert_eq!(
             texts,
-            vec!["pd.DataFrame()".to_string(), "import pandas as pd".to_string()]
+            vec![
+                "pd.DataFrame()".to_string(),
+                "import pandas as pd".to_string()
+            ]
         );
 
         // And the notebook saves in the new order.
@@ -4733,7 +4747,10 @@ mod tests {
             .collect();
         assert_eq!(
             sources,
-            vec!["pd.DataFrame()".to_string(), "import pandas as pd".to_string()]
+            vec![
+                "pd.DataFrame()".to_string(),
+                "import pandas as pd".to_string()
+            ]
         );
     }
 
@@ -4770,7 +4787,10 @@ mod tests {
         let again = cx.update(|window, cx| {
             editor.update(cx, |editor, cx| Item::navigate(editor, entry, window, cx))
         });
-        assert!(!again, "navigating to the current cell should not be handled");
+        assert!(
+            !again,
+            "navigating to the current cell should not be handled"
+        );
     }
 
     /// An entry pointing at a deleted cell must be declined rather than jumping
@@ -4863,7 +4883,10 @@ mod tests {
         });
         assert_eq!(
             texts,
-            vec!["import pandas as pd".to_string(), "pd.DataFrame()".to_string()],
+            vec![
+                "import pandas as pd".to_string(),
+                "pd.DataFrame()".to_string()
+            ],
             "cells must be re-excerpted against the new buffer"
         );
     }
@@ -4886,8 +4909,11 @@ mod tests {
             "otherwise the first non-empty line"
         );
         assert_eq!(cell_label("\n\n   \n"), None, "a blank cell has no label");
-        assert_eq!(cell_label("#\n\nreal content"), Some("real content".to_string()),
-            "an empty heading should not win");
+        assert_eq!(
+            cell_label("#\n\nreal content"),
+            Some("real content".to_string()),
+            "an empty heading should not win"
+        );
     }
 
     #[test]
@@ -4962,7 +4988,11 @@ mod tests {
         );
 
         let indices: Vec<usize> = entries.iter().map(|entry| entry.index).collect();
-        assert_eq!(indices, vec![0, 1, 2, 3], "indices must match cell positions");
+        assert_eq!(
+            indices,
+            vec![0, 1, 2, 3],
+            "indices must match cell positions"
+        );
 
         assert_eq!(entries[0].cell_type, CellType::Markdown);
         assert_eq!(entries[1].cell_type, CellType::Code);
@@ -4973,7 +5003,8 @@ mod tests {
     async fn test_selecting_an_outline_entry_jumps_to_the_cell(cx: &mut TestAppContext) {
         let (editor, cx) = open_notebook(NOTEBOOK_WITH_HEADINGS, cx).await;
 
-        let target = cx.update(|_window, cx| editor.read(cx).outline_entries(cx)[3].cell_id.clone());
+        let target =
+            cx.update(|_window, cx| editor.read(cx).outline_entries(cx)[3].cell_id.clone());
 
         cx.update(|window, cx| {
             editor.update(cx, |editor, cx| {
@@ -4993,7 +5024,11 @@ mod tests {
             })
         });
         cx.update(|_window, cx| {
-            assert_eq!(editor.read(cx).selected_cell_index, 3, "selection is unchanged");
+            assert_eq!(
+                editor.read(cx).selected_cell_index,
+                3,
+                "selection is unchanged"
+            );
         });
     }
 
@@ -5021,8 +5056,7 @@ mod tests {
         });
 
         assert_eq!(
-            text,
-            "# %%\nimport pandas as pd\n\n# %%\npd.DataFrame()\n",
+            text, "# %%\nimport pandas as pd\n\n# %%\npd.DataFrame()\n",
             "the source view is the notebook in percent format"
         );
     }
@@ -5050,7 +5084,11 @@ mod tests {
             buffer.update(cx, |buffer, cx| {
                 let text = buffer.text();
                 let start = text.find("pd.DataFrame()").expect("cell two present");
-                buffer.edit([(start..start + "pd.DataFrame()".len(), "pd.Series()")], None, cx);
+                buffer.edit(
+                    [(start..start + "pd.DataFrame()".len(), "pd.Series()")],
+                    None,
+                    cx,
+                );
             })
         });
 
@@ -5063,8 +5101,11 @@ mod tests {
         cx.update(|_window, cx| {
             let notebook = editor.read(cx);
             assert_eq!(notebook.view_mode, NotebookViewMode::Cells);
-            let ids_after: Vec<String> =
-                notebook.cell_order.iter().map(|id| id.to_string()).collect();
+            let ids_after: Vec<String> = notebook
+                .cell_order
+                .iter()
+                .map(|id| id.to_string())
+                .collect();
             assert_eq!(
                 ids_after, ids_before,
                 "cell ids must survive a non-structural edit, or outputs would be orphaned"
@@ -5151,10 +5192,7 @@ mod tests {
     /// So it catches panics and bad state in the render path, which is where this
     /// crate's logic lives, and not visual defects. Visual correctness still needs a
     /// person to look at it.
-    fn build_notebook_elements(
-        editor: &Entity<NotebookEditor>,
-        cx: &mut gpui::VisualTestContext,
-    ) {
+    fn build_notebook_elements(editor: &Entity<NotebookEditor>, cx: &mut gpui::VisualTestContext) {
         cx.update(|window, cx| {
             editor.update(cx, |editor, cx| {
                 let _ = editor.render(window, cx).into_any_element();
@@ -5206,7 +5244,6 @@ mod tests {
             .expect("the window should survive painting the notebook");
     }
 
-
     #[gpui::test]
     async fn test_builds_elements_for_a_notebook(cx: &mut TestAppContext) {
         let (editor, cx) = open_notebook(NOTEBOOK_WITH_TWO_CODE_CELLS, cx).await;
@@ -5239,11 +5276,9 @@ mod tests {
         paint_notebook(&editor, &mut cx.cx);
 
         for _ in 0..2 {
-            cx.update(|window, cx| {
-                editor.update(cx, |editor, cx| editor.delete_cell(window, cx))
-            });
+            cx.update(|window, cx| editor.update(cx, |editor, cx| editor.delete_cell(window, cx)));
             build_notebook_elements(&editor, cx);
-        paint_notebook(&editor, &mut cx.cx);
+            paint_notebook(&editor, &mut cx.cx);
         }
 
         cx.update(|_window, cx| {
@@ -5342,13 +5377,6 @@ mod tests {
         paint_notebook(&editor, &mut cx.cx);
     }
 
-
-
-
-
-
-
-
     /// The diff has to reach the cells: each cell editor's multibuffer must carry it,
     /// or hunks render nowhere.
     #[gpui::test]
@@ -5439,8 +5467,6 @@ mod tests {
         });
     }
 
-
-
     /// Picking an outline entry in the source view has to move the cursor there. It
     /// used to scroll the cell list, which is not rendered in that view, so nothing
     /// visible happened.
@@ -5522,9 +5548,8 @@ mod tests {
     async fn test_saving_an_unchanged_notebook_reproduces_the_file(cx: &mut TestAppContext) {
         let (editor, cx) = open_notebook(NOTEBOOK_WITH_RICH_OUTPUTS, cx).await;
 
-        let template = cx.update(|_window, cx| {
-            editor.read(cx).notebook_item.read(cx).original_json.clone()
-        });
+        let template =
+            cx.update(|_window, cx| editor.read(cx).notebook_item.read(cx).original_json.clone());
         let saved = cx
             .update(|_window, cx| {
                 serialize_notebook(&editor.read(cx).to_notebook(cx), template.as_ref())
@@ -5543,9 +5568,8 @@ mod tests {
     async fn test_saving_is_byte_stable(cx: &mut TestAppContext) {
         let (editor, cx) = open_notebook(NOTEBOOK_WITH_RICH_OUTPUTS, cx).await;
 
-        let template = cx.update(|_window, cx| {
-            editor.read(cx).notebook_item.read(cx).original_json.clone()
-        });
+        let template =
+            cx.update(|_window, cx| editor.read(cx).notebook_item.read(cx).original_json.clone());
         let first = cx
             .update(|_window, cx| {
                 serialize_notebook(&editor.read(cx).to_notebook(cx), template.as_ref())
@@ -5560,7 +5584,6 @@ mod tests {
 
         assert_eq!(first, second, "a second save must produce identical bytes");
     }
-
 
     /// Cell reordering must do nothing in the source view.
     ///
@@ -5661,7 +5684,11 @@ mod tests {
             let buffer = editor.read(cx).shadow.buffer().clone();
             buffer.update(cx, |buffer, cx| {
                 let end = buffer.len();
-                buffer.edit([(end..end, "\n# %%\nprint('typed in source view')\n")], None, cx);
+                buffer.edit(
+                    [(end..end, "\n# %%\nprint('typed in source view')\n")],
+                    None,
+                    cx,
+                );
             })
         });
 
@@ -5790,8 +5817,8 @@ mod tests {
         let (editor, cx) = open_notebook(NOTEBOOK_WITH_TWO_CODE_CELLS, cx).await;
 
         // Stand in for the committed version: the notebook as it is now.
-        let base = projection_of_notebook(NOTEBOOK_WITH_TWO_CODE_CELLS, "#")
-            .expect("should project");
+        let base =
+            projection_of_notebook(NOTEBOOK_WITH_TWO_CODE_CELLS, "#").expect("should project");
 
         let (diff, buffer) = cx.update(|_window, cx| {
             editor.update(cx, |editor, cx| {
@@ -6028,7 +6055,9 @@ mod tests {
 
         let clone = cx
             .update(|window, cx| {
-                editor.update(cx, |editor, cx| Item::clone_on_split(editor, None, window, cx))
+                editor.update(cx, |editor, cx| {
+                    Item::clone_on_split(editor, None, window, cx)
+                })
             })
             .await;
 

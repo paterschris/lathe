@@ -21,6 +21,9 @@ garbage-collects target/, this script also auto-manages its size: once target/
 exceeds LATHE_TARGET_SOFT_GB (default 80) it prunes always-regenerable cache
 (incremental dirs + rust-analyzer's flycheck dirs); past LATHE_TARGET_HARD_GB
 (default 200) it does a full reset. Set either cap to 0 to disable that tier.
+
+Builds for this Mac's architecture. Set LATHE_TARGET=x86_64-apple-darwin to
+build the Intel app on Apple Silicon (script/package-fork reads it too).
 EOF
             exit 0 ;;
         *) echo "Unknown argument: $arg (try --help)"; exit 1 ;;
@@ -167,10 +170,12 @@ fi
 # Deal with versions of macOS that don't include libstdc++ headers
 export CXXFLAGS="-stdlib=libc++"
 
-# Determine architecture
-version_info=$(rustc --version --verbose)
-host_line=$(echo "$version_info" | grep host)
-target_triple=${host_line#*: }
+# Defaults to this Mac's architecture. LATHE_TARGET=x86_64-apple-darwin
+# cross-compiles the Intel build on Apple Silicon.
+target_triple=${LATHE_TARGET:-$(rustc --version --verbose | sed -n 's/^host: //p')}
+if ! rustup target list --installed | grep -qx "$target_triple"; then
+    rustup target add "$target_triple"
+fi
 
 echo "Target: $target_triple"
 

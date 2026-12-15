@@ -1,6 +1,5 @@
 mod branch_mode;
 
-use language_model_selector::{LanguageModelSelector, language_model_picker, toggle_in_settings};
 use crate::branch_diff::BranchDiff;
 use crate::branch_from_commit_modal::BranchFromCommitModal;
 use crate::commit_context_menu::{
@@ -68,6 +67,7 @@ use language_model::{
     CompletionIntent, Event as LanguageModelEvent, LanguageModelRegistry, LanguageModelRequest,
     LanguageModelRequestMessage, Role,
 };
+use language_model_selector::{LanguageModelSelector, language_model_picker, toggle_in_settings};
 use menu;
 use multi_buffer::ExcerptBoundaryInfo;
 use notifications::status_toast::StatusToast;
@@ -82,7 +82,6 @@ use project::{
 };
 use prompt_store::RULES_FILE_NAMES;
 use proto::RpcError;
-use url::Url;
 use serde::{Deserialize, Serialize};
 use settings::{
     GitPanelClickBehavior, GitPanelCommitEditor, GitPanelGroupBy, GitPanelSortBy, Settings,
@@ -105,6 +104,7 @@ use ui::{
     ProjectEmptyState, ScrollAxes, Scrollbars, SplitButton, Tab, TintColor, Tooltip, WithScrollbar,
     prelude::*,
 };
+use url::Url;
 use util::paths::PathStyle;
 use util::{ResultExt, TryFutureExt, markdown::MarkdownInlineCode, maybe, rel_path::RelPath};
 use workspace::SERIALIZATION_THROTTLE_TIME;
@@ -8240,6 +8240,7 @@ impl GitPanel {
                 self._repo_subscriptions.clear();
             }
             GitPanelTab::Explorer => {
+                telemetry::lathe_feature_used(telemetry::LatheFeature::GitExplorer);
                 self.focus_handle.focus(window, cx);
                 self.set_commit_history(CommitHistory::Loading, cx);
                 self.focused_history_entry = None;

@@ -56,7 +56,6 @@ impl RebaseConfirmModal {
         source_is_current: bool,
         target_ref: impl Into<SharedString>,
         target_label: impl Into<SharedString>,
-        repo_id: RepositoryId,
         git_store: Entity<GitStore>,
         repository: Entity<Repository>,
         workspace: WeakEntity<Workspace>,
@@ -64,6 +63,7 @@ impl RebaseConfirmModal {
     ) -> Self {
         let source = source.into();
         let target_ref = target_ref.into();
+        let repo_id = repository.read(cx).id;
         // Commits on `source` that are not on `target_ref` are exactly what a
         // `git rebase <target_ref>` (run while on `source`) would replay.
         let range = format!("{target_ref}..{source}");

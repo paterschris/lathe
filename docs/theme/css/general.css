@@ -15,8 +15,8 @@ html {
   text-size-adjust: none;
   -webkit-text-size-adjust: none;
 
-  text-rendering: geometricPrecision !important;
-  -webkit-font-smoothing: antialiased !important;
+  text-rendering: geometricPrecision;
+  -webkit-font-smoothing: antialiased;
   text-shadow: 1px 1px 1px rgba(0, 0, 0, 0.005);
 }
 

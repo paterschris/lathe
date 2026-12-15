@@ -71,23 +71,27 @@ pub(crate) fn commit_context_menu(
             })
             .context(focus_handle)
             .header(header)
-            .entry("View Diff Against Parent", Some(OpenCommitView.boxed_clone()), {
-                let repository = repository.clone();
-                let workspace = workspace.clone();
-                move |window, cx| {
-                    let Some(repository) = repository.clone() else {
-                        return;
-                    };
-                    CommitView::open(
-                        sha.to_string(),
-                        repository,
-                        workspace.clone(),
-                        Default::default(),
-                        window,
-                        cx,
-                    );
-                }
-            })
+            .entry(
+                "View Diff Against Parent",
+                Some(OpenCommitView.boxed_clone()),
+                {
+                    let repository = repository.clone();
+                    let workspace = workspace.clone();
+                    move |window, cx| {
+                        let Some(repository) = repository.clone() else {
+                            return;
+                        };
+                        CommitView::open(
+                            sha.to_string(),
+                            repository,
+                            workspace.clone(),
+                            Default::default(),
+                            window,
+                            cx,
+                        );
+                    }
+                },
+            )
             .entry(
                 "Copy SHA",
                 Some(CopyCommitSha.boxed_clone()),

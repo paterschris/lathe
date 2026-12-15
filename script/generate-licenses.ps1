@@ -24,32 +24,32 @@ try {
     if (-not ($versionOutput -match "cargo-about $CARGO_ABOUT_VERSION")) {
         $needsInstall = $true
     } else {
-        Write-Host "cargo-about@$CARGO_ABOUT_VERSION is already installed"
+        Write-Output "cargo-about@$CARGO_ABOUT_VERSION is already installed"
     }
 } catch {
     $needsInstall = $true
 }
 
 if ($needsInstall) {
-    Write-Host "Installing cargo-about@$CARGO_ABOUT_VERSION..."
+    Write-Output "Installing cargo-about@$CARGO_ABOUT_VERSION..."
     cargo install "cargo-about@$CARGO_ABOUT_VERSION"
 }
 
-Write-Host "Generating cargo licenses"
+Write-Output "Generating cargo licenses"
 
 $failFlag = $env:ALLOW_MISSING_LICENSES ? "" : "--fail"
 # `cargo about -o` replaces the file it writes, so it writes to a temporary file that is
 # appended after the theme, icon and Scintilla licenses.
 $codeLicensesFile = New-TemporaryFile
 try {
-    $args = @('about', 'generate', $failFlag, '-c', 'script/licenses/zed-licenses.toml', $templateFile, '-o', $codeLicensesFile.FullName) | Where-Object { $_ }
-    cargo @args
+    $cargoArgs = @('about', 'generate', $failFlag, '-c', 'script/licenses/zed-licenses.toml', $templateFile, '-o', $codeLicensesFile.FullName) | Where-Object { $_ }
+    cargo @cargoArgs
     Get-Content $codeLicensesFile -Encoding utf8 | Add-Content -Path $outputFile
 } finally {
     Remove-Item $codeLicensesFile
 }
 
-Write-Host "Applying replacements"
+Write-Output "Applying replacements"
 $replacements = @{
     '&quot;' = '"'
     '&#x27;' = "'"
@@ -64,4 +64,4 @@ foreach ($find in $replacements.keys) {
 }
 $content | Set-Content $outputFile
 
-Write-Host "generate-licenses completed. See $outputFile"
+Write-Output "generate-licenses completed. See $outputFile"

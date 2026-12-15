@@ -6,8 +6,7 @@ use util::command::Command;
 
 use crate::{
     command_json::evaluate_json_command, devcontainer_api::DevContainerError,
-    devcontainer_json::MountDefinition,
-    devcontainer_manifest::command_to_shell_string,
+    devcontainer_json::MountDefinition, devcontainer_manifest::command_to_shell_string,
 };
 
 #[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]

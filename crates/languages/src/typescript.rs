@@ -664,7 +664,13 @@ pub struct TypeScriptVersions {
 
 impl language::DownloadVersionInfo for TypeScriptVersions {
     fn version_label(&self) -> Option<gpui::SharedString> {
-        Some(format!("typescript {}, server {}", self.typescript_version, self.server_version).into())
+        Some(
+            format!(
+                "typescript {}, server {}",
+                self.typescript_version, self.server_version
+            )
+            .into(),
+        )
     }
 }
 

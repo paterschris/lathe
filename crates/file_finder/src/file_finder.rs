@@ -1138,7 +1138,11 @@ impl FileFinderDelegate {
         let weak_workspace = workspace.weak_handle();
         let project = workspace.project().clone();
         cx.spawn(async move |cx| {
-            let history_items = join_all(history_items).await.into_iter().flatten().collect();
+            let history_items = join_all(history_items)
+                .await
+                .into_iter()
+                .flatten()
+                .collect();
             cx.update(|cx| {
                 Self::new_unsubscribed(
                     WeakEntity::new_invalid(),

@@ -4,7 +4,7 @@ const path = require("path");
 const { once } = require("events");
 
 const prettierContainerPath = process.argv[2];
-if (prettierContainerPath == null || prettierContainerPath.length == 0) {
+if (prettierContainerPath === undefined || prettierContainerPath.length === 0) {
   process.stderr.write(
     `Prettier path argument was not specified or empty.\nUsage: ${process.argv[0]} ${process.argv[1]} prettier/path\n`,
   );
@@ -69,9 +69,12 @@ async function* readStdin() {
   process.stdin.on("end", () => {
     streamEnded = true;
   });
-  process.stdin.on("data", (data) => {
+  const handleData = (data) => {
     buffer = Buffer.concat([buffer, data]);
-  });
+  };
+  process.stdin.on("data", handleData);
+  let headersLength = null;
+  let messageLength = null;
 
   async function handleStreamEnded(errorMessage) {
     sendResponse(makeError(errorMessage));
@@ -82,8 +85,6 @@ async function* readStdin() {
   }
 
   try {
-    let headersLength = null;
-    let messageLength = null;
     main_loop: while (true) {
       if (messageLength === null) {
         while (buffer.indexOf(`${headerSeparator}${headerSeparator}`) === -1) {
@@ -134,7 +135,7 @@ async function* readStdin() {
   } catch (e) {
     sendResponse(makeError(`Error reading stdin: ${e}`));
   } finally {
-    process.stdin.off("data", () => {});
+    process.stdin.off("data", handleData);
   }
 }
 

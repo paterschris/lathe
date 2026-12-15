@@ -218,7 +218,9 @@ async fn session(
     // Why connections end is still unexplained (most are resets with no close
     // frame, minutes apart), so each says how long it lasted and how busy it was.
     match outcome {
-        Outcome::Retry(error) => Outcome::Retry(error.context(stats.describe(tokio::time::Instant::now()))),
+        Outcome::Retry(error) => {
+            Outcome::Retry(error.context(stats.describe(tokio::time::Instant::now())))
+        }
         other => other,
     }
 }

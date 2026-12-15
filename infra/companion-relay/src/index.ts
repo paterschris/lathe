@@ -43,7 +43,7 @@ export class DesktopRelay extends DurableObject<Env> {
       (await this.wakeCore()).expireDevice(url.searchParams.get("device_id") ?? "");
       return new Response("ok");
     }
-    const desktopId = url.searchParams.get("desktop_id")!;
+    const desktopId = url.searchParams.get("desktop_id") ?? "";
     const relay = this.core(desktopId);
     // Writes are the scarce Durable Object resource on the Free plan (100,000
     // rows a day across the account), and every reconnect lands here.
@@ -52,7 +52,7 @@ export class DesktopRelay extends DurableObject<Env> {
     }
 
     const role = url.searchParams.get("role") as Role;
-    const id = role === "desktop" ? desktopId : url.searchParams.get("device_id")!;
+    const id = role === "desktop" ? desktopId : url.searchParams.get("device_id") ?? "";
     const [client, server] = Object.values(new WebSocketPair());
     if (role === "pairing" && !(await relay.pairingOpen())) {
       console.log(`companion relay: pairing connection from ${id} refused, pairing isn't open`);
@@ -88,7 +88,7 @@ export class DesktopRelay extends DurableObject<Env> {
   // it, so the desktop id comes back from storage.
   private async wakeCore(): Promise<Relay> {
     if (this.relay) return this.relay;
-    return this.core((await this.ctx.storage.get<string>("desktop_id"))!);
+    return this.core((await this.ctx.storage.get<string>("desktop_id")) ?? "");
   }
 }
 
@@ -100,7 +100,9 @@ export default {
     if (url.pathname === "/v1/revenuecat") {
       return handleWebhook(request, {
         env: { ...env, SUBSCRIPTIONS: env.SUBSCRIPTIONS as Kv },
-        waitUntil: (promise) => context.waitUntil(promise),
+        waitUntil: (promise) => {
+          context.waitUntil(promise);
+        },
         async expireOnDesktop(desktopId, deviceId) {
           const stub = env.DESKTOP_RELAY.get(env.DESKTOP_RELAY.idFromName(desktopId));
           const target = new URL(`https://relay${EXPIRE_PATH}`);

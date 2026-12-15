@@ -118,6 +118,11 @@ pub fn set_custom_data_dir(dir: &str) -> &'static PathBuf {
     })
 }
 
+/// Whether this launch was given its own data directory (`--user-data-dir`).
+pub fn has_custom_data_dir() -> bool {
+    CUSTOM_DATA_DIR.get().is_some()
+}
+
 /// The release-channel namespace applied to [`node_dir`], set only by
 /// [`set_node_dir_namespace`].
 static NODE_DIR_NAMESPACE: OnceLock<String> = OnceLock::new();

@@ -3415,9 +3415,7 @@ mod test {
     /// provisional, which during streaming is nearly always. Scrolling down
     /// onto the bottom has to re-engage on its own.
     #[gpui::test]
-    fn test_follow_tail_reengages_on_scroll_to_bottom_while_provisional(
-        cx: &mut TestAppContext,
-    ) {
+    fn test_follow_tail_reengages_on_scroll_to_bottom_while_provisional(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
         let state = ListState::new(10, crate::ListAlignment::Top, px(0.));
         let last_ready = Rc::new(Cell::new(true));

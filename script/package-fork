@@ -4,10 +4,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-# Determine architecture
-version_info=$(rustc --version --verbose)
-host_line=$(echo "$version_info" | grep host)
-target_triple=${host_line#*: }
+# Same default and override as script/build-fork.
+target_triple=${LATHE_TARGET:-$(rustc --version --verbose | sed -n 's/^host: //p')}
 
 channel=$(<crates/zed/RELEASE_CHANNEL)
 
@@ -25,7 +23,9 @@ esac
 bundle_dir="target/${target_triple}/release/bundle/osx"
 app_path="${bundle_dir}/${app_name}"
 
-if [ ! -d "$app_path" ]; then
+# The untargeted bundle has no architecture in its path, so with an explicit
+# target it could be the other architecture's app under the wrong name.
+if [ ! -d "$app_path" ] && [ -z "${LATHE_TARGET:-}" ]; then
     bundle_dir="target/release/bundle/osx"
     app_path="${bundle_dir}/${app_name}"
 fi

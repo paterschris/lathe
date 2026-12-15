@@ -15,29 +15,29 @@ function Install-Sccache {
             $installedVersion = & $sccachePath --version
         }
         catch {
-            Write-Host "Cached sccache binary is invalid; reinstalling"
+            Write-Output "Cached sccache binary is invalid; reinstalling"
             $installedVersion = $null
         }
     }
 
     if ($installedVersion -eq $expectedVersion) {
-        Write-Host "sccache already cached: $installedVersion"
+        Write-Output "sccache already cached: $installedVersion"
     }
     else {
         if ($installedVersion) {
-            Write-Host "Stopping cached $installedVersion server before upgrading..."
+            Write-Output "Stopping cached $installedVersion server before upgrading..."
             try {
                 & $sccachePath --stop-server *> $null
                 if ($LASTEXITCODE -ne 0) {
-                    Write-Host "No running sccache server to stop"
+                    Write-Output "No running sccache server to stop"
                 }
             }
             catch {
-                Write-Host "No running sccache server to stop"
+                Write-Output "No running sccache server to stop"
             }
         }
 
-        Write-Host "Installing sccache ${SCCACHE_VERSION} from GitHub releases..."
+        Write-Output "Installing sccache ${SCCACHE_VERSION} from GitHub releases..."
 
         $arch = if ([Environment]::Is64BitOperatingSystem) { "x86_64" } else { "i686" }
         $archive = "sccache-${SCCACHE_VERSION}-${arch}-pc-windows-msvc.zip"
@@ -55,7 +55,7 @@ function Install-Sccache {
             $extractedPath = Join-Path $tempDir $basename "sccache.exe"
             Move-Item -Path $extractedPath -Destination $sccachePath -Force
 
-            Write-Host "Installed sccache: $(& $sccachePath --version)"
+            Write-Output "Installed sccache: $(& $sccachePath --version)"
         }
         finally {
             Remove-Item -Recurse -Force $tempDir -ErrorAction SilentlyContinue
@@ -71,15 +71,15 @@ function Install-Sccache {
     # Verify sccache is available in PATH - fail fast if not
     $sccacheCmd = Get-Command sccache -ErrorAction SilentlyContinue
     if (-not $sccacheCmd) {
-        Write-Host "::error::sccache was installed but is not found in PATH"
-        Write-Host "PATH: $env:PATH"
-        Write-Host "Expected location: $absolutePath"
+        Write-Output "::error::sccache was installed but is not found in PATH"
+        Write-Output "PATH: $env:PATH"
+        Write-Output "Expected location: $absolutePath"
         if (Test-Path (Join-Path $absolutePath "sccache.exe")) {
-            Write-Host "sccache.exe exists at expected location but is not in PATH"
-            Write-Host "Directory contents:"
-            Get-ChildItem $absolutePath | ForEach-Object { Write-Host "  $_" }
+            Write-Output "sccache.exe exists at expected location but is not in PATH"
+            Write-Output "Directory contents:"
+            Get-ChildItem $absolutePath | ForEach-Object { Write-Output "  $_" }
         } else {
-            Write-Host "sccache.exe NOT found at expected location"
+            Write-Output "sccache.exe NOT found at expected location"
         }
         exit 1
     }
@@ -87,19 +87,19 @@ function Install-Sccache {
 
 function Configure-Sccache {
     if (-not $env:R2_ACCOUNT_ID) {
-        Write-Host "R2_ACCOUNT_ID not set, skipping sccache configuration"
+        Write-Output "R2_ACCOUNT_ID not set, skipping sccache configuration"
         return
     }
 
     # Verify sccache is available before configuring
     $sccacheCmd = Get-Command sccache -ErrorAction SilentlyContinue
     if (-not $sccacheCmd) {
-        Write-Host "::error::sccache not found in PATH, cannot configure RUSTC_WRAPPER"
-        Write-Host "PATH: $env:PATH"
+        Write-Output "::error::sccache not found in PATH, cannot configure RUSTC_WRAPPER"
+        Write-Output "PATH: $env:PATH"
         exit 1
     }
 
-    Write-Host "Configuring sccache with Cloudflare R2..."
+    Write-Output "Configuring sccache with Cloudflare R2..."
 
     $bucket = if ($env:SCCACHE_BUCKET) { $env:SCCACHE_BUCKET } else { "sccache-zed" }
     $keyPrefix = if ($env:SCCACHE_KEY_PREFIX) { $env:SCCACHE_KEY_PREFIX } else { "sccache/" }
@@ -133,35 +133,35 @@ function Configure-Sccache {
         ) | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
     }
 
-    Write-Host "✓ sccache configured with Cloudflare R2 (bucket: $bucket)"
+    Write-Output "✓ sccache configured with Cloudflare R2 (bucket: $bucket)"
 }
 
 function Show-Config {
-    Write-Host "=== sccache configuration ==="
-    Write-Host "sccache version: $(sccache --version)"
-    Write-Host "sccache path: $((Get-Command sccache).Source)"
-    Write-Host "RUSTC_WRAPPER: $($env:RUSTC_WRAPPER ?? '<not set>')"
-    Write-Host "SCCACHE_BUCKET: $($env:SCCACHE_BUCKET ?? '<not set>')"
-    Write-Host "SCCACHE_ENDPOINT: $($env:SCCACHE_ENDPOINT ?? '<not set>')"
-    Write-Host "SCCACHE_REGION: $($env:SCCACHE_REGION ?? '<not set>')"
-    Write-Host "SCCACHE_S3_KEY_PREFIX: $($env:SCCACHE_S3_KEY_PREFIX ?? '<not set>')"
-    Write-Host "SCCACHE_BASEDIRS: $($env:SCCACHE_BASEDIRS ?? '<not set>')"
+    Write-Output "=== sccache configuration ==="
+    Write-Output "sccache version: $(sccache --version)"
+    Write-Output "sccache path: $((Get-Command sccache).Source)"
+    Write-Output "RUSTC_WRAPPER: $($env:RUSTC_WRAPPER ?? '<not set>')"
+    Write-Output "SCCACHE_BUCKET: $($env:SCCACHE_BUCKET ?? '<not set>')"
+    Write-Output "SCCACHE_ENDPOINT: $($env:SCCACHE_ENDPOINT ?? '<not set>')"
+    Write-Output "SCCACHE_REGION: $($env:SCCACHE_REGION ?? '<not set>')"
+    Write-Output "SCCACHE_S3_KEY_PREFIX: $($env:SCCACHE_S3_KEY_PREFIX ?? '<not set>')"
+    Write-Output "SCCACHE_BASEDIRS: $($env:SCCACHE_BASEDIRS ?? '<not set>')"
 
     if ($env:AWS_ACCESS_KEY_ID) {
-        Write-Host "AWS_ACCESS_KEY_ID: <set>"
+        Write-Output "AWS_ACCESS_KEY_ID: <set>"
     }
     else {
-        Write-Host "AWS_ACCESS_KEY_ID: <not set>"
+        Write-Output "AWS_ACCESS_KEY_ID: <not set>"
     }
 
     if ($env:AWS_SECRET_ACCESS_KEY) {
-        Write-Host "AWS_SECRET_ACCESS_KEY: <set>"
+        Write-Output "AWS_SECRET_ACCESS_KEY: <set>"
     }
     else {
-        Write-Host "AWS_SECRET_ACCESS_KEY: <not set>"
+        Write-Output "AWS_SECRET_ACCESS_KEY: <not set>"
     }
 
-    Write-Host "=== sccache stats ==="
+    Write-Output "=== sccache stats ==="
     sccache --show-stats
 }
 

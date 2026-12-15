@@ -82,6 +82,7 @@ fn exported_event(upstream_name: &str) -> Option<(&'static str, &'static [&'stat
         "AI Account Switched" => ("desktop_ai_account_switched", &["agent"]),
         "Companion Pairing Started" => ("desktop_companion_pairing_started", &[]),
         "Companion Pairing Completed" => ("desktop_companion_pairing_completed", &["accepted"]),
+        "Lathe Feature Used" => ("desktop_feature_used", &["feature"]),
         _ => return None,
     })
 }
@@ -216,6 +217,20 @@ fn batch(body: &EventRequestBody) -> Option<Value> {
             });
             if let Value::Object(properties) = &mut properties {
                 exported_properties(allowed_properties, &event.event_properties, properties);
+                if name == "desktop_app_opened" {
+                    // Separates new people from installs that lost their data directory and
+                    // minted a fresh installation ID, which otherwise look identical.
+                    let open_kind = match event.event_type.as_str() {
+                        "App First Opened" => "first_launch",
+                        "App First Opened For Release Channel" => "first_launch_for_channel",
+                        _ => "returning",
+                    };
+                    properties.insert("open_kind".into(), open_kind.into());
+                    properties.insert(
+                        "custom_data_dir".into(),
+                        paths::has_custom_data_dir().into(),
+                    );
+                }
             }
             Some(json!({ "event": name, "properties": properties }))
         })
@@ -413,5 +428,39 @@ mod tests {
             "App First Opened For Release Channel",
         ]));
         assert_eq!(events.len(), 1);
+    }
+
+    #[test]
+    fn app_opened_reports_how_new_the_install_is() {
+        let open_kind = |name| {
+            exported(&named(&[name]))[0]["properties"]["open_kind"]
+                .as_str()
+                .map(str::to_string)
+        };
+        assert_eq!(
+            open_kind("App First Opened").as_deref(),
+            Some("first_launch")
+        );
+        assert_eq!(
+            open_kind("App First Opened For Release Channel").as_deref(),
+            Some("first_launch_for_channel")
+        );
+        assert_eq!(open_kind("App Opened").as_deref(), Some("returning"));
+
+        let opened = &exported(&named(&["App Opened"]))[0]["properties"];
+        assert_eq!(opened["custom_data_dir"], false);
+        let message = &exported(&named(&["Agent Message Sent"]))[0]["properties"];
+        assert!(message.get("open_kind").is_none());
+    }
+
+    #[test]
+    fn exports_lathe_feature_use_with_its_label_only() {
+        let events = exported(&body(vec![(
+            "Lathe Feature Used",
+            json!({ "feature": telemetry::LatheFeature::GitGraph.label(), "path": "/private/repo" }),
+        )]));
+        assert_eq!(events[0]["event"], "desktop_feature_used");
+        assert_eq!(events[0]["properties"]["feature"], "git_graph");
+        assert!(events[0]["properties"].get("path").is_none());
     }
 }

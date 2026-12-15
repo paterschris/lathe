@@ -319,8 +319,7 @@ impl QuickActionBar {
         // is guarded and runs at most once.
         repl::ReplStore::global(cx).update(cx, |store, cx| store.ensure_kernelspecs(cx));
 
-        let menu_handle: PopoverMenuHandle<KernelPicker> =
-            PopoverMenuHandle::default();
+        let menu_handle: PopoverMenuHandle<KernelPicker> = PopoverMenuHandle::default();
         KernelSelector::new(
             {
                 std::rc::Rc::new(move |kernelspec, window, cx| {

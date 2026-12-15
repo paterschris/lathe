@@ -467,7 +467,12 @@ mod tests {
             let output = std::process::Command::new("git")
                 .arg("-C")
                 .arg(dir.path())
-                .args(["-c", "user.email=test@example.invalid", "-c", "user.name=test"])
+                .args([
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "user.name=test",
+                ])
                 .args(["-c", "commit.gpgsign=false"])
                 .args(arguments)
                 .output()
@@ -494,12 +499,18 @@ mod tests {
         assert!(git(&["checkout", "-q", "main"]));
         std::fs::write(dir.path().join("file.txt"), "main\n").unwrap();
         assert!(git(&["commit", "-qam", "main"]));
-        assert!(!git(&["merge", "-q", "feature"]), "the merge should conflict");
+        assert!(
+            !git(&["merge", "-q", "feature"]),
+            "the merge should conflict"
+        );
 
         let root = resolve_repository(&directory)
             .unwrap()
             .expect("a conflicted merge has something to resolve");
-        assert_path_eq!(root.canonicalize().unwrap(), dir.path().canonicalize().unwrap());
+        assert_path_eq!(
+            root.canonicalize().unwrap(),
+            dir.path().canonicalize().unwrap()
+        );
 
         // Resolved but not yet continued: the tab is still needed for Continue.
         assert!(git(&["add", "file.txt"]));
@@ -533,7 +544,12 @@ mod tests {
         assert_path_eq!(merged, arguments[3]);
 
         // Git passes a BASE path even when there's no common ancestor.
-        let no_base = [path("remote"), path("local"), path("missing"), path("merged")];
+        let no_base = [
+            path("remote"),
+            path("local"),
+            path("missing"),
+            path("merged"),
+        ];
         let CliRequest::Merge { base, .. } =
             merge_request(&no_base, false, cli::OpenBehavior::Default, None).unwrap()
         else {

@@ -141,11 +141,7 @@ impl Render for BinaryDownloadModal {
             format!("Lathe wants to download and run {count} items").into()
         };
 
-        let approved_count = self
-            .items
-            .iter()
-            .filter(|(_, approved)| *approved)
-            .count();
+        let approved_count = self.items.iter().filter(|(_, approved)| *approved).count();
 
         let rows = self
             .items
@@ -174,7 +170,11 @@ impl Render for BinaryDownloadModal {
                                     })),
                             )
                             .child(Label::new(name))
-                            .child(Label::new(detail).color(Color::Muted).size(LabelSize::Small)),
+                            .child(
+                                Label::new(detail)
+                                    .color(Color::Muted)
+                                    .size(LabelSize::Small),
+                            ),
                     )
                     .when(!request.url.is_empty(), |this| {
                         this.child(
@@ -191,9 +191,11 @@ impl Render for BinaryDownloadModal {
                                 .gap_1()
                                 .child(Icon::new(IconName::Warning).color(Color::Warning))
                                 .child(
-                                    Label::new("No checksum published; integrity cannot be verified")
-                                        .color(Color::Warning)
-                                        .size(LabelSize::XSmall),
+                                    Label::new(
+                                        "No checksum published; integrity cannot be verified",
+                                    )
+                                    .color(Color::Warning)
+                                    .size(LabelSize::XSmall),
                                 ),
                         )
                     })

@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 function upload_to_blob_store_with_acl
 {
     bucket_name="$1"

@@ -156,9 +156,7 @@ mod tests {
 
     type Seen = Arc<Mutex<Vec<(LatheBufferEvent, Option<String>, bool)>>>;
 
-    async fn open(
-        cx: &mut TestAppContext,
-    ) -> (Entity<Workspace>, Seen, &mut VisualTestContext) {
+    async fn open(cx: &mut TestAppContext) -> (Entity<Workspace>, Seen, &mut VisualTestContext) {
         let seen = Seen::default();
         let app_state = cx.update(|cx| {
             let app_state = AppState::test(cx);

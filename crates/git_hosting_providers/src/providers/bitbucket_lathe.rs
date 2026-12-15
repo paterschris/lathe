@@ -678,7 +678,10 @@ impl BitbucketPullRequest {
                     .as_deref()
                     .is_some_and(|role| role.eq_ignore_ascii_case("REVIEWER"));
                 let is_viewer = viewer_uuid.is_some()
-                    && participant.user.as_ref().and_then(|user| user.uuid.as_deref())
+                    && participant
+                        .user
+                        .as_ref()
+                        .and_then(|user| user.uuid.as_deref())
                         == viewer_uuid;
                 is_reviewer || (is_viewer && participant_verdict(participant).is_some())
             })
@@ -869,9 +872,9 @@ impl BitbucketComment {
         // unchanged line has both.
         let (line, side) = match self.inline.as_ref() {
             Some(BitbucketInline { to: Some(to), .. }) => (Some(*to), Some(DiffCommentSide::Right)),
-            Some(BitbucketInline { from: Some(from), .. }) => {
-                (Some(*from), Some(DiffCommentSide::Left))
-            }
+            Some(BitbucketInline {
+                from: Some(from), ..
+            }) => (Some(*from), Some(DiffCommentSide::Left)),
             _ => (None, None),
         };
         let created_at: SharedString = self.created_on.clone().unwrap_or_default().into();

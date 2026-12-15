@@ -422,7 +422,7 @@ describe("push", () => {
     const { desktopSocket } = await pushReady();
     fetcher.mockImplementation(async () => Response.json({ data: [{ status: "ok" }] }));
     await say(desktopSocket, { type: "push", kind: "terminal_input", terminal_id: "term1" });
-    const [, init] = fetcher.mock.calls.at(-1)!;
+    const [, init] = fetcher.mock.lastCall ?? [];
     const [sent] = JSON.parse(init.body);
     expect(sent.body).toBe("A terminal is waiting for input");
     expect(sent.data).toEqual({ desktop_id: desktop.id, kind: "terminal_input", terminal_id: "term1" });
@@ -435,19 +435,19 @@ describe("push", () => {
     const { desktopSocket } = await pushReady();
     fetcher.mockImplementation(async () => Response.json({ data: [{ status: "ok" }] }));
     await say(desktopSocket, { type: "push", kind: "finished", thread_id: "t1", title: "  Fix the login redirect  " });
-    let [sent] = JSON.parse(fetcher.mock.calls.at(-1)![1].body);
+    let [sent] = JSON.parse(fetcher.mock.lastCall?.[1].body);
     expect(sent.title).toBe("Fix the login redirect");
     expect(sent.body).toBe("Finished");
     expect(sent.data).toEqual({ desktop_id: desktop.id, kind: "finished", thread_id: "t1" });
 
     await say(desktopSocket, { type: "push", kind: "terminal_input", terminal_id: "term1", title: "x".repeat(300) });
-    [sent] = JSON.parse(fetcher.mock.calls.at(-1)![1].body);
+    [sent] = JSON.parse(fetcher.mock.lastCall?.[1].body);
     expect(sent.title).toHaveLength(100);
     expect(sent.body).toBe("Waiting for input");
 
     // No title (or an older Lathe): the generic text, with no title.
     await say(desktopSocket, { type: "push", kind: "finished", thread_id: "t1", title: "   " });
-    [sent] = JSON.parse(fetcher.mock.calls.at(-1)![1].body);
+    [sent] = JSON.parse(fetcher.mock.lastCall?.[1].body);
     expect(sent.title).toBeUndefined();
     expect(sent.body).toBe("An agent finished");
   });
@@ -560,7 +560,8 @@ describe("subscription gate", () => {
       expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer sk_test");
       const deviceId = decodeURIComponent(url.slice(REVENUECAT.length));
       revenueCatCalls.push(deviceId);
-      const state = subscriptions.has(deviceId) ? subscriptions.get(deviceId)! : "none";
+      const stored = subscriptions.get(deviceId);
+      const state = stored === undefined ? "none" : stored;
       if (state === "down") throw new TypeError("network error");
       if (state === "error") return new Response("unavailable", { status: 503 });
       const entitlements = state === "none" ? {} : { lathe_companion_pro: { expires_date: state } };
@@ -626,7 +627,7 @@ describe("subscription gate", () => {
     await say(desktopSocket, { type: "push", kind: "finished", thread_id: "t1" });
     const pushCall = fetcher.mock.calls.find(([url]) => !String(url).startsWith(REVENUECAT));
     expect(pushCall).toBeDefined();
-    expect(JSON.parse(pushCall![1].body).map((message: { to: string }) => message.to)).toEqual([`ExponentPushToken[${good.id}]`]);
+    expect(JSON.parse(pushCall?.[1].body).map((message: { to: string }) => message.to)).toEqual([`ExponentPushToken[${good.id}]`]);
   });
 
   it("treats a missing expiry as lifetime access", async () => {

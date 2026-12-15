@@ -119,7 +119,11 @@ export type Schedule = (ms: number, run: () => void) => { cancel(): void };
 
 const realSchedule: Schedule = (ms, run) => {
   const timer = setTimeout(run, ms);
-  return { cancel: () => clearTimeout(timer) };
+  return {
+    cancel: () => {
+      clearTimeout(timer);
+    },
+  };
 };
 
 /** How a socket closed, as the runtime reports it. Only logged. */
@@ -205,7 +209,7 @@ export class Relay {
   // connect without a subscription does.
   expireDevice(deviceId: string): void {
     for (const phone of this.state.getWebSockets("phone")) {
-      if (this.attachment(phone)?.id === deviceId) phone.close(CLOSE_SUBSCRIPTION_REQUIRED, "subscription required");
+      if (this.attachment(phone).id === deviceId) phone.close(CLOSE_SUBSCRIPTION_REQUIRED, "subscription required");
     }
   }
 
@@ -233,17 +237,18 @@ export class Relay {
       socket.close(1008, "rate limited");
       return;
     }
-    let message: Message;
+    let parsed: unknown;
     try {
-      message = JSON.parse(raw);
+      parsed = JSON.parse(raw);
     } catch {
       socket.close(1007, "invalid json");
       return;
     }
-    if (typeof message !== "object" || message === null) {
+    if (typeof parsed !== "object" || parsed === null) {
       socket.close(1007, "invalid message");
       return;
     }
+    const message = parsed as Message;
     const attachment = socket.deserializeAttachment() as Attachment;
     if (attachment.role === "pairing") return this.pairingMessage(socket, attachment, message);
     if (!attachment.authed) return this.authenticate(socket, attachment, message);
@@ -271,9 +276,14 @@ export class Relay {
     );
     if (this.desktopOnline(socket)) return;
     this.desktopLeftAt = this.now();
-    if (!grace) return this.graceOver();
+    if (!grace) {
+      this.graceOver();
+      return;
+    }
     this.grace?.cancel();
-    this.grace = this.schedule(DESKTOP_GRACE_MS, () => this.graceOver());
+    this.grace = this.schedule(DESKTOP_GRACE_MS, () => {
+      this.graceOver();
+    });
   }
 
   // The desktop didn't come back in time: phones learn it's offline, and the
@@ -302,7 +312,7 @@ export class Relay {
         if (this.isLive(socket)) continue;
         const pinged = this.state.getWebSocketAutoResponseTimestamp(socket)?.getTime() ?? null;
         console.log(
-          `companion relay: closing a silent ${role} socket (${this.attachment(socket)?.id}), connected at ${this.attachment(socket)?.connectedAt}, last ping ${pinged}, now ${this.now()}`,
+          `companion relay: closing a silent ${role} socket (${this.attachment(socket).id}), connected at ${this.attachment(socket).connectedAt}, last ping ${pinged}, now ${this.now()}`,
         );
         try {
           socket.close(1001, "connection timed out");
@@ -333,7 +343,7 @@ export class Relay {
 
   private isLive(socket: Socket): boolean {
     const pinged = this.state.getWebSocketAutoResponseTimestamp(socket)?.getTime() ?? 0;
-    const lastHeard = Math.max(pinged, this.attachment(socket)?.connectedAt ?? 0);
+    const lastHeard = Math.max(pinged, this.attachment(socket).connectedAt);
     return this.now() - lastHeard < STALE_SOCKET_MS;
   }
 
@@ -403,13 +413,20 @@ export class Relay {
     switch (message.type) {
       case "frame": {
         const frame = this.frame(message);
-        if (!frame) return this.reject(socket, "invalid_frame");
+        if (!frame) {
+          this.reject(socket, "invalid_frame");
+          return;
+        }
         const deviceId = text(message, "device_id", 64);
-        if (!deviceId) return this.reject(socket, "invalid_frame");
+        if (!deviceId) {
+          this.reject(socket, "invalid_frame");
+          return;
+        }
         const phones = this.authedSockets("phone").filter((phone) => this.attachment(phone).id === deviceId);
         const pairings = this.state.getWebSockets("pairing").filter((pairing) => this.attachment(pairing).id === deviceId);
         if (phones.length === 0 && pairings.length === 0) {
-          return this.reject(socket, "recipient_offline", { device_id: deviceId });
+          this.reject(socket, "recipient_offline", { device_id: deviceId });
+          return;
         }
         for (const target of [...phones, ...pairings]) send(target, frame);
         // A frame to a pairing socket is the desktop's answer, which ends it.
@@ -433,11 +450,13 @@ export class Relay {
         const signPk = text(message, "sign_pk", 128);
         const name = text(message, "name", 100) ?? "Phone";
         if (!deviceId || !DEVICE_ID_PATTERN.test(deviceId) || !signPk || base64ToBytes(signPk).length !== 32) {
-          return this.reject(socket, "invalid_device");
+          this.reject(socket, "invalid_device");
+          return;
         }
         const devices = await storage.list<DeviceRecord>({ prefix: "device:" });
         if (!devices.has(`device:${deviceId}`) && devices.size >= MAX_DEVICES) {
-          return this.reject(socket, "too_many_devices");
+          this.reject(socket, "too_many_devices");
+          return;
         }
         await storage.put(`device:${deviceId}`, { device_id: deviceId, sign_pk: signPk, name });
         await this.index.add(deviceId, this.desktopId);
@@ -445,7 +464,10 @@ export class Relay {
       }
       case "revoke_device": {
         const deviceId = text(message, "device_id", 64);
-        if (!deviceId) return this.reject(socket, "invalid_device");
+        if (!deviceId) {
+          this.reject(socket, "invalid_device");
+          return;
+        }
         await storage.delete(`device:${deviceId}`);
         await this.index.remove(deviceId, this.desktopId);
         for (const phone of this.state.getWebSockets("phone")) {
@@ -469,7 +491,8 @@ export class Relay {
       case "push":
         return this.push(socket, message);
       default:
-        return this.reject(socket, "unknown_type");
+        this.reject(socket, "unknown_type");
+        return;
     }
   }
 
@@ -477,7 +500,10 @@ export class Relay {
     switch (message.type) {
       case "frame": {
         const frame = this.frame(message);
-        if (!frame) return this.reject(socket, "invalid_frame");
+        if (!frame) {
+          this.reject(socket, "invalid_frame");
+          return;
+        }
         if (this.toDesktop({ ...frame, device_id: attachment.id })) return;
         if (this.grace && this.hold(socket, frame)) return;
         this.reject(socket, "desktop_offline");
@@ -485,10 +511,14 @@ export class Relay {
       }
       case "register_push": {
         const token = text(message, "expo_push_token", 200);
-        if (!token || !/^Expo(nent)?PushToken\[[^\]]+\]$/.test(token)) return this.reject(socket, "invalid_push_token");
+        if (!token || !/^Expo(nent)?PushToken\[[^\]]+\]$/.test(token)) {
+          this.reject(socket, "invalid_push_token");
+          return;
+        }
         const kinds = message.kinds;
         if (kinds !== undefined && (!Array.isArray(kinds) || kinds.some((kind) => typeof kind !== "string" || !(kind in PUSH_TEXT)))) {
-          return this.reject(socket, "invalid_push_kinds");
+          this.reject(socket, "invalid_push_kinds");
+          return;
         }
         const key = `device:${attachment.id}`;
         const device = await this.state.storage.get<DeviceRecord>(key);
@@ -501,7 +531,8 @@ export class Relay {
         return;
       }
       default:
-        return this.reject(socket, "unknown_type");
+        this.reject(socket, "unknown_type");
+        return;
     }
   }
 
@@ -531,16 +562,25 @@ export class Relay {
 
   private async push(socket: Socket, message: Message): Promise<void> {
     const kind = text(message, "kind", 64);
-    if (!kind || !(kind in PUSH_TEXT)) return this.reject(socket, "invalid_push_kind");
+    if (!kind || !(kind in PUSH_TEXT)) {
+      this.reject(socket, "invalid_push_kind");
+      return;
+    }
     const hour = Math.floor(this.now() / 3_600_000);
     const window = (await this.state.storage.get<{ hour: number; count: number }>("push_window")) ?? { hour, count: 0 };
     const count = window.hour === hour ? window.count : 0;
-    if (count >= PUSHES_PER_HOUR) return this.reject(socket, "push_rate_limited");
+    if (count >= PUSHES_PER_HOUR) {
+      this.reject(socket, "push_rate_limited");
+      return;
+    }
     await this.state.storage.put("push_window", { hour, count: count + 1 });
 
     const isTerminal = TERMINAL_KINDS.has(kind);
     const target = isTerminal ? text(message, "terminal_id", 128) : text(message, "thread_id", 128);
-    if (!target) return this.reject(socket, isTerminal ? "invalid_push_terminal" : "invalid_push_thread");
+    if (!target) {
+      this.reject(socket, isTerminal ? "invalid_push_terminal" : "invalid_push_thread");
+      return;
+    }
     const to = text(message, "device_id", 64);
     // The thread's or terminal's title, which Lathe chose to show on the lock screen.
     const title = typeof message.title === "string" ? message.title.trim().slice(0, MAX_PUSH_TITLE) : "";
@@ -554,7 +594,7 @@ export class Relay {
     // device: a throw here used to drop the whole push.
     const allowed = await Promise.all(
       candidates.map((device) =>
-        this.entitlements.allows(device.device_id).catch((error) => {
+        this.entitlements.allows(device.device_id).catch((error: unknown) => {
           console.error(`companion relay: subscription check for ${device.device_id} failed`, error);
           return false;
         }),
@@ -576,13 +616,16 @@ export class Relay {
         data: { desktop_id: this.desktopId, kind, ...(isTerminal ? { terminal_id: target } : { thread_id: target }) },
       }))),
     });
-    if (!response.ok) return this.reject(socket, "push_failed", { status: response.status });
+    if (!response.ok) {
+      this.reject(socket, "push_failed", { status: response.status });
+      return;
+    }
 
     // Tickets come back in request order. A token Expo no longer recognizes
     // belongs to an uninstalled app, so it is dropped rather than retried.
     const tickets = ((await response.json()) as { data?: { status?: string; details?: { error?: string } }[] }).data ?? [];
     for (const [index, ticket] of tickets.entries()) {
-      const device = devices[index];
+      const device = devices.at(index);
       if (device && ticket.status === "error" && ticket.details?.error === "DeviceNotRegistered") {
         const updated: DeviceRecord = { ...device };
         delete updated.push_token;
@@ -615,7 +658,7 @@ export class Relay {
   }
 
   private authedSockets(role: Role): Socket[] {
-    return this.state.getWebSockets(role).filter((socket) => this.attachment(socket)?.authed);
+    return this.state.getWebSockets(role).filter((socket) => this.attachment(socket).authed);
   }
 
   // The newest open desktop socket. Older ones linger in the runtime's list
@@ -624,7 +667,7 @@ export class Relay {
   private desktopSocket(excluding?: Socket): Socket | undefined {
     return this.authedSockets("desktop")
       .filter((socket) => socket !== excluding && isOpen(socket))
-      .sort((left, right) => (this.attachment(right).connectedAt ?? 0) - (this.attachment(left).connectedAt ?? 0))[0];
+      .sort((left, right) => this.attachment(right).connectedAt - this.attachment(left).connectedAt)[0];
   }
 
   private desktopOnline(excluding?: Socket): boolean {

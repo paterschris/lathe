@@ -46,9 +46,8 @@ async fn build_workspace<'a>(
 ) -> TestWorkspace<'a> {
     let (multi_workspace, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
-    let workspace = multi_workspace.read_with(cx, |multi_workspace, _| {
-        multi_workspace.workspace().clone()
-    });
+    let workspace =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
     let action_count = Arc::new(AtomicUsize::new(0));
     let editor = cx.new_window_entity(|window, cx| Editor::single_line(window, cx));
     workspace.update_in(cx, |workspace, window, cx| {
@@ -92,10 +91,7 @@ fn set_query(
     picker.update_in(cx, |picker, window, cx| picker.set_query(query, window, cx));
 }
 
-fn rows(
-    picker: &Entity<Picker<SearchEverywhereDelegate>>,
-    cx: &mut VisualTestContext,
-) -> Vec<Row> {
+fn rows(picker: &Entity<Picker<SearchEverywhereDelegate>>, cx: &mut VisualTestContext) -> Vec<Row> {
     picker.read_with(cx, |picker, _| picker.delegate.rows().to_vec())
 }
 
@@ -136,7 +132,10 @@ async fn start_symbol_server(
     project: &Entity<Project>,
     cx: &mut TestAppContext,
 ) -> (
-    (Entity<language::Buffer>, project::lsp_store::OpenLspBufferHandle),
+    (
+        Entity<language::Buffer>,
+        project::lsp_store::OpenLspBufferHandle,
+    ),
     mpsc::UnboundedReceiver<SymbolRequest>,
 ) {
     let language_registry = project.read_with(cx, |project, _| project.languages().clone());
@@ -448,7 +447,10 @@ async fn test_symbols_arrive_after_files_and_actions(cx: &mut TestAppContext) {
     assert_ne!(opened, editor);
     opened.update_in(cx, |editor, window, cx| {
         let snapshot = editor.snapshot(window, cx);
-        let cursor = editor.selections.newest::<language::Point>(&snapshot).head();
+        let cursor = editor
+            .selections
+            .newest::<language::Point>(&snapshot)
+            .head();
         assert_eq!(cursor.row, 1, "cursor should be on the symbol's line");
     });
 }
