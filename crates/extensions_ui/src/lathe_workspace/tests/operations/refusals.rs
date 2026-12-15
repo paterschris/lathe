@@ -20,6 +20,16 @@ async fn test_symlinks_hide_nothing(cx: &mut TestAppContext) {
 
     // A symlink and its target aren't one file to move onto.
     expect_refused(rename("alias.rs", "a.rs", false), "already exists", cx).await;
+    expect_refused(rename("alias.rs", "a.rs", true), "is what", cx).await;
+    // Nor is a link to a link to it.
+    fs.insert_symlink("/root/link2", PathBuf::from("/root/a.rs"))
+        .await;
+    fs.insert_symlink("/root/link1", PathBuf::from("link2"))
+        .await;
+    cx.run_until_parked();
+    expect_refused(rename("link1", "link2", true), "is what", cx).await;
+    expect_refused(rename("link1", "a.rs", true), "is what", cx).await;
+    assert!(fs.trashed_paths().is_empty());
     assert!(!fs.is_symlink(Path::new("/root/a.rs")).await.unwrap());
     assert_eq!(
         read("a.rs", cx).await.unwrap().text,
@@ -137,6 +147,17 @@ async fn test_unscanned_paths_hide_behind_nothing(cx: &mut TestAppContext) {
         cx,
     )
     .await;
+    // Nor copied out through a symlink to a file in it.
+    fs.insert_symlink("/root/head-link", PathBuf::from("/root/.git/HEAD"))
+        .await;
+    cx.run_until_parked();
+    expect_refused(
+        copy("/root/head-link", "/root/copied.txt", false),
+        scanned,
+        cx,
+    )
+    .await;
+    assert!(!exists(fs.as_ref(), "/root/copied.txt").await);
     expect_refused(
         rename("/root/a.rs", "/root/gitlink/hooks/pre-commit", false),
         scanned,
@@ -179,7 +200,7 @@ async fn test_several_folders(cx: &mut TestAppContext) {
     let (fs, project, _workspace) = setup(cx).await;
     fs.insert_tree(
         "/two",
-        json!({ "sub": { "d.rs": "fn d() {}" }, "only": {}, "a.rs": {} }),
+        json!({ "sub": { "d.rs": "fn d() {}" }, "only": {}, "a.rs": {}, ".env": "X=1" }),
     )
     .await;
     project
@@ -210,6 +231,41 @@ async fn test_several_folders(cx: &mut TestAppContext) {
     run(copy("sub/d.rs", "sub/e.rs", false), cx)
         .await
         .unwrap_err();
+    // Something that's in both folders is refused too, rather than changed
+    // in whichever comes first.
+    let both = "is in more than one folder open in the window";
+    expect_refused(delete("sub", false), both, cx).await;
+    expect_refused(rename("sub", "renamed", false), both, cx).await;
+    // A private path is refused as private whether it's in both folders,
+    // one, or neither, so the answer says nothing about which.
+    expect_refused(delete(".env", false), "is private", cx).await;
+    expect_refused(delete("sub/.env", false), "is private", cx).await;
+    expect_refused(delete("nowhere/.env", false), "is private", cx).await;
+    let edit = super::super::super::edit::apply_edit(
+        vec![extension_host::wasm_host::lathe::LatheFileEdit {
+            path: "a.rs".into(),
+            version: None,
+            edits: vec![(0..0, "x".into())],
+        }],
+        true,
+        None,
+        &mut cx.to_async(),
+    );
+    let error = edit.await.expect_err("editing a path in both folders");
+    assert!(format!("{error:#}").contains(both), "{error:#}");
+    assert!(exists(fs.as_ref(), "/root/sub/c.rs").await);
+    assert_eq!(
+        read("/root/a.rs", cx).await.unwrap().text,
+        "fn a() {}\n// TODO: a\n"
+    );
+    // Moves stay within one folder.
+    expect_refused(
+        rename("/root/b.rs", "/two/b.rs", false),
+        "in different open folders",
+        cx,
+    )
+    .await;
+    assert!(exists(fs.as_ref(), "/root/b.rs").await);
     run(copy("/two/sub/d.rs", "/two/sub/e.rs", false), cx)
         .await
         .unwrap();

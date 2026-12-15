@@ -10,7 +10,7 @@ use util::paths::PathStyle;
 use util::rel_path::RelPath;
 
 use super::super::paths::{
-    RealFileError, ResolvedFile, check_on_disk, is_private, local_projects, resolve,
+    Ambiguous, RealFileError, ResolvedFile, check_on_disk, is_private, local_projects, resolve,
 };
 
 /// What is at a path something is about to be created at.
@@ -31,7 +31,7 @@ pub(super) async fn resolve_writable(
     window: Option<AnyWindowHandle>,
     cx: &mut AsyncApp,
 ) -> Result<ResolvedFile> {
-    let file = cx.update(|cx| resolve(path, window, cx))?;
+    let file = cx.update(|cx| resolve(path, Ambiguous::Refuse, window, cx))?;
     let fs = fs_of(&file.project, cx);
     let real_folder = fs.canonicalize(&file.folder).await?;
     let real_relative = real_path_for(&fs, &file.abs_path)
@@ -53,6 +53,34 @@ pub(super) async fn resolve_writable(
         );
     }
     Ok(file)
+}
+
+/// Refuses `real_path`, where `file` really leads once every symlink is
+/// followed, if Lathe doesn't scan it: a symlink to a file in `.git` mustn't
+/// be a way to copy it.
+pub(super) async fn check_real_not_excluded(
+    fs: &Arc<dyn Fs>,
+    file: &ResolvedFile,
+    real_path: &Path,
+    cx: &mut AsyncApp,
+) -> Result<()> {
+    let real_folder = fs.canonicalize(&file.folder).await?;
+    let relative = real_path
+        .strip_prefix(&real_folder)
+        .ok()
+        .and_then(|relative| RelPath::new(relative, PathStyle::local()).ok());
+    let excluded = cx.update(|cx| {
+        relative.map_or(true, |relative| {
+            is_excluded(file.worktree.read(cx), &relative)
+        })
+    });
+    if excluded {
+        bail!(
+            "{} isn't scanned by Lathe (see the `file_scan_exclusions` setting)",
+            file.location.abs_path
+        );
+    }
+    Ok(())
 }
 
 /// Whether Lathe doesn't scan `path` (the `file_scan_exclusions` setting).
@@ -278,12 +306,19 @@ pub(super) async fn check_removable(
     Ok(is_folder)
 }
 
+/// The most entries [`check_folder_contents`] looks at. Each is read from
+/// disk, so a folder like `node_modules` could keep the extension waiting
+/// for minutes.
+pub(in super::super) const MAX_CHECKED_ENTRIES: usize = if cfg!(test) { 100 } else { 50_000 };
+
 /// Refuses a folder holding a private file at any depth: moving one could
 /// make it not private, and deleting one isn't the extension's call. Also
 /// refuses moving a folder when that changes whether Lathe scans something
 /// in it, which would let the extension reach it after, and deleting one
 /// for good when it holds a folder Lathe doesn't scan, such as a nested
-/// repository's `.git`. Symlinks inside aren't followed.
+/// repository's `.git`. Symlinks inside aren't followed. A folder holding
+/// more than [`MAX_CHECKED_ENTRIES`] is refused, since it can't be checked
+/// in reasonable time.
 pub(super) async fn check_folder_contents(
     fs: &Arc<dyn Fs>,
     file: &ResolvedFile,
@@ -298,11 +333,20 @@ pub(super) async fn check_folder_contents(
     };
     let mut folders: Vec<(PathBuf, PathBuf)> =
         vec![(real_path.to_path_buf(), real_relative.to_path_buf())];
+    let mut checked = 0;
     while let Some((folder, relative)) = folders.pop() {
         let mut children = fs.read_dir(&folder).await?;
         let mut names = Vec::new();
         while let Some(child) = children.next().await {
             let child = child?;
+            checked += 1;
+            if checked > MAX_CHECKED_ENTRIES {
+                bail!(
+                    "{} holds more than {MAX_CHECKED_ENTRIES} files and folders, too many to \
+                     check before moving or deleting it",
+                    file.location.abs_path
+                );
+            }
             let Some(name) = child.file_name() else {
                 continue;
             };

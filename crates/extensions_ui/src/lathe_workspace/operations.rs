@@ -1,24 +1,27 @@
 mod checks;
+mod same_file;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
 use extension_host::wasm_host::lathe::{LatheFileLocation, LatheFileOperation};
-use fs::{CopyOptions, CreateOptions, Fs, RemoveOptions};
+use fs::{CopyOptions, CreateOptions, Fs, RemoveOptions, RenameOptions};
 use gpui::{AnyWindowHandle, AsyncApp, Task};
 use postage::prelude::Stream as _;
 use project::Entry;
+use util::ResultExt as _;
 use worktree::CreatedEntry;
 
 use super::paths::{ResolvedFile, check_on_disk};
 #[cfg(test)]
-pub(super) use checks::is_excluded;
+pub(super) use checks::{MAX_CHECKED_ENTRIES, is_excluded};
 use checks::{
-    Removal, Target, check_removable, check_replaceable, check_same_window, check_target,
-    check_unsaved_replaceable, fs_of, has_unsaved_changes, real_location, real_path_for,
-    resolve_writable,
+    Removal, Target, check_real_not_excluded, check_removable, check_replaceable,
+    check_same_window, check_target, check_unsaved_replaceable, fs_of, has_unsaved_changes,
+    real_location, real_path_for, resolve_writable,
 };
+use same_file::{folded, leads_to, same_entry};
 
 pub fn file_operation(
     operation: LatheFileOperation,
@@ -137,7 +140,8 @@ async fn copy_file(
     let real_source = check_on_disk(&fs, &source, cx)
         .await
         .map_err(anyhow::Error::from)?;
-    match check_target(&fs, &target, cx).await? {
+    check_real_not_excluded(&fs, &source, &real_source.path, cx).await?;
+    let claimed = match check_target(&fs, &target, cx).await? {
         Target::Folder => bail!("{} is a folder", target.location.abs_path),
         Target::File => {
             let real_target = check_on_disk(&fs, &target, cx)
@@ -147,21 +151,45 @@ async fn copy_file(
                 bail!("{} is the file being copied", target.location.abs_path);
             }
             check_replaceable(&fs, &target, overwrite, cx).await?;
+            false
         }
-        Target::Free => create_parent(&fs, &target.abs_path).await?,
-    }
+        Target::Free => {
+            create_parent(&fs, &target.abs_path).await?;
+            // Claims the name, as `create_file` does, so a file or symlink
+            // that appeared since the check isn't written over or through.
+            fs.create_file(
+                &target.abs_path,
+                CreateOptions {
+                    overwrite: false,
+                    ignore_if_exists: false,
+                },
+            )
+            .await
+            .with_context(|| format!("creating {}", target.location.abs_path))?;
+            true
+        }
+    };
     // The real source, so a symlink swapped in since the check isn't
     // followed somewhere else.
-    fs.copy_file(
-        &real_source.path,
-        &target.abs_path,
-        CopyOptions {
-            overwrite,
-            ignore_if_exists: false,
-        },
-    )
-    .await
-    .with_context(|| format!("copying to {}", target.location.abs_path))?;
+    let copied = fs
+        .copy_file(
+            &real_source.path,
+            &target.abs_path,
+            CopyOptions {
+                overwrite: true,
+                ignore_if_exists: false,
+            },
+        )
+        .await
+        .with_context(|| format!("copying to {}", target.location.abs_path));
+    if let Err(error) = copied {
+        if claimed {
+            fs.remove_file(&target.abs_path, RemoveOptions::default())
+                .await
+                .log_err();
+        }
+        return Err(error);
+    }
     refresh(&target, cx).await?;
     Ok(target.location)
 }
@@ -176,18 +204,28 @@ async fn rename(
     let source = resolve_writable(source, window, cx).await?;
     let target = resolve_writable(target, window, cx).await?;
     check_same_window(&source, &target)?;
+    // The project tells language servers and listeners about a move between
+    // folders with a path in the wrong folder, so they'd never hear of it.
+    if source.project_path.worktree_id != target.project_path.worktree_id {
+        bail!(
+            "{} and {} are in different open folders; moving between them isn't \
+             supported yet, so copy and delete instead",
+            source.location.abs_path,
+            target.location.abs_path
+        );
+    }
     let fs = fs_of(&source.project, cx);
     let source_is_folder = check_removable(&fs, &source, Removal::Move(&target), cx).await?;
     let entry = entry_for(&source, cx).await?;
-    // The same entry under another name: only a change of letter case on a
-    // case-insensitive disk is a move. Anything else would replace, and so
-    // trash, the source itself.
-    let case_only = match same_entry(&fs, &source, &target, cx).await {
+    // The same entry under another name is only a move when the name really
+    // changes, such as its letter case on a case-insensitive disk. Treating
+    // it as something in the way would replace, and so trash, the source.
+    let renamed_in_place = match same_entry(&fs, &source, &target, cx).await? {
         Some(true) => true,
         Some(false) => bail!("{} is already there", target.location.abs_path),
         None => false,
     };
-    if source_is_folder && !case_only {
+    if source_is_folder && !renamed_in_place {
         let real_source = folded(&source, real_location(&fs, &source.abs_path).await, cx);
         let real_target = folded(&target, real_path_for(&fs, &target.abs_path).await, cx);
         if real_target.starts_with(&real_source) {
@@ -198,7 +236,8 @@ async fn rename(
             );
         }
     }
-    if !case_only {
+    let mut replaced = None;
+    if !renamed_in_place {
         match check_target(&fs, &target, cx).await? {
             Target::Folder => bail!("{} is a folder", target.location.abs_path),
             Target::File => {
@@ -209,13 +248,16 @@ async fn rename(
                         target.location.abs_path
                     );
                 }
-                let replaced = entry_for(&target, cx).await?;
-                target
-                    .project
-                    .update(cx, |project, cx| project.trash_entry(replaced.id, cx))
-                    .with_context(|| format!("{} is gone", target.location.abs_path))?
-                    .await
-                    .with_context(|| format!("moving {} to the trash", target.location.abs_path))?;
+                // Moving a symlink onto what it leads to would leave a link to
+                // itself and send the file to the trash.
+                if leads_to(&fs, &source, &target, cx).await? {
+                    bail!(
+                        "{} is what {} links to",
+                        target.location.abs_path,
+                        source.location.abs_path
+                    );
+                }
+                replaced = Some(move_aside(&fs, &target).await?);
             }
             Target::Free => {}
         }
@@ -231,7 +273,39 @@ async fn rename(
                 "moving {} to {}",
                 source.location.abs_path, target.location.abs_path
             )
-        })?;
+        });
+    let moved = match (moved, replaced) {
+        (Ok(moved), Some(aside)) => {
+            fs.trash(&aside, RemoveOptions::default())
+                .await
+                .with_context(|| {
+                    format!(
+                        "moved {} to {}, but the file it replaced, now at {}, couldn't go \
+                         to the trash",
+                        source.location.abs_path,
+                        target.location.abs_path,
+                        aside.display()
+                    )
+                })?;
+            moved
+        }
+        (Ok(moved), None) => moved,
+        (Err(error), Some(aside)) => {
+            let restored = fs
+                .rename(&aside, &target.abs_path, RenameOptions::default())
+                .await;
+            refresh(&target, cx).await.log_err();
+            return Err(match restored {
+                Ok(()) => error,
+                Err(restore_error) => error.context(format!(
+                    "the file it would have replaced couldn't be put back ({restore_error:#}); \
+                     it's at {}",
+                    aside.display()
+                )),
+            });
+        }
+        (Err(error), None) => return Err(error),
+    };
     if let CreatedEntry::Excluded { .. } = moved {
         log::warn!(
             "{} was moved where Lathe doesn't scan it",
@@ -241,47 +315,31 @@ async fn rename(
     Ok(target.location)
 }
 
-/// `path` in lower case on a case-insensitive disk, for comparing.
-fn folded(file: &ResolvedFile, path: PathBuf, cx: &mut AsyncApp) -> PathBuf {
-    let case_sensitive = cx.update(|cx| {
-        file.worktree
-            .read(cx)
-            .as_local()
-            .is_none_or(|local| local.fs_is_case_sensitive())
-    });
-    if case_sensitive {
-        path
-    } else {
-        PathBuf::from(path.to_string_lossy().to_lowercase())
+/// Moves the file about to be replaced to a free name next to it, so it can
+/// be put back if the move fails, and only goes to the trash once it's done.
+async fn move_aside(fs: &Arc<dyn Fs>, file: &ResolvedFile) -> Result<PathBuf> {
+    let name = file
+        .abs_path
+        .file_name()
+        .with_context(|| format!("{} has no name", file.location.abs_path))?
+        .to_string_lossy()
+        .into_owned();
+    for attempt in 0..100 {
+        let aside = file
+            .abs_path
+            .with_file_name(format!(".{name}.lathe-replaced-{attempt}"));
+        if fs.metadata(&aside).await?.is_some() {
+            continue;
+        }
+        fs.rename(&file.abs_path, &aside, RenameOptions::default())
+            .await
+            .with_context(|| format!("moving {} aside", file.location.abs_path))?;
+        return Ok(aside);
     }
-}
-
-/// Whether `source` and `target` name the same entry: with the folders above
-/// them resolved but not a symlink at the end, and ignoring letter case on a
-/// case-insensitive disk. Returns `None` when they don't, or whether the
-/// names differ (only in letter case) when they do.
-async fn same_entry(
-    fs: &Arc<dyn Fs>,
-    source: &ResolvedFile,
-    target: &ResolvedFile,
-    cx: &mut AsyncApp,
-) -> Option<bool> {
-    let case_sensitive = cx.update(|cx| {
-        source
-            .worktree
-            .read(cx)
-            .as_local()
-            .is_none_or(|local| local.fs_is_case_sensitive())
-    });
-    let source_real = real_location(fs, &source.abs_path).await;
-    let target_real = real_location(fs, &target.abs_path).await;
-    let fold = |path: &Path| path.to_string_lossy().to_lowercase();
-    let same = if case_sensitive {
-        source_real == target_real
-    } else {
-        fold(&source_real) == fold(&target_real)
-    };
-    same.then(|| source_real != target_real)
+    bail!(
+        "no free name next to {} to move it aside",
+        file.location.abs_path
+    )
 }
 
 async fn delete(

@@ -8,7 +8,7 @@ use fs::Fs;
 use gpui::TestAppContext;
 use serde_json::json;
 
-use super::super::operations::file_operation;
+use super::super::operations::{MAX_CHECKED_ENTRIES, file_operation};
 use super::{read, setup};
 
 async fn run(
@@ -112,10 +112,30 @@ async fn test_create(cx: &mut TestAppContext) {
     expect_refused(create("../escape.rs", "x", false), "`..`", cx).await;
     expect_refused(create("outdir/new.rs", "x", false), "outside", cx).await;
     // Through a folder that doesn't exist yet, under the outside link.
-    expect_refused(create("outdir/new/deep.rs", "x", false), "not inside its folder", cx).await;
-    expect_refused(create_folder("outdir/new/deeper"), "not inside its folder", cx).await;
-    expect_refused(copy("a.rs", "outdir/new/copied.rs", false), "not inside its folder", cx).await;
-    expect_refused(rename("b.rs", "outdir/new/b.rs", false), "not inside its folder", cx).await;
+    expect_refused(
+        create("outdir/new/deep.rs", "x", false),
+        "not inside its folder",
+        cx,
+    )
+    .await;
+    expect_refused(
+        create_folder("outdir/new/deeper"),
+        "not inside its folder",
+        cx,
+    )
+    .await;
+    expect_refused(
+        copy("a.rs", "outdir/new/copied.rs", false),
+        "not inside its folder",
+        cx,
+    )
+    .await;
+    expect_refused(
+        rename("b.rs", "outdir/new/b.rs", false),
+        "not inside its folder",
+        cx,
+    )
+    .await;
     assert!(!exists(fs.as_ref(), "/outside/new").await);
     assert!(!exists(fs.as_ref(), "/outside/new.rs").await);
     expect_refused(create("link.rs", "x", true), "outside its folder", cx).await;
@@ -264,6 +284,16 @@ async fn test_rename(cx: &mut TestAppContext) {
         "TODO: notes"
     );
     assert_eq!(fs.trashed_paths().len(), 1);
+    // A move that fails leaves the file it would have replaced in place.
+    fs.set_rename_error("/root/src/main.rs", "simulated failure".into());
+    expect_refused(rename("src/main.rs", "b.rs", true), "simulated failure", cx).await;
+    assert_eq!(
+        fs.load(Path::new("/root/b.rs")).await.unwrap(),
+        "TODO: notes"
+    );
+    assert!(exists(fs.as_ref(), "/root/src/main.rs").await);
+    assert!(!exists(fs.as_ref(), "/root/.b.rs.lathe-replaced-0").await);
+    assert_eq!(fs.trashed_paths().len(), 1);
     expect_refused(rename("b.rs", "lib", true), "is a folder", cx).await;
     expect_refused(rename("lib", "b.rs", true), "a folder can't replace it", cx).await;
 
@@ -356,6 +386,16 @@ async fn test_delete(cx: &mut TestAppContext) {
     expect_refused(delete(".env", false), "private", cx).await;
     expect_refused(delete("config", false), "holds private files", cx).await;
     expect_refused(delete("missing.rs", false), "does not exist", cx).await;
+
+    // A folder too big to check in reasonable time is refused.
+    let many = (0..=MAX_CHECKED_ENTRIES)
+        .map(|index| (format!("{index}.txt"), json!("")))
+        .collect::<serde_json::Map<_, _>>();
+    fs.insert_tree("/root/many", serde_json::Value::Object(many))
+        .await;
+    cx.run_until_parked();
+    expect_refused(delete("many", false), "too many to check", cx).await;
+    assert!(exists(fs.as_ref(), "/root/many/0.txt").await);
 
     // Unsaved changes, in the file or anywhere in the folder, stop it.
     let buffer = project

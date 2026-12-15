@@ -19,8 +19,8 @@ use util::rel_path::RelPath;
 
 use super::{
     paths::{
-        RealFileError, check_on_disk, check_real_file, is_eligible_file, is_private, location_in,
-        resolve, window_project,
+        Ambiguous, RealFileError, check_on_disk, check_real_file, is_eligible_file, is_private,
+        location_in, resolve, window_project,
     },
     watch::canonical_root,
 };
@@ -31,7 +31,7 @@ pub fn read_file(
     cx: &mut AsyncApp,
 ) -> Task<Result<LatheFileContent>> {
     let prepared = cx.update(|cx| {
-        let file = resolve(&path, window, cx)?;
+        let file = resolve(&path, Ambiguous::First, window, cx)?;
         let project = file.project.read(cx);
         let open = project
             .get_open_buffer(&file.project_path, cx)
@@ -225,6 +225,9 @@ pub fn search_text(
                         cx,
                     )
                     .await;
+                    // Without saying so: a count of refused files that matched
+                    // would tell the extension what a private file holds, one
+                    // query at a time, when another of its names is private.
                     if let Err(RealFileError::Refused(_)) = checked {
                         continue;
                     }

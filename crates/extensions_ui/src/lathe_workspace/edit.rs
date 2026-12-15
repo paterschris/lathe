@@ -11,7 +11,7 @@ use project::Project;
 use util::ResultExt as _;
 use workspace::{MultiWorkspace, Workspace};
 
-use super::paths::{check_on_disk, resolve};
+use super::paths::{Ambiguous, check_on_disk, resolve};
 
 pub fn apply_edit(
     edits: Vec<LatheFileEdit>,
@@ -24,7 +24,7 @@ pub fn apply_edit(
         let files = cx.update(|cx| {
             edits
                 .iter()
-                .map(|edit| resolve(&edit.path, window, cx))
+                .map(|edit| resolve(&edit.path, Ambiguous::Refuse, window, cx))
                 .collect::<Result<Vec<_>>>()
         })?;
         let fs = cx.update(|cx| files.first().map(|file| file.project.read(cx).fs().clone()));

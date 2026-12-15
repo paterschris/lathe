@@ -64,7 +64,7 @@ impl WasmState {
         operation: LatheFileOperation,
     ) -> Result<Option<LatheFileLocation>, String> {
         self.lathe
-            .require(LatheCapability::WorkspaceWrite)
+            .require(LatheCapability::WorkspaceManage)
             .map_err(|error| error.to_string())?;
         if !self.lathe.running_command {
             return Err(

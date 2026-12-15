@@ -6189,6 +6189,14 @@ async fn test_lathe_extension_v0_2_workspace(cx: &mut TestAppContext) {
         .await
         .expect_err("reading after revoking");
     assert!(format!("{error:#}").contains("workspace:read"), "{error:#}");
+    // Creating, moving and deleting need a capability of their own.
+    let error = run("workspace-files", cx)
+        .await
+        .expect_err("changing files after revoking");
+    assert!(
+        format!("{error:#}").contains("workspace:manage"),
+        "{error:#}"
+    );
 }
 
 #[gpui::test]

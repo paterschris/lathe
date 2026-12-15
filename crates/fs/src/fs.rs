@@ -1646,6 +1646,7 @@ struct FakeFsState {
     job_event_subscribers: Arc<Mutex<Vec<JobEventSender>>>,
     trash: Mutex<SlotMap<TrashId, (TrashedEntry, FakeFsEntry)>>,
     remove_dir_errors: std::collections::HashMap<PathBuf, String>,
+    rename_errors: std::collections::HashMap<PathBuf, String>,
     case_sensitive: bool,
     // Keyed by inode because, as on a real file system, a lock belongs to the file
     // rather than its path: a file created in place of a removed one is unlocked.
@@ -2153,6 +2154,7 @@ impl FakeFs {
             job_event_subscribers: Arc::new(Mutex::new(Vec::new())),
             trash: Mutex::new(SlotMap::with_key()),
             remove_dir_errors: Default::default(),
+            rename_errors: Default::default(),
             case_sensitive: true,
             file_locks: Default::default(),
             file_lock_waiters: Vec::new(),
@@ -2969,6 +2971,14 @@ impl FakeFs {
             .remove(&Self::remove_dir_error_key(path.as_ref()));
     }
 
+    /// Makes subsequent `rename` calls moving `path` fail with `message`.
+    pub fn set_rename_error(&self, path: impl AsRef<Path>, message: String) {
+        self.state
+            .lock()
+            .rename_errors
+            .insert(Self::remove_dir_error_key(path.as_ref()), message);
+    }
+
     /// Entry resolution in `try_entry` ignores drive prefixes, so the error
     /// injection map must too.
     /// Otherwise, on Windows, a key like `C:\workspace\dir` would never match a
@@ -3410,6 +3420,14 @@ impl Fs for FakeFs {
 
         let old_path = normalize_path(old_path);
         let new_path = normalize_path(new_path);
+        if let Some(message) = self
+            .state
+            .lock()
+            .rename_errors
+            .get(&Self::remove_dir_error_key(&old_path))
+        {
+            anyhow::bail!("{message}");
+        }
 
         if options.create_parents {
             if let Some(parent) = new_path.parent() {

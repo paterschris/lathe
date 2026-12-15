@@ -127,8 +127,20 @@ pub(super) struct ResolvedFile {
     pub(super) folder: PathBuf,
 }
 
+/// What [`resolve`] does with a relative path that names a file or folder in
+/// more than one of the window's folders.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ambiguous {
+    /// Take the first folder: harmless when only reading.
+    First,
+    /// Refuse it, so a change can't land in a folder the extension didn't
+    /// mean.
+    Refuse,
+}
+
 pub(super) fn resolve(
     path: &str,
+    ambiguous: Ambiguous,
     window: Option<AnyWindowHandle>,
     cx: &App,
 ) -> Result<ResolvedFile> {
@@ -174,12 +186,24 @@ pub(super) fn resolve(
                 .entry_for_path(path)
                 .is_some_and(|entry| entry.is_dir())
         };
-        let found = match worktrees.iter().find(|worktree| has(worktree, &relative)) {
-            Some(worktree) => Some(worktree),
+        // Refused as private before anything else, so the answer doesn't
+        // tell whether, or in how many folders, a private file exists.
+        if worktrees
+            .iter()
+            .any(|worktree| is_private(worktree.read(cx), &relative))
+        {
+            bail!("{path:?} is private (see the `private_files` setting)");
+        }
+        let mut existing = worktrees.iter().filter(|worktree| has(worktree, &relative));
+        let found = match (existing.next(), existing.next()) {
+            (Some(_), Some(_)) if ambiguous == Ambiguous::Refuse => bail!(
+                "{path:?} is in more than one folder open in the window; use an absolute path"
+            ),
+            (Some(worktree), _) => Some(worktree),
             // A path that doesn't exist yet, for a file about to be created,
             // is placed by the nearest folder above it that does, as long as
             // only one open folder has it.
-            None => {
+            (None, _) => {
                 let mut found = None;
                 for ancestor in relative.ancestors().skip(1) {
                     if ancestor.is_empty() {
