@@ -331,10 +331,13 @@ lathe_extension_api::apply_edit(&edits, false)?;
   window the user is working in, and must be inside a folder open in a Lathe
   window on this machine. Files covered by the `private_files` setting (like
   `.env`), `..`, and symlinks that lead outside the folder or to a private
-  file are refused, as are files with more than one name (hard links), since
-  their other names could be private or elsewhere. Some package managers,
-  pnpm first among them, hard-link everything they install in
-  `node_modules`, so expect those files to be refused.
+  file are refused. Reading, searching, editing and copying also refuse
+  files with more than one name (hard links), since their other names could
+  be private or elsewhere. Renaming and deleting one is allowed: that
+  changes only the name you gave, never the file's contents or its other
+  names. Some package managers, pnpm first among them, hard-link
+  everything they install in `node_modules`, so expect reads of those
+  files to be refused.
   Remote projects aren't covered yet. Results give each file's
   `abs_path`, its `path` within its folder, and the `folder`.
 - **`read_file(path)`** returns the text with `\n` line endings, a
