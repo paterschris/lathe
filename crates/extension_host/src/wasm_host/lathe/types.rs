@@ -32,6 +32,9 @@ pub enum LatheCapability {
     WorkspaceRead,
     /// Edit files in the open folders, from user actions (API 0.2).
     WorkspaceWrite,
+    /// Create, copy, move and delete files and folders in the open folders,
+    /// from user actions (API 0.2).
+    WorkspaceManage,
 }
 
 impl LatheCapability {
@@ -51,6 +54,7 @@ impl LatheCapability {
             "agent:threads" => Ok(Self::AgentThreads),
             "workspace:read" => Ok(Self::WorkspaceRead),
             "workspace:write" => Ok(Self::WorkspaceWrite),
+            "workspace:manage" => Ok(Self::WorkspaceManage),
             other => bail!("unknown Lathe capability {other:?}"),
         }
     }
@@ -71,6 +75,7 @@ impl LatheCapability {
             Self::AgentThreads => "agent:threads",
             Self::WorkspaceRead => "workspace:read",
             Self::WorkspaceWrite => "workspace:write",
+            Self::WorkspaceManage => "workspace:manage",
         }
     }
 
@@ -91,6 +96,7 @@ impl LatheCapability {
             Self::AgentThreads => "Starts agent threads",
             Self::WorkspaceRead => "Reads project files",
             Self::WorkspaceWrite => "Edits project files",
+            Self::WorkspaceManage => "Creates, moves and deletes project files",
         }
     }
 
@@ -347,6 +353,18 @@ pub trait LatheUiDelegate: Send + Sync + 'static {
         _cx: &mut AsyncApp,
     ) -> gpui::Task<Result<()>> {
         gpui::Task::ready(Err(anyhow!("editing files is not available here")))
+    }
+    /// Creates, copies, moves or deletes a file or folder; see the
+    /// `workspace` interface. Already checked with
+    /// [`LatheFileOperation::validate`]. Returns where the file or folder
+    /// now is, except after deleting.
+    fn file_operation(
+        &self,
+        _operation: LatheFileOperation,
+        _window: Option<gpui::AnyWindowHandle>,
+        _cx: &mut AsyncApp,
+    ) -> gpui::Task<Result<Option<LatheFileLocation>>> {
+        gpui::Task::ready(Err(anyhow!("changing files is not available here")))
     }
 }
 

@@ -60,6 +60,7 @@ not declare, or the user did not allow, returns an error.
 | `agent:threads` | `start_agent_thread` (API 0.2) |
 | `workspace:read` | `read_file`, `find_files`, `search_text`, `on_files_changed` (API 0.2) |
 | `workspace:write` | `apply_edit` (only while handling something the user did; API 0.2) |
+| `workspace:manage` | `create_file`, `create_folder`, `copy_file`, `rename_path`, `delete_path` (only while handling something the user did; API 0.2) |
 
 ## API
 
@@ -89,7 +90,7 @@ not declare, or the user did not allow, returns an error.
 
 ## Views (API 0.2, alpha)
 
-0.2 is an alpha: try it with `lathe_extension_api = "=0.2.0-alpha.4"`. It can
+0.2 is an alpha: try it with `lathe_extension_api = "=0.2.0-alpha.5"`. It can
 still change between alphas, and an extension built against one alpha may
 need rebuilding for the next. It needs Lathe 1.20 beta or newer; 0.1 stays
 the stable choice.
@@ -330,7 +331,13 @@ lathe_extension_api::apply_edit(&edits, false)?;
   window the user is working in, and must be inside a folder open in a Lathe
   window on this machine. Files covered by the `private_files` setting (like
   `.env`), `..`, and symlinks that lead outside the folder or to a private
-  file are refused.
+  file are refused. Reading, searching, editing and copying also refuse
+  files with more than one name (hard links), since their other names could
+  be private or elsewhere. Renaming and deleting one is allowed: that
+  changes only the name you gave, never the file's contents or its other
+  names. Some package managers, pnpm first among them, hard-link
+  everything they install in `node_modules`, so expect reads of those
+  files to be refused.
   Remote projects aren't covered yet. Results give each file's
   `abs_path`, its `path` within its folder, and the `folder`.
 - **`read_file(path)`** returns the text with `\n` line endings, a
@@ -343,15 +350,48 @@ lathe_extension_api::apply_edit(&edits, false)?;
   the window's folders. Each match has a byte range into the file's text (as
   `read_file` returns it), a 1-based line, a 1-based UTF-16 column, and the
   line's text (cut to 500 characters). Up to 10,000; `limit_reached` says
-  there were more. Big projects can take a while, so search from a command
+  there were more. Files with more than one name are left out without
+  saying so: counting them would reveal what they hold, one search at a
+  time. `read_file` on one fails with a clear error. Big projects can take a while, so search from a command
   or view event, not an event handler, which gets two seconds.
 - **`apply_edit(edits, save)`** changes up to 100 files at once, all or
   nothing: if any path is refused, any `version` is stale or any range is
   invalid, no file changes. Each file's edits are one undo step there. With
   `save` the files are saved; without it they keep unsaved changes and open
   in background tabs, so the user sees them. It only works while handling
-  something the user did, like `open_location`. The files must exist;
-  creating, renaming and deleting files come later.
+  something the user did, like `open_location`. The files must exist; create
+  new ones with `create_file`.
+- **Creating, copying, moving and deleting** (new in 0.2.0-alpha.5) need
+  `workspace:manage`, a capability of their own so users are asked again
+  before an extension can delete or move files. They follow the same path
+  rules and, like `apply_edit`, only work while handling something the user
+  did. Both paths of a copy must be in one Lathe window's folders, and a
+  move must stay within one open folder. Something already at the path a file is created, copied
+  or moved to is refused unless you pass `overwrite`, and even then only a
+  file without unsaved changes is replaced, never a folder. Files Lathe
+  doesn't scan (`file_scan_exclusions`), such as those in `.git`, are
+  refused however the path reaches them. A relative path that's in several
+  open folders is refused, so use an absolute path. A relative path to
+  something new is placed in the folder holding the nearest existing folder
+  above it; when several open folders do, it's refused too.
+  - **`create_file(path, text, overwrite)`** creates a file and any missing
+    folders above it. Up to 10 MB of text.
+  - **`create_folder(path)`** creates a folder and any missing folders above
+    it; one already there is fine.
+  - **`copy_file(source, target, overwrite)`** copies a file, creating any
+    missing folders above `target`. Folders are refused.
+  - **`rename_path(source, target, overwrite)`** renames or moves a file or
+    folder within its open folder. Open tabs follow and keep their unsaved
+    changes. A replaced file goes to the trash once the move is done, and
+    stays where it was if the move fails. A folder holding private files is refused, as
+    is a move that changes whether Lathe scans something in the folder, or
+    moving a folder into itself.
+  - **`delete_path(path, mode)`** deletes a file or folder with everything in
+    it, `DeleteMode::Trash` to the system trash or `DeleteMode::Permanently`
+    for good. It's refused when anything it would delete has unsaved changes
+    or is private. A folder holding one Lathe doesn't scan, such as a nested
+    repository's `.git`, can only go to the trash. A symlink is deleted
+    itself, not what it points to.
 - **`on_files_changed(globs, handler)`** (from `Extension::new`) hears about
   files created, changed or deleted on disk, by Lathe or anything else, in
   every folder open in Lathe, whose path within its folder matches one of up

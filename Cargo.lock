@@ -6395,6 +6395,7 @@ dependencies = [
  "parking_lot",
  "paths",
  "picker",
+ "postage",
  "project",
  "release_channel",
  "schemars 1.0.4",
@@ -10300,7 +10301,7 @@ dependencies = [
 
 [[package]]
 name = "lathe_extension_api"
-version = "0.2.0-alpha.4"
+version = "0.2.0-alpha.5"
 dependencies = [
  "wit-bindgen 0.41.0",
 ]
@@ -10324,7 +10325,7 @@ dependencies = [
 name = "lathe_test_extension_v2"
 version = "0.1.0"
 dependencies = [
- "lathe_extension_api 0.2.0-alpha.4",
+ "lathe_extension_api 0.2.0-alpha.5",
  "zed_extension_api 0.7.0",
 ]
 

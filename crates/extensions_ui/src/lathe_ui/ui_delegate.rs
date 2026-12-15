@@ -234,6 +234,15 @@ impl LatheUiDelegate for LatheUi {
         crate::lathe_workspace::apply_edit(edits, save, window, cx)
     }
 
+    fn file_operation(
+        &self,
+        operation: extension_host::wasm_host::lathe::LatheFileOperation,
+        window: Option<gpui::AnyWindowHandle>,
+        cx: &mut AsyncApp,
+    ) -> Task<Result<Option<extension_host::wasm_host::lathe::LatheFileLocation>>> {
+        crate::lathe_workspace::file_operation(operation, window, cx)
+    }
+
     fn open_location(&self, location: LatheLocation, cx: &mut AsyncApp) -> Result<()> {
         cx.update(|cx| {
             let (window, workspace) =

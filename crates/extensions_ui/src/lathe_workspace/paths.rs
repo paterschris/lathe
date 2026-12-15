@@ -82,7 +82,7 @@ pub(super) fn location_in(worktree: &Worktree, path: &RelPath) -> LatheFileLocat
     }
 }
 
-fn local_projects(cx: &App) -> Vec<Entity<Project>> {
+pub(super) fn local_projects(cx: &App) -> Vec<Entity<Project>> {
     cx.try_global::<LatheWorkspaceState>()
         .map(|state| {
             state
@@ -127,8 +127,20 @@ pub(super) struct ResolvedFile {
     pub(super) folder: PathBuf,
 }
 
+/// What [`resolve`] does with a relative path that names a file or folder in
+/// more than one of the window's folders.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ambiguous {
+    /// Take the first folder: harmless when only reading.
+    First,
+    /// Refuse it, so a change can't land in a folder the extension didn't
+    /// mean.
+    Refuse,
+}
+
 pub(super) fn resolve(
     path: &str,
+    ambiguous: Ambiguous,
     window: Option<AnyWindowHandle>,
     cx: &App,
 ) -> Result<ResolvedFile> {
@@ -165,9 +177,55 @@ pub(super) fn resolve(
             .with_context(|| format!("{path:?} is not a valid relative path"))?
             .into_arc();
         let worktrees = project.read(cx).visible_worktrees(cx).collect::<Vec<_>>();
-        let found = worktrees
+        let has = |worktree: &&Entity<Worktree>, path: &RelPath| {
+            worktree.read(cx).entry_for_path(path).is_some()
+        };
+        let has_folder = |worktree: &&Entity<Worktree>, path: &RelPath| {
+            worktree
+                .read(cx)
+                .entry_for_path(path)
+                .is_some_and(|entry| entry.is_dir())
+        };
+        // Refused as private before anything else, so the answer doesn't
+        // tell whether, or in how many folders, a private file exists.
+        if worktrees
             .iter()
-            .find(|worktree| worktree.read(cx).entry_for_path(&relative).is_some());
+            .any(|worktree| is_private(worktree.read(cx), &relative))
+        {
+            bail!("{path:?} is private (see the `private_files` setting)");
+        }
+        let mut existing = worktrees.iter().filter(|worktree| has(worktree, &relative));
+        let found = match (existing.next(), existing.next()) {
+            (Some(_), Some(_)) if ambiguous == Ambiguous::Refuse => bail!(
+                "{path:?} is in more than one folder open in the window; use an absolute path"
+            ),
+            (Some(worktree), _) => Some(worktree),
+            // A path that doesn't exist yet, for a file about to be created,
+            // is placed by the nearest folder above it that does, as long as
+            // only one open folder has it.
+            (None, _) => {
+                let mut found = None;
+                for ancestor in relative.ancestors().skip(1) {
+                    if ancestor.is_empty() {
+                        break;
+                    }
+                    let mut matching = worktrees
+                        .iter()
+                        .filter(|worktree| has_folder(worktree, ancestor));
+                    if let Some(worktree) = matching.next() {
+                        if matching.next().is_some() {
+                            bail!(
+                                "{path:?} could be in more than one folder open in the \
+                                 window; use an absolute path"
+                            );
+                        }
+                        found = Some(worktree);
+                        break;
+                    }
+                }
+                found
+            }
+        };
         let worktree = match (found, worktrees.as_slice()) {
             (Some(worktree), _) => worktree.clone(),
             // Files in ignored folders aren't scanned, so with one folder
@@ -318,6 +376,17 @@ pub(super) async fn check_real_file(
     if metadata.is_fifo {
         return Err(RealFileError::Refused(anyhow!(
             "{display} is not a regular file"
+        )));
+    }
+    // Another name for the file could be private or outside the folder, and
+    // nothing short of searching the whole disk finds it.
+    let links = fs
+        .hard_link_count(&real_path)
+        .await
+        .map_err(RealFileError::Refused)?;
+    if links > 1 {
+        return Err(RealFileError::Refused(anyhow!(
+            "{display} has other names (hard links), so extensions can't use it"
         )));
     }
     let key = if case_sensitive {

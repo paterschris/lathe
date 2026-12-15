@@ -124,7 +124,7 @@ pub fn on_diagnostics_changed(handler: impl Fn(&[String]) -> Result<()> + 'stati
 }
 
 pub use wit::lathe::extension0_2_0::workspace::{
-    FileChange, FileChangeKind, FileContent, FileLocation, SearchMatch, SearchOptions,
+    DeleteMode, FileChange, FileChangeKind, FileContent, FileLocation, SearchMatch, SearchOptions,
     SearchResults,
 };
 
@@ -148,7 +148,8 @@ pub fn find_files(glob: &str, limit: u32) -> Result<Vec<FileLocation>> {
 /// Searches the folders open in the window the user is working in with
 /// Lathe's project search, returning up to `limit` matches (up to 10,000).
 /// Large projects can take a while, so search from a command or view event
-/// rather than an event handler. Needs `workspace:read`.
+/// rather than an event handler. Files with more than one name (hard links)
+/// are left out without saying so. Needs `workspace:read`.
 pub fn search_text(query: &str, options: &SearchOptions, limit: u32) -> Result<SearchResults> {
     wit::lathe::extension0_2_0::workspace::search_text(query, options, limit)
 }
@@ -191,6 +192,46 @@ pub fn apply_edit(edits: &[FileEdit], save: bool) -> Result<()> {
         })
         .collect::<Vec<_>>();
     wit::lathe::extension0_2_0::workspace::apply_edit(&edits, save)
+}
+
+/// Creates a file holding `text`, and any folders above it that don't exist
+/// yet. Something already there is refused, unless `overwrite` is set and it's
+/// a file without unsaved changes; that file is then given `text`. Up to 10 MB.
+/// Only works while handling something the user did. Needs `workspace:manage`.
+pub fn create_file(path: &str, text: &str, overwrite: bool) -> Result<FileLocation> {
+    wit::lathe::extension0_2_0::workspace::create_file(path, text, overwrite)
+}
+
+/// Creates a folder, and any folders above it that don't exist yet. A folder
+/// already there is left as it is. Only works while handling something the
+/// user did. Needs `workspace:manage`.
+pub fn create_folder(path: &str) -> Result<FileLocation> {
+    wit::lathe::extension0_2_0::workspace::create_folder(path)
+}
+
+/// Copies a file; folders are refused. A file already at `target` is refused,
+/// unless `overwrite` is set and it has no unsaved changes. Only works while
+/// handling something the user did. Needs `workspace:manage`.
+pub fn copy_file(source: &str, target: &str, overwrite: bool) -> Result<FileLocation> {
+    wit::lathe::extension0_2_0::workspace::copy_file(source, target, overwrite)
+}
+
+/// Renames or moves a file or folder within its open folder. Tabs showing what
+/// moved follow it and keep their unsaved changes. A file already at `target`
+/// is refused, unless `overwrite` is set and it has no unsaved changes; it then
+/// goes to the trash once the move is done. A folder holding private files is
+/// refused. Only works while handling
+/// something the user did. Needs `workspace:manage`.
+pub fn rename_path(source: &str, target: &str, overwrite: bool) -> Result<FileLocation> {
+    wit::lathe::extension0_2_0::workspace::rename_path(source, target, overwrite)
+}
+
+/// Deletes a file or folder, to the trash or for good. Refused when the file,
+/// or a file in the folder, has unsaved changes, and when a folder holds
+/// private files. Only works while handling something the user did. Needs
+/// `workspace:manage`.
+pub fn delete_path(path: &str, mode: DeleteMode) -> Result<()> {
+    wit::lathe::extension0_2_0::workspace::delete_path(path, mode)
 }
 
 /// Sets the handler that runs when files whose path within their folder

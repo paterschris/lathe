@@ -428,12 +428,16 @@ interface agents {
 
 /// Files in the folders open in Lathe on this machine, beyond the one file a
 /// command or event is about. Reading, finding, searching and watching need
-/// the `workspace:read` capability; editing needs `workspace:write`.
+/// the `workspace:read` capability; editing needs `workspace:write`, and
+/// creating, copying, moving and deleting need `workspace:manage`.
 ///
 /// A path is absolute, or relative to a folder open in the window the user is
 /// working in. It must be inside a folder open in a Lathe window on this
 /// machine, and files Lathe treats as private (the `private_files` setting,
-/// such as `.env`) are refused. Remote projects aren't covered yet.
+/// such as `.env`) are refused. Reading, searching, editing and copying also
+/// refuse files with more than one name (hard links), whose other names could
+/// be private or elsewhere; renaming and deleting one only changes the name
+/// given, so those are allowed. Remote projects aren't covered yet.
 ///
 /// Text uses `\n` line endings whatever the file on disk uses, and byte
 /// offsets count into that text.
@@ -542,6 +546,59 @@ interface workspace {
     /// event or a status item click. Up to 100 files and 10 MB of new text
     /// per call. The files must exist.
     apply-edit: func(edits: list<file-edit>, save: bool) -> result<_, string>;
+
+    // Creating, copying, moving and deleting files and folders follow the
+    // rules of `apply-edit`, but need `workspace:manage`: they are only
+    // allowed while handling something the user did, and refuse private files
+    // and paths that lead outside their folder. Paths at both ends must be in
+    // the folders of one Lathe window, and a move must stay in one folder. Something already at the path a file
+    // is created, copied or moved to is only replaced with `overwrite`, and
+    // then only when it's a file without unsaved changes: a folder is never
+    // replaced. Files Lathe doesn't scan (the `file_scan_exclusions`
+    // setting), such as those in `.git`, are refused, however the path
+    // reaches them. A relative path that several open folders hold is
+    // refused; use an absolute path then. One to something that doesn't
+    // exist yet is placed in the open folder holding the nearest folder
+    // above it, and refused if several do.
+
+    /// Creates a file holding `text`, and any folders above it that don't
+    /// exist yet. Up to 10 MB of text. With `overwrite`, a file already
+    /// there is given `text` instead, and a tab showing it reloads.
+    create-file: func(path: string, text: string, overwrite: bool) -> result<file-location, string>;
+
+    /// Creates a folder, and any folders above it that don't exist yet. A
+    /// folder already there is left as it is.
+    create-folder: func(path: string) -> result<file-location, string>;
+
+    /// Copies a file, creating any folders above `target` that don't exist
+    /// yet. Folders are refused. With `overwrite`, a file already at
+    /// `target` is given the copy's contents, and a tab showing it reloads.
+    copy-file: func(source: string, target: string, overwrite: bool) -> result<file-location, string>;
+
+    /// Renames or moves a file or folder within its open folder, creating
+    /// any folders above `target` that don't exist yet. Tabs showing the
+    /// moved files follow them and keep their unsaved changes. With
+    /// `overwrite`, a file already at `target` goes to the trash once the
+    /// move is done, and is left where it was if the move fails. A folder holding private files
+    /// is refused, since moving them could make them not private anymore,
+    /// and so is one where the move would change whether Lathe scans
+    /// something in it, or moving a folder into itself.
+    rename-path: func(source: string, target: string, overwrite: bool) -> result<file-location, string>;
+
+    /// How `delete-path` removes things.
+    enum delete-mode {
+        /// To the system trash, where the user can get it back.
+        trash,
+        /// For good.
+        permanently,
+    }
+
+    /// Deletes a file or folder, with everything in it. Refused when the
+    /// file, or a file in the folder, has unsaved changes, and when a folder
+    /// holds private files. A folder holding one Lathe doesn't scan, such
+    /// as a nested repository's `.git`, can only go to the trash. A symlink
+    /// is deleted itself, not what it points to.
+    delete-path: func(path: string, mode: delete-mode) -> result<_, string>;
 
     enum file-change-kind {
         created,

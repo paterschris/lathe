@@ -53,6 +53,10 @@ pub(super) fn capability_description(capability: LatheCapability) -> &'static st
         LatheCapability::WorkspaceWrite => {
             "edit the files in your open folders when you run its commands or use its views"
         }
+        LatheCapability::WorkspaceManage => {
+            "create, copy, move and delete files and folders in your open folders, for good or \
+             to the trash, when you run its commands or use its views"
+        }
     }
 }
 

@@ -15,6 +15,7 @@ use super::read::{find_files, read_file, search_text};
 use super::watch::init;
 
 mod edit;
+mod operations;
 mod watch;
 
 async fn setup(cx: &mut TestAppContext) -> (Arc<FakeFs>, Entity<Project>, Entity<Workspace>) {
@@ -425,5 +426,51 @@ async fn test_moved_folder(cx: &mut TestAppContext) {
         found_paths(cx),
         vec!["a.rs", "alias.rs"],
         "symlinks are judged against where the folder really is now"
+    );
+}
+
+#[gpui::test]
+async fn test_hard_links_are_refused(cx: &mut TestAppContext) {
+    let (fs, _project, _workspace) = setup(cx).await;
+    // Its other name could be private or outside the folder.
+    fs.set_hard_link_count("/root/notes.md", 2);
+
+    let error = read("notes.md", cx).await.expect_err("a hard-linked file");
+    assert!(format!("{error:#}").contains("hard links"), "{error:#}");
+
+    let task = search_text(
+        "TODO".into(),
+        LatheSearchOptions {
+            case_sensitive: true,
+            ..Default::default()
+        },
+        100,
+        None,
+        &mut cx.to_async(),
+    );
+    let results = task.await.unwrap();
+    assert!(
+        results
+            .matches
+            .iter()
+            .all(|found| found.location.path != "notes.md"),
+        "search leaves it out"
+    );
+
+    let task = super::edit::apply_edit(
+        vec![extension_host::wasm_host::lathe::LatheFileEdit {
+            path: "notes.md".into(),
+            version: None,
+            edits: vec![(0..0, "x".into())],
+        }],
+        true,
+        None,
+        &mut cx.to_async(),
+    );
+    let error = task.await.expect_err("editing a hard-linked file");
+    assert!(format!("{error:#}").contains("hard links"), "{error:#}");
+    assert_eq!(
+        fs.load(Path::new("/root/notes.md")).await.unwrap(),
+        "TODO: notes"
     );
 }

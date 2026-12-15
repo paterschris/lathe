@@ -12,6 +12,9 @@ use wasmtime::Store;
 
 use v0_2_0::lathe::extension0_2_0::workspace as wit;
 
+mod file_operations;
+pub use file_operations::LatheFileOperation;
+
 /// The largest file `read-file` returns, and the most new text one
 /// `apply-edit` call may insert.
 pub const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
@@ -437,6 +440,68 @@ impl wit::Host for WasmState {
         Ok(result.map_err(|error| format!("{error:#}")))
     }
 
+    async fn create_file(
+        &mut self,
+        path: String,
+        text: String,
+        overwrite: bool,
+    ) -> wasmtime::Result<Result<wit::FileLocation, String>> {
+        self.created(LatheFileOperation::CreateFile {
+            path,
+            text,
+            overwrite,
+        })
+        .await
+    }
+
+    async fn create_folder(
+        &mut self,
+        path: String,
+    ) -> wasmtime::Result<Result<wit::FileLocation, String>> {
+        self.created(LatheFileOperation::CreateFolder { path })
+            .await
+    }
+
+    async fn copy_file(
+        &mut self,
+        source: String,
+        target: String,
+        overwrite: bool,
+    ) -> wasmtime::Result<Result<wit::FileLocation, String>> {
+        self.created(LatheFileOperation::CopyFile {
+            source,
+            target,
+            overwrite,
+        })
+        .await
+    }
+
+    async fn rename_path(
+        &mut self,
+        source: String,
+        target: String,
+        overwrite: bool,
+    ) -> wasmtime::Result<Result<wit::FileLocation, String>> {
+        self.created(LatheFileOperation::Rename {
+            source,
+            target,
+            overwrite,
+        })
+        .await
+    }
+
+    async fn delete_path(
+        &mut self,
+        path: String,
+        mode: wit::DeleteMode,
+    ) -> wasmtime::Result<Result<(), String>> {
+        let operation = LatheFileOperation::Delete {
+            path,
+            permanently: matches!(mode, wit::DeleteMode::Permanently),
+        };
+        Ok(self.file_operation(operation).await.map(|_| ()))
+    }
+
     async fn watch_files(&mut self, globs: Vec<String>) -> wasmtime::Result<Result<(), String>> {
         Ok(watch_files(&mut self.lathe, globs).map_err(|error| error.to_string()))
     }
@@ -484,106 +549,4 @@ pub(super) async fn dispatch_files_changed(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use LatheFileChangeKind::*;
-
-    #[test]
-    fn test_change_kind_merging() {
-        assert_eq!(Created.then(Changed), Some(Created));
-        assert_eq!(Created.then(Deleted), None);
-        assert_eq!(Deleted.then(Created), Some(Changed));
-        assert_eq!(Changed.then(Deleted), Some(Deleted));
-        assert_eq!(Changed.then(Changed), Some(Changed));
-    }
-
-    fn change(path: &str, kind: LatheFileChangeKind) -> LatheFileChange {
-        LatheFileChange {
-            location: LatheFileLocation {
-                abs_path: format!("/root/{path}"),
-                path: path.into(),
-                folder: "/root".into(),
-            },
-            kind,
-        }
-    }
-
-    #[test]
-    fn test_pending_file_changes() {
-        let mut pending = PendingFileChanges::default();
-        assert!(pending.is_empty());
-        pending.push(change("b.rs", Created));
-        pending.push(change("b.rs", Changed));
-        pending.push(change("a.rs", Created));
-        pending.push(change("a.rs", Deleted));
-        pending.push(change("c.rs", Changed));
-        let (changes, truncated) = pending.into_batch();
-        assert!(!truncated);
-        assert_eq!(
-            changes,
-            vec![change("b.rs", Created), change("c.rs", Changed)]
-        );
-
-        let mut pending = PendingFileChanges::default();
-        for index in 0..MAX_FILE_CHANGES + 5 {
-            pending.push(change(&format!("{index:05}.rs"), Changed));
-        }
-        // A file already listed still merges once the batch is full.
-        pending.push(change("00000.rs", Deleted));
-        let (changes, truncated) = pending.into_batch();
-        assert!(truncated);
-        assert_eq!(changes.len(), MAX_FILE_CHANGES);
-        assert_eq!(changes[0], change("00000.rs", Deleted));
-    }
-
-    #[test]
-    fn test_workspace_globs() {
-        let globs = |globs: &[&str]| {
-            WorkspaceGlobs::new(
-                &globs
-                    .iter()
-                    .map(|glob| glob.to_string())
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap()
-        };
-        let toml = globs(&["src/*.toml"]);
-        assert!(toml.is_match("src/a.toml"));
-        assert!(!toml.is_match("src/a/b.toml"));
-        let rust = globs(&["**/*.rs"]);
-        assert!(rust.is_match("main.rs"));
-        assert!(rust.is_match("crates/foo/src/main.rs"));
-        // A plain path is a glob like any other, not a prefix or suffix.
-        assert!(!globs(&["src"]).is_match("src/main.rs"));
-        assert!(!globs(&["main.rs"]).is_match("crates/foo/src/main.rs"));
-        assert!(globs(&["src/**"]).is_match("src/a/b.rs"));
-        // `\\` escapes everywhere.
-        assert!(globs(&["\\*.rs"]).is_match("*.rs"));
-        assert!(!globs(&["\\*.rs"]).is_match("a.rs"));
-        assert!(WorkspaceGlobs::new(&["[".to_string()]).is_err());
-    }
-
-    #[test]
-    fn test_validate_file_edits() {
-        let edit = |path: &str| LatheFileEdit {
-            path: path.into(),
-            version: None,
-            edits: vec![(0..0, "x".into())],
-        };
-        assert!(validate_file_edits(&[edit("a.rs")]).is_ok());
-        assert!(validate_file_edits(&[]).is_err());
-        assert!(validate_file_edits(&[edit("")]).is_err());
-        assert!(validate_file_edits(&vec![edit("a.rs"); MAX_EDITED_FILES + 1]).is_err());
-    }
-
-    #[test]
-    fn test_watch_files_rules() {
-        let mut state = LatheState::default();
-        assert!(watch_files(&mut state, vec!["**/*.rs".into()]).is_err());
-        state.initializing = true;
-        assert!(watch_files(&mut state, Vec::new()).is_err());
-        assert!(watch_files(&mut state, vec!["[".into()]).is_err());
-        assert!(watch_files(&mut state, vec!["**/*.rs".into()]).is_ok());
-        assert_eq!(state.file_watch_globs, Some(vec!["**/*.rs".to_string()]));
-    }
-}
+mod tests;
