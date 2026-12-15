@@ -511,6 +511,24 @@ async fn test_realfs_atomic_write_non_existing_file(executor: BackgroundExecutor
 }
 
 #[gpui::test]
+async fn test_realfs_hard_link_count(executor: BackgroundExecutor) {
+    let fs = RealFs::new(None, executor);
+    let temp_dir = TempDir::new().unwrap();
+    let first = temp_dir.path().join("first.txt");
+    let second = temp_dir.path().join("second.txt");
+    std::fs::write(&first, "text").unwrap();
+    assert_eq!(fs.hard_link_count(&first).await.unwrap(), 1);
+
+    std::fs::hard_link(&first, &second).unwrap();
+    assert_eq!(fs.hard_link_count(&first).await.unwrap(), 2);
+    assert_eq!(fs.hard_link_count(&second).await.unwrap(), 2);
+
+    std::fs::remove_file(&second).unwrap();
+    assert_eq!(fs.hard_link_count(&first).await.unwrap(), 1);
+    assert!(fs.hard_link_count(&second).await.is_err());
+}
+
+#[gpui::test]
 #[cfg(target_os = "windows")]
 async fn test_realfs_canonicalize(executor: BackgroundExecutor) {
     use util::paths::SanitizedPath;

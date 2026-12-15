@@ -111,6 +111,12 @@ async fn test_create(cx: &mut TestAppContext) {
     expect_refused(create("deep/.env.local", "x", false), "private", cx).await;
     expect_refused(create("../escape.rs", "x", false), "`..`", cx).await;
     expect_refused(create("outdir/new.rs", "x", false), "outside", cx).await;
+    // Through a folder that doesn't exist yet, under the outside link.
+    expect_refused(create("outdir/new/deep.rs", "x", false), "not inside its folder", cx).await;
+    expect_refused(create_folder("outdir/new/deeper"), "not inside its folder", cx).await;
+    expect_refused(copy("a.rs", "outdir/new/copied.rs", false), "not inside its folder", cx).await;
+    expect_refused(rename("b.rs", "outdir/new/b.rs", false), "not inside its folder", cx).await;
+    assert!(!exists(fs.as_ref(), "/outside/new").await);
     assert!(!exists(fs.as_ref(), "/outside/new.rs").await);
     expect_refused(create("link.rs", "x", true), "outside its folder", cx).await;
     expect_refused(create("alias.rs", "x", true), "is a symlink", cx).await;

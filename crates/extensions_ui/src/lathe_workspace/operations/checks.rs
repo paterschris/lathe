@@ -118,7 +118,8 @@ pub(super) async fn check_target(
     // Following a symlink at the end can lead back inside from a folder
     // that's outside, and it's the entry in that folder that would be
     // replaced, so the folder above must be inside on its own. One that
-    // doesn't exist yet is checked through its nearest existing folder.
+    // doesn't exist yet is checked by `check_on_disk` below, through its
+    // nearest existing folder.
     if let Some(parent) = file.abs_path.parent()
         && fs.metadata(parent).await?.is_some()
     {
@@ -173,7 +174,7 @@ pub(super) async fn check_replaceable(
     cx: &mut AsyncApp,
 ) -> Result<()> {
     check_unsaved_replaceable(fs, file, overwrite, cx).await?;
-    if fs.is_symlink(&file.abs_path).await.unwrap_or(false) {
+    if fs.is_symlink(&file.abs_path).await? {
         bail!(
             "{} is a symlink; delete it first to put a file there",
             file.location.abs_path
