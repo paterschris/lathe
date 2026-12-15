@@ -2,6 +2,7 @@ mod add_ai_account_modal;
 pub mod configure_context_server_modal;
 mod manage_ai_accounts_modal;
 mod manage_profiles_modal;
+mod set_ai_account_key_modal;
 mod tool_picker;
 
 pub use add_ai_account_modal::AddAiAccountModal;

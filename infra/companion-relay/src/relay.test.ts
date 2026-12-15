@@ -545,8 +545,8 @@ describe("subscription gate", () => {
   }
 
   let kv: FakeKv;
-  // What RevenueCat says for each device: an expiry, "none", or a failure.
-  let subscriptions: Map<string, string | null | "none" | "down" | "error">;
+  // What RevenueCat says for each device: an expiry (null for lifetime), "none", or a failure ("down" or "error").
+  let subscriptions: Map<string, string | null>;
   let revenueCatCalls: string[];
 
   const env = () => ({ SUBSCRIPTIONS: kv, REVENUECAT_SECRET_KEY: "sk_test", REVENUECAT_WEBHOOK_AUTH: "Bearer hook-secret" });

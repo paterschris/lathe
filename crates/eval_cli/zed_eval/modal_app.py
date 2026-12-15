@@ -20,6 +20,7 @@ from .common import load_json, safe_extract_archive, utc_now, write_json
 from .source import (
     BUILD_TARGET,
     CARGO_ZIGBUILD_VERSION,
+    FULL_SHA_RE,
     RUST_IMAGE,
     RUST_VERSION,
     ZIG_VERSION,
@@ -151,9 +152,11 @@ def output_of(command: list[str]) -> str:
     volumes={"/data": volume},
 )
 def build_eval_cli(build_request: dict[str, Any]) -> dict[str, Any]:
-    def run(command: str, **kwargs: Any) -> None:
-        print(f"+ {command}", flush=True)
-        subprocess.run(command, shell=True, check=True, **kwargs)
+    def run(command: list[str], **kwargs: Any) -> None:
+        print(f"+ {shlex.join(command)}", flush=True)
+        # Commands are argument lists (no shell), and the only request values in
+        # them, base_sha and repo_url, are validated below before any git call.
+        subprocess.run(command, check=True, **kwargs)  # nosec B603 # nosemgrep
 
     reload_volume()
 
@@ -161,6 +164,14 @@ def build_eval_cli(build_request: dict[str, Any]) -> dict[str, Any]:
     source_info = build_request.get("source") or {"type": "git_patch"}
     base_sha = source_info.get("base_sha") or build_request["base_sha"]
     patch = build_request.get("patch") or ""
+    repo_url = source_info.get("repo_url") or REPO_URL
+    # Both reach git as arguments, so reject anything git could take for an
+    # option or a non-https transport. Launchers always resolve base_sha to a
+    # full commit SHA before building.
+    if not FULL_SHA_RE.fullmatch(base_sha):
+        raise ValueError(f"base_sha must be a full commit SHA, got {base_sha!r}")
+    if not repo_url.startswith("https://"):
+        raise ValueError(f"repo_url must be an https URL, got {repo_url!r}")
     build_dir = pathlib.Path("/data/builds") / build_id
     ready_path = build_dir / "READY"
     binary_path = build_dir / "eval-cli"
@@ -229,25 +240,32 @@ def build_eval_cli(build_request: dict[str, Any]) -> dict[str, Any]:
     workdir.mkdir(parents=True, exist_ok=True)
     os.chdir(workdir)
 
-    repo_url = source_info.get("repo_url") or REPO_URL
-    run("git init -q .")
-    run(f"git fetch --depth 1 {shlex.quote(repo_url)} {shlex.quote(base_sha)}")
-    run("git checkout -q FETCH_HEAD")
+    run(["git", "init", "-q", "."])
+    run(["git", "fetch", "--depth", "1", repo_url, base_sha])
+    run(["git", "checkout", "-q", "FETCH_HEAD"])
 
     if patch.strip():
         patch_file = pathlib.Path("/build/source.patch")
         patch_file.write_text(patch)
-        run(f"git apply --stat {shlex.quote(str(patch_file))}")
-        run(f"git apply {shlex.quote(str(patch_file))}")
+        run(["git", "apply", "--stat", str(patch_file)])
+        run(["git", "apply", str(patch_file)])
 
     patch_sha256 = source_info.get("patch_sha256")
 
     run(
-        "cargo zigbuild --release --package eval_cli --target x86_64-unknown-linux-musl"
+        [
+            "cargo",
+            "zigbuild",
+            "--release",
+            "--package",
+            "eval_cli",
+            "--target",
+            "x86_64-unknown-linux-musl",
+        ]
     )
 
     built = workdir / "target/x86_64-unknown-linux-musl/release/eval-cli"
-    run(f"strip {built}")
+    run(["strip", str(built)])
     binary_bytes = built.read_bytes()
     binary_sha256 = hashlib.sha256(binary_bytes).hexdigest()
 
@@ -768,7 +786,8 @@ def run_controller(run_request: dict[str, Any]) -> dict[str, Any]:
             env=environment,
         )
         last_commit = time.time()
-        assert process.stdout is not None
+        if process.stdout is None:
+            raise RuntimeError("harbor process was started without a stdout pipe")
         with log_path.open("a") as log_file:
             for line in process.stdout:
                 print(line, end="", flush=True)

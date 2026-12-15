@@ -1,4 +1,10 @@
 ---
+# Data files that only look like code. Eval fixtures are verbatim model input
+# (copied third-party code and docs), and the k8s environment files are
+# KEY=value lists read by script/lib/deploy-helpers.sh, never executed.
+exclude_paths:
+  - "crates/agent/src/tools/evals/fixtures/**"
+  - "crates/collab/k8s/environments/*.sh"
 engines:
   lizard:
     # Files inherited from upstream Zed (zed-industries/zed). Their size and
