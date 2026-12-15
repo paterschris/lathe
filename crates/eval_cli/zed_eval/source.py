@@ -126,7 +126,7 @@ def resolve_git_ref(ref: str) -> str:
     return git_output(["rev-parse", "--verify", f"{ref}^{{commit}}"])
 
 
-_FULL_SHA_RE = re.compile(r"[0-9a-fA-F]{40}")
+FULL_SHA_RE = re.compile(r"[0-9a-fA-F]{40}")
 
 
 def resolve_remote_ref(repo_url: str, ref: str) -> str:
@@ -138,7 +138,7 @@ def resolve_remote_ref(repo_url: str, ref: str) -> str:
     a network call. For named refs and tags this uses `git ls-remote`, preferring
     the peeled commit of an annotated tag.
     """
-    if _FULL_SHA_RE.fullmatch(ref):
+    if FULL_SHA_RE.fullmatch(ref):
         return ref.lower()
     output = git_output(
         [
