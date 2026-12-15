@@ -119,6 +119,14 @@ PostHog so the maintainer can see which features get used. Only these events are
 sent: app opened, agent thread started, agent message sent, agent turn completed,
 agent tool call authorized, and agent error shown.
 
+Starting with Lathe 1.30, Lathe also sends "Lathe Feature Used" the first time in
+a session you use one of these Lathe-only features: git graph, git explorer,
+merge editor, interactive rebase, pull request review, peek definition, theme
+customizer, mobile devices, extra windows, git undo and Search Everywhere. It
+carries only the feature's name from that fixed list. App opened also says
+whether this is a first launch, a first launch for this release channel, or a
+returning one, and whether you started Lathe with a custom data directory.
+
 Each event carries only the event name, the Lathe version, operating system,
 processor architecture, whether it's a development or release build, and an
 identifier made from a SHA-256 hash of your installation ID. The properties are

@@ -2,6 +2,30 @@
 
 Most recent releases first. Beta releases (`-beta` suffix) ship as GitHub pre-releases and typically batch new features ahead of a stable cut.
 
+## v1.30.0-beta - 2026-12-15
+
+Intel Macs are back. Plus extensions can work with files across the whole workspace now.
+
+### Intel Macs
+
+- **Builds for Intel Macs again.** Every release from here on has `Lathe-<version>-x86_64-macos.dmg` and `.zip` next to the Apple Silicon ones, signed and notarized the same way, plus an Intel remote server. The Homebrew cask only follows stable, so it gets Intel support with 1.30.0.
+
+### Extensions
+
+API `0.2.0-alpha.5`. Both of these are from coledeb:
+
+- Read, find, search, edit and watch files across every open folder, not just the file you're in.
+- Create, copy, move and delete files and folders. That's a new permission, `workspace:manage`, so Lathe asks first.
+
+### Fixes
+
+- The pull request view showed no changes for GitHub PRs too big for GitHub's single-diff endpoint. Those load file by file now. Deleted files show up in PR diffs again too.
+- `brew uninstall --zap lathe` used to delete stock Zed's data and leave Lathe's behind. From the 1.30.0 cask on, it removes Lathe's own folders and preferences instead.
+
+### Usage counts
+
+When metrics are on, Lathe now also counts the first time per session you use a Lathe-only feature (git graph, merge editor, interactive rebase, PR review, Search Everywhere and a few others), so I can tell which ones people actually use. Just the feature name from a fixed list. App opened also says whether it's a first launch. The full list is in [telemetry](https://github.com/paterschris/lathe/blob/main/docs/src/telemetry.md#lathe-usage-counts). `"telemetry": { "metrics": false }` turns all of it off.
+
 ## v1.29.0-beta - 2026-12-10
 
 Mostly merge tool work from coledeb, Git Graph branch filters, and a bigger extension API. Plus a couple of fixes for running Stable and Beta side by side.
