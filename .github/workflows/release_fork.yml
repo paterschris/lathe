@@ -37,10 +37,10 @@ jobs:
           xcodebuild -version
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         # Don't fail the job if the post-step cache save flakes out
         # (intermittent tar/blob-storage issues on Windows in particular).
         # The build artifact has already been uploaded by the time the
@@ -515,7 +515,7 @@ jobs:
       # release ships unsigned, exactly as it did before signing was wired up.
       - name: Azure login for Artifact Signing
         if: vars.LATHE_SIGN_ACCOUNT != ''
-        uses: azure/login@v3
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
