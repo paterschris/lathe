@@ -3535,7 +3535,9 @@ impl Fs for FakeFs {
         let normalized_path = normalize_path(path);
         let parent_path = normalized_path.parent().context("cannot remove the root")?;
         let base_name = normalized_path.file_name().unwrap();
-        let result = if self.is_dir(path).await {
+        // Like the real trash, a symlink to a folder is trashed itself.
+        let is_folder = self.is_dir(path).await && !self.is_symlink(path).await.unwrap_or(false);
+        let result = if is_folder {
             self.remove_dir_inner(path, options).await?
         } else {
             self.remove_file_inner(path, options).await?

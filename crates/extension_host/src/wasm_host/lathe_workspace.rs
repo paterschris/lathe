@@ -80,6 +80,59 @@ pub struct LatheFileEdit {
     pub edits: Vec<(Range<usize>, String)>,
 }
 
+/// Creating, copying, moving or deleting a file or folder; see the
+/// `workspace` interface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LatheFileOperation {
+    CreateFile {
+        path: String,
+        text: String,
+        overwrite: bool,
+    },
+    CreateFolder {
+        path: String,
+    },
+    CopyFile {
+        source: String,
+        target: String,
+        overwrite: bool,
+    },
+    Rename {
+        source: String,
+        target: String,
+        overwrite: bool,
+    },
+    Delete {
+        path: String,
+        permanently: bool,
+    },
+}
+
+impl LatheFileOperation {
+    /// Checks the parts that don't need the files.
+    pub fn validate(&self) -> Result<()> {
+        let paths = match self {
+            Self::CreateFile { path, text, .. } => {
+                if text.len() > MAX_FILE_BYTES {
+                    bail!(
+                        "create-file takes up to {MAX_FILE_BYTES} bytes of text, got {}",
+                        text.len()
+                    );
+                }
+                vec![path]
+            }
+            Self::CreateFolder { path } | Self::Delete { path, .. } => vec![path],
+            Self::CopyFile { source, target, .. } | Self::Rename { source, target, .. } => {
+                vec![source, target]
+            }
+        };
+        if paths.iter().any(|path| path.is_empty()) {
+            bail!("the path is empty");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LatheFileChangeKind {
     Created,
@@ -263,6 +316,45 @@ impl LatheState {
     }
 }
 
+impl WasmState {
+    /// Runs a file operation, with the checks every one of them shares with
+    /// `apply-edit`. Returns where the file or folder now is, if anywhere.
+    async fn file_operation(
+        &mut self,
+        operation: LatheFileOperation,
+    ) -> Result<Option<LatheFileLocation>, String> {
+        self.lathe
+            .require(LatheCapability::WorkspaceWrite)
+            .map_err(|error| error.to_string())?;
+        if !self.lathe.running_command {
+            return Err(
+                "files can only be created, copied, moved or deleted while handling \
+                 something the user did: a command, a view event or a status item click"
+                    .into(),
+            );
+        }
+        operation.validate().map_err(|error| error.to_string())?;
+        let Some(ui) = self.host.lathe_ui() else {
+            return Err("changing files is not available here".to_string());
+        };
+        let window = self.lathe.workspace_window();
+        self.on_main_thread(async move |cx| ui.file_operation(operation, window, cx).await)
+            .await
+            .map_err(|error| format!("{error:#}"))
+    }
+
+    async fn created(
+        &mut self,
+        operation: LatheFileOperation,
+    ) -> wasmtime::Result<Result<wit::FileLocation, String>> {
+        Ok(self.file_operation(operation).await.and_then(|location| {
+            location
+                .map(to_wit_location)
+                .ok_or_else(|| "the operation reported no location".to_string())
+        }))
+    }
+}
+
 fn to_wit_location(location: LatheFileLocation) -> wit::FileLocation {
     wit::FileLocation {
         abs_path: location.abs_path,
@@ -437,6 +529,68 @@ impl wit::Host for WasmState {
         Ok(result.map_err(|error| format!("{error:#}")))
     }
 
+    async fn create_file(
+        &mut self,
+        path: String,
+        text: String,
+        overwrite: bool,
+    ) -> wasmtime::Result<Result<wit::FileLocation, String>> {
+        self.created(LatheFileOperation::CreateFile {
+            path,
+            text,
+            overwrite,
+        })
+        .await
+    }
+
+    async fn create_folder(
+        &mut self,
+        path: String,
+    ) -> wasmtime::Result<Result<wit::FileLocation, String>> {
+        self.created(LatheFileOperation::CreateFolder { path })
+            .await
+    }
+
+    async fn copy_file(
+        &mut self,
+        source: String,
+        target: String,
+        overwrite: bool,
+    ) -> wasmtime::Result<Result<wit::FileLocation, String>> {
+        self.created(LatheFileOperation::CopyFile {
+            source,
+            target,
+            overwrite,
+        })
+        .await
+    }
+
+    async fn rename_path(
+        &mut self,
+        source: String,
+        target: String,
+        overwrite: bool,
+    ) -> wasmtime::Result<Result<wit::FileLocation, String>> {
+        self.created(LatheFileOperation::Rename {
+            source,
+            target,
+            overwrite,
+        })
+        .await
+    }
+
+    async fn delete_path(
+        &mut self,
+        path: String,
+        mode: wit::DeleteMode,
+    ) -> wasmtime::Result<Result<(), String>> {
+        let operation = LatheFileOperation::Delete {
+            path,
+            permanently: matches!(mode, wit::DeleteMode::Permanently),
+        };
+        Ok(self.file_operation(operation).await.map(|_| ()))
+    }
+
     async fn watch_files(&mut self, globs: Vec<String>) -> wasmtime::Result<Result<(), String>> {
         Ok(watch_files(&mut self.lathe, globs).map_err(|error| error.to_string()))
     }
@@ -574,6 +728,45 @@ mod tests {
         assert!(validate_file_edits(&[]).is_err());
         assert!(validate_file_edits(&[edit("")]).is_err());
         assert!(validate_file_edits(&vec![edit("a.rs"); MAX_EDITED_FILES + 1]).is_err());
+    }
+
+    #[test]
+    fn test_validate_file_operations() {
+        assert!(
+            LatheFileOperation::CreateFile {
+                path: "a.rs".into(),
+                text: String::new(),
+                overwrite: false,
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            LatheFileOperation::CreateFile {
+                path: "a.rs".into(),
+                text: "x".repeat(MAX_FILE_BYTES + 1),
+                overwrite: false,
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            LatheFileOperation::Rename {
+                source: "a.rs".into(),
+                target: String::new(),
+                overwrite: false,
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            LatheFileOperation::Delete {
+                path: String::new(),
+                permanently: false,
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]

@@ -301,6 +301,24 @@ impl zed::Extension for TestLatheExtensionV2 {
         })
         .expect("registering workspace-save");
 
+        lathe_extension_api::register_command("workspace-files", "Workspace Files", || {
+            let created = lathe_extension_api::create_file("new.rs", "fn new() {}\n", false)?;
+            let folder = lathe_extension_api::create_folder("dir")?;
+            let copied = lathe_extension_api::copy_file("a.rs", "dir/a.rs", true)?;
+            let moved = lathe_extension_api::rename_path("dir", "moved", false)?;
+            lathe_extension_api::delete_path("moved", lathe_extension_api::DeleteMode::Trash)?;
+            lathe_extension_api::delete_path(
+                "new.rs",
+                lathe_extension_api::DeleteMode::Permanently,
+            )?;
+            let mut view = ViewBuilder::column();
+            for location in [created, folder, copied, moved] {
+                view.text(&location.path, TextStyle::Body);
+            }
+            lathe_extension_api::update_view("workspace-files", &view.build())
+        })
+        .expect("registering workspace-files");
+
         lathe_extension_api::register_command("workspace-read-private", "Read Private", || {
             lathe_extension_api::read_file(".env").map(|_| ())
         })
@@ -337,6 +355,11 @@ impl zed::Extension for TestLatheExtensionV2 {
                         false,
                     );
                     view.text(&format!("edit from event: {result:?}"), TextStyle::Body);
+                    let result = lathe_extension_api::delete_path(
+                        "a.rs",
+                        lathe_extension_api::DeleteMode::Trash,
+                    );
+                    view.text(&format!("delete from event: {result:?}"), TextStyle::Body);
                 }
             }
             lathe_extension_api::update_view("files-changed", &view.build())

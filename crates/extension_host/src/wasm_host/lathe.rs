@@ -29,7 +29,7 @@ use util::ResultExt as _;
 
 pub use super::lathe_workspace::{
     LatheFileChange, LatheFileChangeKind, LatheFileContent, LatheFileEdit, LatheFileLocation,
-    LatheSearchMatch, LatheSearchOptions, LatheSearchResults,
+    LatheFileOperation, LatheSearchMatch, LatheSearchOptions, LatheSearchResults,
 };
 use wasmtime::Store;
 use wasmtime::component::{Component, Linker};

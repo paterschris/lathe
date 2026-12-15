@@ -348,6 +348,18 @@ pub trait LatheUiDelegate: Send + Sync + 'static {
     ) -> gpui::Task<Result<()>> {
         gpui::Task::ready(Err(anyhow!("editing files is not available here")))
     }
+    /// Creates, copies, moves or deletes a file or folder; see the
+    /// `workspace` interface. Already checked with
+    /// [`LatheFileOperation::validate`]. Returns where the file or folder
+    /// now is, except after deleting.
+    fn file_operation(
+        &self,
+        _operation: LatheFileOperation,
+        _window: Option<gpui::AnyWindowHandle>,
+        _cx: &mut AsyncApp,
+    ) -> gpui::Task<Result<Option<LatheFileLocation>>> {
+        gpui::Task::ready(Err(anyhow!("changing files is not available here")))
+    }
 }
 
 /// The most diagnostics `list-diagnostics` returns in one call. Copying more

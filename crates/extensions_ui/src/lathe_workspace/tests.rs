@@ -15,6 +15,7 @@ use super::read::{find_files, read_file, search_text};
 use super::watch::init;
 
 mod edit;
+mod operations;
 mod watch;
 
 async fn setup(cx: &mut TestAppContext) -> (Arc<FakeFs>, Entity<Project>, Entity<Workspace>) {

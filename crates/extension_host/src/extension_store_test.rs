@@ -5135,6 +5135,7 @@ struct FakeLatheUi {
     /// Each `apply-edit` call that got through: whether it saved, and the
     /// window it came from.
     applied_edits: Mutex<Vec<(bool, Option<gpui::AnyWindowHandle>)>>,
+    file_operations: Mutex<Vec<crate::wasm_host::lathe::LatheFileOperation>>,
 }
 
 impl FakeLatheUi {
@@ -5411,6 +5412,22 @@ impl crate::wasm_host::lathe::LatheUiDelegate for FakeLatheUi {
         }
         self.applied_edits.lock().push((save, window));
         gpui::Task::ready(Ok(()))
+    }
+
+    fn file_operation(
+        &self,
+        operation: crate::wasm_host::lathe::LatheFileOperation,
+        _window: Option<gpui::AnyWindowHandle>,
+        _cx: &mut gpui::AsyncApp,
+    ) -> gpui::Task<anyhow::Result<Option<crate::wasm_host::lathe::LatheFileLocation>>> {
+        use crate::wasm_host::lathe::LatheFileOperation::*;
+        let location = match &operation {
+            CreateFile { path, .. } | CreateFolder { path } => Some(Self::fake_location(path)),
+            CopyFile { target, .. } | Rename { target, .. } => Some(Self::fake_location(target)),
+            Delete { .. } => None,
+        };
+        self.file_operations.lock().push(operation);
+        gpui::Task::ready(Ok(location))
     }
 }
 
@@ -5853,6 +5870,46 @@ async fn test_lathe_extension_v0_2_workspace(cx: &mut TestAppContext) {
         vec![false, true]
     );
 
+    run("workspace-files", cx)
+        .await
+        .expect("creating, copying, moving and deleting");
+    {
+        use crate::wasm_host::lathe::LatheFileOperation::*;
+        assert_eq!(
+            *ui.file_operations.lock(),
+            vec![
+                CreateFile {
+                    path: "new.rs".into(),
+                    text: "fn new() {}\n".into(),
+                    overwrite: false,
+                },
+                CreateFolder { path: "dir".into() },
+                CopyFile {
+                    source: "a.rs".into(),
+                    target: "dir/a.rs".into(),
+                    overwrite: true,
+                },
+                Rename {
+                    source: "dir".into(),
+                    target: "moved".into(),
+                    overwrite: false,
+                },
+                Delete {
+                    path: "moved".into(),
+                    permanently: false,
+                },
+                Delete {
+                    path: "new.rs".into(),
+                    permanently: true,
+                },
+            ]
+        );
+    }
+    assert_eq!(
+        view_texts("workspace-files"),
+        vec!["new.rs", "dir", "dir/a.rs", "moved"]
+    );
+
     // Watched files: only the extension's globs, merged per file.
     assert!(store.read_with(cx, |store, _| store.wants_lathe_file_changes()));
     let change = |path: &str, kind| LatheFileChange {
@@ -5917,7 +5974,15 @@ async fn test_lathe_extension_v0_2_workspace(cx: &mut TestAppContext) {
                 && text.contains("something the user did")),
         "{texts:?}"
     );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("delete from event: Err")
+                && text.contains("something the user did")),
+        "{texts:?}"
+    );
     assert_eq!(ui.applied_edits.lock().len(), edits_before);
+    assert_eq!(ui.file_operations.lock().len(), 6);
 
     // A handler that runs out of time is interrupted and the extension
     // reloaded. Changes it never handled reach the new instance: those that

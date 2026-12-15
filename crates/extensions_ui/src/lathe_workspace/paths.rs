@@ -82,7 +82,7 @@ pub(super) fn location_in(worktree: &Worktree, path: &RelPath) -> LatheFileLocat
     }
 }
 
-fn local_projects(cx: &App) -> Vec<Entity<Project>> {
+pub(super) fn local_projects(cx: &App) -> Vec<Entity<Project>> {
     cx.try_global::<LatheWorkspaceState>()
         .map(|state| {
             state
@@ -165,9 +165,43 @@ pub(super) fn resolve(
             .with_context(|| format!("{path:?} is not a valid relative path"))?
             .into_arc();
         let worktrees = project.read(cx).visible_worktrees(cx).collect::<Vec<_>>();
-        let found = worktrees
-            .iter()
-            .find(|worktree| worktree.read(cx).entry_for_path(&relative).is_some());
+        let has = |worktree: &&Entity<Worktree>, path: &RelPath| {
+            worktree.read(cx).entry_for_path(path).is_some()
+        };
+        let has_folder = |worktree: &&Entity<Worktree>, path: &RelPath| {
+            worktree
+                .read(cx)
+                .entry_for_path(path)
+                .is_some_and(|entry| entry.is_dir())
+        };
+        let found = match worktrees.iter().find(|worktree| has(worktree, &relative)) {
+            Some(worktree) => Some(worktree),
+            // A path that doesn't exist yet, for a file about to be created,
+            // is placed by the nearest folder above it that does, as long as
+            // only one open folder has it.
+            None => {
+                let mut found = None;
+                for ancestor in relative.ancestors().skip(1) {
+                    if ancestor.is_empty() {
+                        break;
+                    }
+                    let mut matching = worktrees
+                        .iter()
+                        .filter(|worktree| has_folder(worktree, ancestor));
+                    if let Some(worktree) = matching.next() {
+                        if matching.next().is_some() {
+                            bail!(
+                                "{path:?} could be in more than one folder open in the \
+                                 window; use an absolute path"
+                            );
+                        }
+                        found = Some(worktree);
+                        break;
+                    }
+                }
+                found
+            }
+        };
         let worktree = match (found, worktrees.as_slice()) {
             (Some(worktree), _) => worktree.clone(),
             // Files in ignored folders aren't scanned, so with one folder
