@@ -7,7 +7,7 @@ There's a second reason this page exists. Every entry below is fork code sitting
 Roughly ordered by how far each one is from stock Zed. One caveat on the git entry: upstream already has a commit graph, a tabbed git panel, worktree support, and single-file history, so that section only covers what Lathe puts on top of them.
 
 1. [Mobile development](#mobile-development-expo--react-native) - a panel for Expo and bare React Native projects
-2. [Extensions](#extensions) - an extension API past Zed's (commands, buffer edits, file events, terminal tasks, and in the 0.2 alpha, panels, previews and editor highlights) behind per-extension permissions, more registries, install from a URL, disable and recommend extensions
+2. [Extensions](#extensions) - an extension API past Zed's (commands, buffer edits, file events, terminal tasks, and in the 0.2 alpha, panels, previews and editor highlights) behind per-extension permissions, more registries, install from a URL, disable and recommend extensions. [Build your own](#build-your-own) from the template
 3. [Merge conflicts and interactive rebase](#merge-conflicts-and-interactive-rebase) - a conflict resolution tab, a three-way merge editor with checkboxes that also merges files without conflict markers, a rebase dialog you can reorder, drag-and-drop rebase
 4. [Pull request reviews](#pull-request-reviews) - GitHub, GitLab, Bitbucket, in the editor, with several accounts per host
 5. [Code navigation](#code-navigation) - definitions and references open in a peek instead of a new tab
@@ -50,6 +50,14 @@ Open a C# file and start the debugger: Lathe lists a `dotnet run` entry for ever
 
 Zed extensions run in Lathe exactly as they do in Zed. On top of that, Lathe has its own extension API that lets an extension do things Zed's won't: add commands, read and edit the file you're in, react to files being opened or saved, and run commands in a terminal. It's an extra crate, [`lathe_extension_api`](https://crates.io/crates/lathe_extension_api) on crates.io ([API docs](https://docs.rs/lathe_extension_api)), that sits next to `zed_extension_api` in the same extension, so one extension can use both.
 
+### Build your own
+
+Start from **[lathe-extension-template](https://github.com/paterschris/lathe-extension-template)**. Click **Use this template** on GitHub and you've got a working Rust extension: a language-server starter, and in `examples/lathe-command`, a Lathe-only command built on the API. Install the folder with **Install Dev Extension** on the Extensions page; dev extensions get their permissions without asking, since that folder's yours.
+
+- Every call and permission is in the crate's [README](../crates/lathe_extension_api/README.md). [docs.rs](https://docs.rs/lathe_extension_api) has the API reference.
+- The sections below cover what an extension can do and which permission each part needs.
+- Finished? Get it into Lathe's registry with a pull request to [lathe-extensions](https://github.com/paterschris/lathe-extensions). I review those. Steps are in its [CONTRIBUTING.md](https://github.com/paterschris/lathe-extensions/blob/main/CONTRIBUTING.md).
+
 ### What an extension can do
 
 - **Commands.** Registered commands show up in the command palette under the extension's name. Bind one to a key with `["extension::RunCommand", { "extension_id": "...", "command": "..." }]`.
@@ -80,8 +88,7 @@ Each of those abilities is a separate capability the extension has to declare in
 - **More registries.** `extension_registries` lists static `index.json` registries to search next to Zed's. Lathe's own registry is on the list by default. Results are merged by extension id, and if Zed's API is down the list still fills from the others. Indexes are cached, so the Extensions page works offline, and downloads are checked against the sha256 in the index.
 - **Install from a URL.** Paste a `.tar.gz` or a git URL into the Extensions page's search box to install from it.
 - **Lathe-only extensions** declare `requires = ["lathe"]` and get a **Lathe** chip on their card. Registry cards leave out the download count, since static registries don't have one.
-- **Building your own.** Start from [lathe-extension-template](https://github.com/paterschris/lathe-extension-template). It has a language-server starter and, in `examples/lathe-command`, a Lathe-only command built on the API. The crate's [README](../crates/lathe_extension_api/README.md) covers every call and permission.
-- **Submitting to the registry.** Extensions get into Lathe's registry by pull request to [lathe-extensions](https://github.com/paterschris/lathe-extensions), reviewed by the maintainer. The steps are in its [CONTRIBUTING.md](https://github.com/paterschris/lathe-extensions/blob/main/CONTRIBUTING.md).
+- **Your own.** See [Build your own](#build-your-own) above.
 
 ### Managing installed extensions
 

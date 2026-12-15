@@ -40,6 +40,10 @@ Roughly ordered by how far each one is from stock Zed. One caveat on the git ent
 
 Screenshots and the long version live in **[docs/features.md](docs/features.md)**.
 
+### Build an extension
+
+Want something Lathe doesn't do? Odds are an extension can do it, no fork needed. Start from **[lathe-extension-template](https://github.com/paterschris/lathe-extension-template)** (hit **Use this template** on GitHub). It's a Rust extension with a language-server starter, plus a Lathe-only command in `examples/lathe-command` built on [`lathe_extension_api`](https://crates.io/crates/lathe_extension_api). What the API can do and which permissions each part needs: [docs/features.md#extensions](docs/features.md#extensions). Done? Open a PR to [lathe-extensions](https://github.com/paterschris/lathe-extensions) to get it into the registry.
+
 ## Install
 
 ### Homebrew (recommended)
@@ -186,7 +190,7 @@ All upstream license terms are preserved. See the individual `LICENSE-*` files a
 
 ## Contributing
 
-It's mostly a personal fork, but I'd like it to keep Zed's open-source feel. Hit a bug, want a tweak, have an idea that fits? Open an issue or a PR. [CONTRIBUTING.md](CONTRIBUTING.md) has the inherited Zed guidelines; Lathe-specific conventions are in [CLAUDE.md](CLAUDE.md) and `.rules`.
+It's mostly a personal fork, but I'd like it to keep Zed's open-source feel. Hit a bug, want a tweak, have an idea that fits? Open an issue or a PR. If the idea works as an extension, that's usually the faster route: [build one from the template](#build-an-extension) and it ships on your schedule, not mine. [CONTRIBUTING.md](CONTRIBUTING.md) has the inherited Zed guidelines; Lathe-specific conventions are in [CLAUDE.md](CLAUDE.md) and `.rules`.
 
 ## Releasing
 
