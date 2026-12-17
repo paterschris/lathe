@@ -92,27 +92,56 @@ impl ExtensionViewHost {
                 tooltip,
                 disabled,
             } => {
-                let mut button = Button::new(element_id(&self.view_id, id), label.to_string())
-                    .disabled(*disabled)
-                    .on_click(cx.listener({
-                        let id = id.clone();
-                        move |this, _, _, cx| this.emit(id.clone(), ViewEvent::Clicked, cx)
-                    }));
-                if let Some(icon) = icon.as_deref().and_then(icon_name) {
-                    button = button.start_icon(Icon::new(icon).size(IconSize::Small));
-                }
-                if let Some(tooltip) = tooltip {
-                    button = button.tooltip(Tooltip::text(tooltip.to_string()));
-                }
-                self.focusable_wrapper(
-                    id,
-                    *disabled,
-                    ViewEvent::Clicked,
-                    button.into_any_element(),
-                    cx,
-                )
+                let on_click = cx.listener({
+                    let id = id.clone();
+                    move |this, _, _, cx| this.emit(id.clone(), ViewEvent::Clicked, cx)
+                });
+                let icon_spec = icon.as_deref().unwrap_or_default();
+                let button = match icon_name(icon_spec) {
+                    // No label: a compact icon button, muted unless toned, as
+                    // in Lathe's own panels.
+                    Some(icon) if label.is_empty() => {
+                        let mut button = IconButton::new(element_id(&self.view_id, id), icon)
+                            .icon_size(IconSize::Small)
+                            .icon_color(icon_color(icon_spec, Color::Muted))
+                            .disabled(*disabled)
+                            .on_click(on_click);
+                        if let Some(tooltip) = tooltip {
+                            button = button.tooltip(Tooltip::text(tooltip.to_string()));
+                        }
+                        button.into_any_element()
+                    }
+                    icon => {
+                        let mut button =
+                            Button::new(element_id(&self.view_id, id), label.to_string())
+                                .disabled(*disabled)
+                                .on_click(on_click);
+                        if let Some(icon) = icon {
+                            button = button.start_icon(
+                                Icon::new(icon)
+                                    .size(IconSize::Small)
+                                    .color(icon_color(icon_spec, Color::Default)),
+                            );
+                        }
+                        if let Some(tooltip) = tooltip {
+                            button = button.tooltip(Tooltip::text(tooltip.to_string()));
+                        }
+                        button.into_any_element()
+                    }
+                };
+                self.focusable_wrapper(id, *disabled, ViewEvent::Clicked, button, cx)
             }
-            kind @ NodeKind::ListItem { .. } => self.render_list_item(kind, cx),
+            kind @ NodeKind::ListItem { .. } => {
+                let item = self.render_list_item(kind, cx);
+                // In a row, a list item takes the room its siblings leave, so
+                // its detail lines up at the right edge as it does in a column
+                // instead of trailing the label.
+                if in_row {
+                    div().flex_1().min_w_0().child(item).into_any_element()
+                } else {
+                    item
+                }
+            }
             NodeKind::Checkbox {
                 id,
                 label,
@@ -256,7 +285,10 @@ impl ExtensionViewHost {
                     .into_any_element()
             }
             NodeKind::Icon(name) => match icon_name(name) {
-                Some(icon) => Icon::new(icon).size(IconSize::Small).into_any_element(),
+                Some(icon) => Icon::new(icon)
+                    .size(IconSize::Small)
+                    .color(icon_color(name, Color::Default))
+                    .into_any_element(),
                 None => div().into_any_element(),
             },
             NodeKind::Divider => {

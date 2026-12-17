@@ -155,6 +155,14 @@ pub(super) fn take(recorded: &Recorded) -> Vec<(String, ViewEvent)> {
 fn test_icon_names() {
     assert_eq!(icon_name("plus"), Some(IconName::Plus));
     assert_eq!(icon_name("not_an_icon"), None);
+    assert_eq!(icon_name("check:success"), Some(IconName::Check));
+    assert_eq!(icon_name("check:not_a_tone"), Some(IconName::Check));
+
+    assert_eq!(icon_color("check", Color::Muted), Color::Muted);
+    assert_eq!(icon_color("check:success", Color::Muted), Color::Success);
+    assert_eq!(icon_color("stop:error", Color::Muted), Color::Error);
+    assert_eq!(icon_color("check:neutral", Color::Muted), Color::Default);
+    assert_eq!(icon_color("check:not_a_tone", Color::Muted), Color::Muted);
 }
 
 #[gpui::test]
