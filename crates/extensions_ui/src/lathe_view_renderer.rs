@@ -32,8 +32,8 @@ use gpui::{
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
 use ui::{
     Button, Checkbox, Chip, ContextMenu, Divider, DropdownMenu, Headline, HeadlineSize, Icon,
-    IconName, IconSize, Label, LabelCommon as _, LabelSize, ListItem, ListItemSpacing, ProgressBar,
-    SpinnerLabel, ToggleState, Tooltip, h_flex, prelude::*, right_click_menu, v_flex,
+    IconButton, IconName, IconSize, Label, LabelCommon as _, LabelSize, ListItem, ListItemSpacing,
+    ProgressBar, SpinnerLabel, ToggleState, Tooltip, h_flex, prelude::*, right_click_menu, v_flex,
 };
 use util::ResultExt as _;
 
@@ -381,10 +381,35 @@ pub(crate) fn tone_color(tone: Tone) -> Color {
     }
 }
 
-/// Lathe's icon for a snake_case name such as `"plus"` or `"file_code"`.
-/// Unknown names render nothing rather than failing the view.
-pub fn icon_name(name: &str) -> Option<IconName> {
-    IconName::from_str(name).ok()
+/// Splits an extension's icon string, such as `"check"` or `"check:success"`,
+/// into the icon's name and the tone it asked for. Tones are a suffix rather
+/// than a field so extensions built against earlier 0.2 alphas, whose view
+/// records have no tone for icons, keep loading.
+fn split_icon(spec: &str) -> (&str, Option<Tone>) {
+    let Some((name, tone)) = spec.split_once(':') else {
+        return (spec, None);
+    };
+    let tone = match tone {
+        "neutral" => Tone::Neutral,
+        "accent" => Tone::Accent,
+        "success" => Tone::Success,
+        "warning" => Tone::Warning,
+        "error" => Tone::Error,
+        _ => return (name, None),
+    };
+    (name, Some(tone))
+}
+
+/// Lathe's icon for a snake_case name such as `"plus"` or `"file_code"`,
+/// ignoring any `:tone` suffix. Unknown names render nothing rather than
+/// failing the view.
+pub fn icon_name(spec: &str) -> Option<IconName> {
+    IconName::from_str(split_icon(spec).0).ok()
+}
+
+/// The color an icon string asks for with its `:tone` suffix, or `default`.
+pub(crate) fn icon_color(spec: &str, default: Color) -> Color {
+    split_icon(spec).1.map_or(default, tone_color)
 }
 
 #[cfg(test)]

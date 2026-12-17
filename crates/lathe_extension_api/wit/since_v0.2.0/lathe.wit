@@ -41,8 +41,12 @@ interface views {
         /// Sent back in `view-handler.on-view-event` when clicked. Unique
         /// within the view.
         id: string,
+        /// Empty for a compact icon-only button (muted unless its icon has a
+        /// tone); give it a tooltip.
         label: string,
-        /// One of Lathe's icon names, e.g. "plus", or none.
+        /// One of Lathe's icon names, e.g. "plus", or none. Like every icon
+        /// in a view, it takes a `:tone` suffix to color it, e.g.
+        /// "stop:error"; the tones are those of `tone`.
         icon: option<string>,
         tooltip: option<string>,
         disabled: bool,
@@ -54,6 +58,8 @@ interface views {
         id: string,
         label: string,
         detail: option<string>,
+        /// An icon name, muted unless it has a `:tone` suffix such as
+        /// "check:success".
         icon: option<string>,
         tooltip: option<string>,
         /// Shown highlighted, e.g. the item a panel has open.
@@ -140,7 +146,8 @@ interface views {
     variant node-kind {
         /// Lays its children out top to bottom.
         column,
-        /// Lays its children out left to right.
+        /// Lays its children out left to right. A list item in a row takes
+        /// the width its siblings leave, e.g. after a few icon buttons.
         row,
         /// A column that scrolls when its children don't fit, sideways too:
         /// rows keep their full width rather than being cut off.
@@ -158,6 +165,8 @@ interface views {
         /// 20,000 characters. Clicking a link opens http, https and mailto
         /// links; other links do nothing.
         markdown(string),
+        /// An icon name, optionally with a `:tone` suffix such as
+        /// "warning:warning".
         icon(string),
         divider,
         /// Takes up the remaining space in its row or column.

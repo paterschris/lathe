@@ -108,11 +108,13 @@ impl ExtensionViewHost {
             .disabled(*disabled)
             .indent_level(indent_levels)
             .indent_step_size(TREE_INDENT_STEP)
-            .start_slot::<Icon>(
-                icon.as_deref()
-                    .and_then(icon_name)
-                    .map(|icon| Icon::new(icon).size(IconSize::Small).color(Color::Muted)),
-            )
+            .start_slot::<Icon>(icon.as_deref().and_then(|spec| {
+                icon_name(spec).map(|icon| {
+                    Icon::new(icon)
+                        .size(IconSize::Small)
+                        .color(icon_color(spec, Color::Muted))
+                })
+            }))
             // The detail is laid out with the label rather than in
             // `ListItem`'s end slot, which is the part that gets clipped when
             // the row is too narrow. Here the label gives way, with an
