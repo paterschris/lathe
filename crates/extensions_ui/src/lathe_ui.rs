@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use extension_host::ExtensionStore;
 use extension_host::wasm_host::lathe::{
     LatheBufferEvent, LatheCapability, LatheLocation, LatheStatusItem, LatheSurfaceEvent,
@@ -89,7 +89,10 @@ pub fn init(cx: &mut App) {
         status_texts.update(cx, |status_texts, cx| {
             let before = status_texts.texts.len();
             status_texts.texts.retain(|id, _| loaded.contains(id));
-            if status_texts.texts.len() != before {
+            let loaded: HashSet<Arc<str>> = loaded.iter().cloned().collect();
+            let loaded_changed = status_texts.loaded.as_ref() != Some(&loaded);
+            status_texts.loaded = Some(loaded);
+            if status_texts.texts.len() != before || loaded_changed {
                 cx.notify();
             }
         });
