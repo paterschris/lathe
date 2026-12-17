@@ -405,13 +405,14 @@ impl<S: Side> ExtensionPanels<S> {
                         this.select(extension_id.clone(), panel_id.clone(), window, cx)
                     }
                 }));
-                if let Some(icon) = available
-                    .panel
-                    .icon
-                    .as_deref()
-                    .and_then(crate::lathe_view_renderer::icon_name)
+                if let Some(spec) = available.panel.icon.as_deref()
+                    && let Some(icon) = crate::lathe_view_renderer::icon_name(spec)
                 {
-                    button = button.start_icon(Icon::new(icon).size(IconSize::Small));
+                    button = button.start_icon(
+                        Icon::new(icon)
+                            .size(IconSize::Small)
+                            .color(crate::lathe_view_renderer::icon_color(spec, Color::Default)),
+                    );
                 }
                 button
             }))

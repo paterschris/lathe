@@ -217,6 +217,105 @@ async fn test_long_rows_scroll_sideways(cx: &mut TestAppContext) {
     );
 }
 
+fn list_item(id: &str, label: &str, detail: &str) -> Node {
+    leaf(NodeKind::ListItem {
+        id: id.into(),
+        label: label.into(),
+        detail: Some(detail.into()),
+        icon: None,
+        tooltip: None,
+        selected: false,
+        disabled: false,
+        indent: 0,
+        disclosure: Disclosure::None,
+        menu: Vec::new(),
+    })
+}
+
+fn button(id: &str, label: &str, icon: &str) -> Node {
+    leaf(NodeKind::Button {
+        id: id.into(),
+        label: label.into(),
+        icon: Some(icon.into()),
+        tooltip: Some("tip".into()),
+        disabled: false,
+    })
+}
+
+#[gpui::test]
+async fn test_list_item_in_a_row_lines_its_detail_up_with_the_column(cx: &mut TestAppContext) {
+    init_test(cx);
+    // `[icon button] [list item]` in a row, under a list item in the column:
+    // the row's detail ends where the column item's does, rather than right
+    // after its label.
+    let view = validate(vec![
+        Node {
+            kind: NodeKind::Column,
+            children: vec![1, 2],
+        },
+        list_item("header", "Workflows", "7"),
+        Node {
+            kind: NodeKind::Row,
+            children: vec![3, 4],
+        },
+        button("open", "", "file_code:success"),
+        list_item("workflow", "CI", "succeeded"),
+    ])
+    .expect("valid view");
+    let (_host, _views, _recorded, cx) = open(view, cx);
+    cx.simulate_resize(gpui::size(px(420.), px(300.)));
+    cx.run_until_parked();
+    let header = cx
+        .debug_bounds("lathe-view-detail-header")
+        .expect("header detail");
+    let workflow = cx
+        .debug_bounds("lathe-view-detail-workflow")
+        .expect("row detail");
+    assert!(
+        (header.right() - workflow.right()).abs() <= px(1.),
+        "the details end together: column {:?}, row {:?}",
+        header,
+        workflow
+    );
+}
+
+#[gpui::test]
+async fn test_empty_label_button_is_a_compact_icon_button(cx: &mut TestAppContext) {
+    init_test(cx);
+    let view = validate(vec![
+        Node {
+            kind: NodeKind::Row,
+            children: vec![1, 2],
+        },
+        button("icon-only", "", "stop:error"),
+        button("labeled", "Stop", "stop:error"),
+    ])
+    .expect("valid view");
+    let (_host, _views, recorded, cx) = open(view, cx);
+    let icon_only = cx
+        .debug_bounds("lathe-view-element-icon-only")
+        .expect("icon-only button");
+    let labeled = cx
+        .debug_bounds("lathe-view-element-labeled")
+        .expect("labeled button");
+    assert!(
+        icon_only.size.width < labeled.size.width,
+        "the icon-only button ({:?}) is narrower than the labeled one ({:?})",
+        icon_only.size.width,
+        labeled.size.width
+    );
+    assert!(
+        icon_only.size.width <= px(32.),
+        "the icon-only button is compact ({:?})",
+        icon_only.size.width
+    );
+    click("icon-only", cx);
+    assert_eq!(
+        take(&recorded),
+        [("icon-only".to_string(), ViewEvent::Clicked)]
+    );
+}
+
 #[gpui::test]
 async fn test_detail_stays_whole_when_the_label_is_too_long(cx: &mut TestAppContext) {
     init_test(cx);

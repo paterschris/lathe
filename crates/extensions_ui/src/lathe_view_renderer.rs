@@ -32,8 +32,8 @@ use gpui::{
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
 use ui::{
     Button, Checkbox, Chip, ContextMenu, Divider, DropdownMenu, Headline, HeadlineSize, Icon,
-    IconButton, IconName, IconSize, Label, LabelCommon as _, LabelSize, ListItem, ListItemSpacing, ProgressBar,
-    SpinnerLabel, ToggleState, Tooltip, h_flex, prelude::*, right_click_menu, v_flex,
+    IconButton, IconName, IconSize, Label, LabelCommon as _, LabelSize, ListItem, ListItemSpacing,
+    ProgressBar, SpinnerLabel, ToggleState, Tooltip, h_flex, prelude::*, right_click_menu, v_flex,
 };
 use util::ResultExt as _;
 
