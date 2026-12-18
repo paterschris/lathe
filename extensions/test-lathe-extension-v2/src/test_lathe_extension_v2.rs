@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use lathe_extension_api::{
-    DecorationStyle, DockSide, StatusItem, SurfaceEvent, TextStyle, Tone, ViewBuilder, ViewEvent,
+    DecorationStyle, DockSide, ImageFormat, StatusItem, SurfaceEvent, TextStyle, Tone, ViewBuilder,
+    ViewEvent,
 };
 
 const FILE_COUNT: u32 = 250;
@@ -47,6 +48,11 @@ fn counter_view(state: &State) -> lathe_extension_api::View {
         .progress(None, Some("Working"))
         .virtual_list("files", FILE_COUNT, 0)
         .markdown("**Bold** and [a link](https://lathe-ide.com)")
+        .image(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2"/>"#.to_vec(),
+            ImageFormat::Svg,
+            Some("A box"),
+        )
         .toned_text(
             &format!(
                 "filter={} submitted={} hidden={} menu={} sort={} shown={} open_from_event={}",

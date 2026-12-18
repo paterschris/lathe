@@ -143,6 +143,23 @@ interface views {
         label: option<string>,
     }
 
+    enum image-format {
+        svg,
+        png,
+        jpeg,
+        webp,
+    }
+
+    record image-node {
+        /// The image file's contents, such as the bytes of a `.svg` or `.png`
+        /// file. All the images in one view can add up to 8 MB.
+        data: list<u8>,
+        format: image-format,
+        /// What the image shows. Lathe shows it instead of the image when the
+        /// image can't be drawn. Up to 2,000 characters.
+        alt: option<string>,
+    }
+
     variant node-kind {
         /// Lays its children out top to bottom.
         column,
@@ -171,6 +188,14 @@ interface views {
         divider,
         /// Takes up the remaining space in its row or column.
         spacer,
+        /// An image, drawn at its own size but shrunk to fit the width it's
+        /// given, keeping its shape. As a direct child of a `scroll` it keeps
+        /// its full size and the user scrolls to see all of it. Lathe draws it
+        /// again only when its bytes change, so sending the same image with
+        /// every update is cheap. Needs `lathe_extension_api` 0.2.0-alpha.6
+        /// and a Lathe that supports it; older Lathe builds won't load the
+        /// extension.
+        image(image-node),
     }
 
     record node {

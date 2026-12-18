@@ -219,7 +219,7 @@ pub(crate) async fn provide_rows(
 pub(super) fn to_lathe_view(
     view: v0_2_0::lathe::extension0_2_0::views::View,
 ) -> Result<super::super::lathe_views::LatheView> {
-    use super::super::lathe_views::{Node, NodeKind, SelectOption, TextStyle, validate};
+    use super::super::lathe_views::{Node, NodeKind, SelectOption, TextStyle, ViewImage, validate};
     use v0_2_0::lathe::extension0_2_0::views as wit_views;
     let nodes = view
         .nodes
@@ -290,6 +290,18 @@ pub(super) fn to_lathe_view(
                 wit_views::NodeKind::Icon(name) => NodeKind::Icon(name.into()),
                 wit_views::NodeKind::Divider => NodeKind::Divider,
                 wit_views::NodeKind::Spacer => NodeKind::Spacer,
+                wit_views::NodeKind::Image(image) => NodeKind::Image {
+                    image: ViewImage::new(
+                        match image.format {
+                            wit_views::ImageFormat::Svg => gpui::ImageFormat::Svg,
+                            wit_views::ImageFormat::Png => gpui::ImageFormat::Png,
+                            wit_views::ImageFormat::Jpeg => gpui::ImageFormat::Jpeg,
+                            wit_views::ImageFormat::Webp => gpui::ImageFormat::Webp,
+                        },
+                        image.data,
+                    ),
+                    alt: image.alt.map(Into::into),
+                },
             },
             children: node.children,
         })

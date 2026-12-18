@@ -270,9 +270,9 @@ pub use wit::lathe::extension0_2_0::surfaces::{
     DockSide, PanelSpec, PreviewFile, PreviewSpec, StatusItem, SurfaceEvent,
 };
 pub use wit::lathe::extension0_2_0::views::{
-    BadgeNode, ButtonNode, CheckboxNode, Disclosure, ListItemNode, Location, MenuEntry, Node,
-    NodeKind, ProgressNode, SelectNode, SelectOption, TextInputNode, TextNode, TextStyle, Tone,
-    View, ViewEvent, VirtualListNode,
+    BadgeNode, ButtonNode, CheckboxNode, Disclosure, ImageFormat, ImageNode, ListItemNode,
+    Location, MenuEntry, Node, NodeKind, ProgressNode, SelectNode, SelectOption, TextInputNode,
+    TextNode, TextStyle, Tone, View, ViewEvent, VirtualListNode,
 };
 
 /// Sets the handler that supplies rows of virtual lists. It receives the view

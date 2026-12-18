@@ -1,0 +1,139 @@
+// The `views` types of lathe:extension@0.2.0 as they were through
+// lathe_extension_api 0.2.0-alpha.5, before `node-kind` gained `image`.
+// Extensions built with those versions import `update-view` with this
+// `view` type, and wasmtime only links a variant with exactly the cases the
+// import names, so the host keeps a second `update-view` for them. Never
+// change this file: it has to match what those extensions were built with.
+package lathe:extension@0.2.0;
+
+interface views {
+    enum text-style {
+        body,
+        muted,
+        heading,
+        code,
+    }
+
+    enum tone {
+        neutral,
+        accent,
+        success,
+        warning,
+        error,
+    }
+
+    enum disclosure {
+        none,
+        collapsed,
+        expanded,
+    }
+
+    record text-node {
+        text: string,
+        style: text-style,
+        tone: tone,
+    }
+
+    record button-node {
+        id: string,
+        label: string,
+        icon: option<string>,
+        tooltip: option<string>,
+        disabled: bool,
+    }
+
+    record list-item-node {
+        id: string,
+        label: string,
+        detail: option<string>,
+        icon: option<string>,
+        tooltip: option<string>,
+        selected: bool,
+        disabled: bool,
+        indent: u8,
+        disclosure: disclosure,
+        menu: list<menu-entry>,
+    }
+
+    record menu-entry {
+        id: string,
+        label: string,
+    }
+
+    record text-input-node {
+        id: string,
+        value: string,
+        placeholder: option<string>,
+        disabled: bool,
+    }
+
+    record checkbox-node {
+        id: string,
+        label: string,
+        checked: bool,
+        disabled: bool,
+    }
+
+    record badge-node {
+        text: string,
+        tone: tone,
+    }
+
+    record select-option {
+        value: string,
+        label: string,
+    }
+
+    record select-node {
+        id: string,
+        options: list<select-option>,
+        selected: option<string>,
+        placeholder: option<string>,
+        disabled: bool,
+    }
+
+    record virtual-list-node {
+        id: string,
+        row-count: u32,
+        revision: u32,
+    }
+
+    record progress-node {
+        fraction: option<f32>,
+        label: option<string>,
+    }
+
+    variant node-kind {
+        column,
+        row,
+        scroll,
+        text(text-node),
+        button(button-node),
+        list-item(list-item-node),
+        text-input(text-input-node),
+        checkbox(checkbox-node),
+        badge(badge-node),
+        select(select-node),
+        virtual-list(virtual-list-node),
+        progress(progress-node),
+        markdown(string),
+        icon(string),
+        divider,
+        spacer,
+    }
+
+    record node {
+        kind: node-kind,
+        children: list<u32>,
+    }
+
+    record view {
+        nodes: list<node>,
+    }
+
+    update-view: func(view-id: string, view: view) -> result<_, string>;
+}
+
+world legacy-views {
+    import views;
+}

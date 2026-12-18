@@ -13,8 +13,9 @@ path = "src/test_lathe_extension_v2_alpha1.rs"
 crate-type = ["cdylib"]
 test = false
 
-# Pinned to the published alpha, from before `diagnostics-handler` existed, so
-# the host keeps loading extensions built against it.
+# Pinned to the published alpha, from before `diagnostics-handler` existed and
+# before `node-kind` had `image`, so the host keeps loading extensions built
+# against it.
 [dependencies]
 lathe_extension_api = "=0.2.0-alpha.1"
 zed_extension_api = "0.7.0"

@@ -233,6 +233,17 @@ impl ViewBuilder {
         self
     }
 
+    /// An image from a file's bytes, such as SVG a tool wrote. `alt` is
+    /// shown instead when the image can't be drawn.
+    pub fn image(&mut self, data: Vec<u8>, format: ImageFormat, alt: Option<&str>) -> &mut Self {
+        self.push(NodeKind::Image(ImageNode {
+            data,
+            format,
+            alt: alt.map(str::to_string),
+        }));
+        self
+    }
+
     /// Adds a nested row or column and fills it with `contents`.
     pub fn nested(&mut self, row: bool, contents: impl FnOnce(&mut Self)) -> &mut Self {
         self.container(if row { NodeKind::Row } else { NodeKind::Column }, contents)

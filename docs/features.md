@@ -67,9 +67,9 @@ Start from **[lathe-extension-template](https://github.com/paterschris/lathe-ext
 - **Terminal tasks.** Commands run as ordinary Lathe tasks in a terminal tab. Starting one with the same label as a task that's still running waits for it and reuses its tab, so saving three times doesn't stack up three terminals.
 - **Settings.** `extension_settings.<extension id>` holds an extension's own settings, which it reads as JSON. A project's `.zed/settings.json` can set them too, but only once you've trusted the project.
 
-API 0.2 is in Lathe 1.20 beta and 1.22 stable onward. It's still an alpha that can change between releases, so pin it exactly with `lathe_extension_api = "=0.2.0-alpha.5"`. It adds:
+API 0.2 is in Lathe 1.20 beta and 1.22 stable onward. It's still an alpha that can change between releases, so pin it exactly with `lathe_extension_api = "=0.2.0-alpha.6"`. It adds:
 
-- **Views**: an extension describes a small UI (text, buttons, list items and trees, text inputs, checkboxes, dropdowns, right-click menus, progress, markdown, and virtual lists that load rows as you scroll) and Lathe draws it with its own components so it follows the theme.
+- **Views**: an extension describes a small UI (text, buttons, list items and trees, text inputs, checkboxes, dropdowns, right-click menus, progress, markdown, images (SVG, PNG, JPEG and WebP, new in 0.2.0-alpha.6), and virtual lists that load rows as you scroll) and Lathe draws it with its own components so it follows the theme.
 - **File previews**: an extension can register a preview for file types (say `package.json`). On a matching file, click the extension button in the editor toolbar (or run "<Extension>: <Preview>" from the command palette) and the preview opens in a tab beside the editor, which stays open for editing. It redraws as you type, and comes back after a restart.
 - **Panels**: extensions can add panels to the left, right or bottom dock. Each side gets one Extension Panels button, with a tab per extension panel, and each panel also has a "<Extension>: Toggle <Panel>" palette entry.
 - **Status bar items** that you can click.

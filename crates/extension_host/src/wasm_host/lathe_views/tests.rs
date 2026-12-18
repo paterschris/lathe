@@ -254,3 +254,61 @@ fn test_depth_and_size_limits() {
     wide.extend((0..MAX_NODES).map(|_| leaf(NodeKind::Divider)));
     assert!(error(wide).contains("at most"));
 }
+
+fn image(bytes: usize, alt: Option<&str>) -> NodeKind {
+    NodeKind::Image {
+        image: ViewImage::new(gpui::ImageFormat::Png, vec![1; bytes]),
+        alt: alt.map(Into::into),
+    }
+}
+
+#[test]
+fn test_images() {
+    let fits = validate(vec![
+        container(NodeKind::Column, &[1, 2]),
+        leaf(image(MAX_IMAGE_BYTES_PER_VIEW / 2, Some("A diagram"))),
+        leaf(image(MAX_IMAGE_BYTES_PER_VIEW / 2, None)),
+    ]);
+    assert!(fits.is_ok(), "{:?}", fits.err());
+
+    let too_big = validate(vec![
+        container(NodeKind::Column, &[1, 2]),
+        leaf(image(MAX_IMAGE_BYTES_PER_VIEW / 2, None)),
+        leaf(image(MAX_IMAGE_BYTES_PER_VIEW / 2 + 1, None)),
+    ]);
+    assert!(
+        too_big.is_err(),
+        "the limit is for the view, not each image"
+    );
+
+    let empty = validate(vec![
+        container(NodeKind::Column, &[1]),
+        leaf(image(0, None)),
+    ]);
+    assert!(empty.is_err());
+
+    let long_alt = "a".repeat(MAX_TEXT_CHARS + 1);
+    let long_alt = validate(vec![
+        container(NodeKind::Column, &[1]),
+        leaf(image(4, Some(&long_alt))),
+    ]);
+    assert!(long_alt.is_err());
+
+    let with_children = validate(vec![
+        container(NodeKind::Column, &[1]),
+        container(image(4, None), &[2]),
+        leaf(NodeKind::Divider),
+    ]);
+    assert!(with_children.is_err(), "images aren't containers");
+}
+
+#[test]
+fn test_image_equality_and_debug() {
+    let first = ViewImage::new(gpui::ImageFormat::Svg, b"<svg/>".to_vec());
+    let same_bytes = ViewImage::new(gpui::ImageFormat::Svg, b"<svg/>".to_vec());
+    let other = ViewImage::new(gpui::ImageFormat::Svg, b"<svg></svg>".to_vec());
+    assert_eq!(first, same_bytes);
+    assert_eq!(first.id(), same_bytes.id());
+    assert_ne!(first, other);
+    assert_eq!(format!("{first:?}"), "ViewImage { format: Svg, bytes: 6 }");
+}
