@@ -8,6 +8,7 @@
 //!
 //! File previews (`lathe_preview`) embed it; panels will too.
 
+mod images;
 mod inputs;
 mod menus;
 mod render_node;
@@ -22,7 +23,7 @@ use editor::{Editor, EditorEvent};
 use extension_host::ExtensionStore;
 use extension_host::wasm_host::lathe_views::{
     Disclosure, LatheView, MenuEntry, NodeKind, ROWS_PER_REQUEST, SelectOption, TextStyle, Tone,
-    ViewEvent,
+    ViewEvent, ViewImage,
 };
 use gpui::{
     AnyElement, AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable, IntoElement,
@@ -38,6 +39,7 @@ use ui::{
 use util::ResultExt as _;
 
 use crate::lathe_ui::ExtensionViews;
+use images::ImageState;
 
 /// Width of one tree indent level; matches the 1rem the arrow is drawn left of
 /// a row's content.
@@ -129,6 +131,19 @@ pub struct ExtensionViewHost {
     markdown: HashMap<u32, Entity<Markdown>>,
     /// Set at the start of each render, for markdown nodes.
     markdown_style: Option<MarkdownStyle>,
+    /// Decoded images, by `ViewImage::id`, so an image is decoded once
+    /// however often the extension sends it.
+    images: HashMap<u64, ImageState>,
+    /// The image id each image node draws, by node index. It moves to a new
+    /// image only once that one is decoded, so a node whose image changes
+    /// keeps the old one on screen instead of flashing empty.
+    image_shown: HashMap<u32, u64>,
+    /// Image nodes that are direct children of a `scroll`, drawn at full size.
+    images_in_scroll: HashSet<u32>,
+    /// Image nodes laid out in a row, which share its width with their
+    /// siblings.
+    images_in_row: HashSet<u32>,
+    _image_release_subscription: Subscription,
     /// The window this host draws in, sent with its events.
     window: AnyWindowHandle,
     _views_subscription: Subscription,
@@ -181,6 +196,9 @@ impl ExtensionViewHost {
             this.views
                 .update(cx, |views, cx| views.detach(extension_id, view_id, cx));
         });
+        let image_release_subscription = cx.on_release_in(window, |this, window, _| {
+            this.drop_all_images(window);
+        });
         Self {
             extension_id,
             view_id,
@@ -195,6 +213,11 @@ impl ExtensionViewHost {
             element_focus: HashMap::default(),
             markdown: HashMap::default(),
             markdown_style: None,
+            images: HashMap::default(),
+            image_shown: HashMap::default(),
+            images_in_scroll: HashSet::default(),
+            images_in_row: HashSet::default(),
+            _image_release_subscription: image_release_subscription,
             window: window.window_handle(),
             _views_subscription: subscription,
             _release_subscription: release_subscription,
@@ -237,6 +260,9 @@ impl ExtensionViewHost {
         let mut seen_focusable = Vec::new();
         let mut seen_markdown = Vec::new();
         let mut seen_lists = Vec::new();
+        let mut seen_images = Vec::new();
+        self.images_in_scroll.clear();
+        self.images_in_row.clear();
         let mut tab_index = 0_isize;
         for index in 0..view.len() as u32 {
             match &view.node(index).kind {
@@ -287,6 +313,21 @@ impl ExtensionViewHost {
                         state.requested.clear();
                     }
                 }
+                NodeKind::Scroll | NodeKind::Row => {
+                    let images =
+                        view.node(index).children.iter().copied().filter(|child| {
+                            matches!(view.node(*child).kind, NodeKind::Image { .. })
+                        });
+                    if matches!(view.node(index).kind, NodeKind::Scroll) {
+                        self.images_in_scroll.extend(images);
+                    } else {
+                        self.images_in_row.extend(images);
+                    }
+                }
+                NodeKind::Image { image, .. } => {
+                    seen_images.push((index, image.id()));
+                    self.prepare_image(index, image, window, cx);
+                }
                 NodeKind::Markdown(source) => {
                     seen_markdown.push(index);
                     let source = SharedString::from(source.to_string());
@@ -307,6 +348,7 @@ impl ExtensionViewHost {
         }
         self.markdown
             .retain(|index, _| seen_markdown.contains(index));
+        self.retain_images(&seen_images, window);
         self.virtual_lists.retain(|id, _| seen_lists.contains(id));
         self.inputs.retain(|id, _| seen_inputs.contains(id));
         self.element_focus
@@ -420,6 +462,9 @@ mod node_tests;
 
 #[cfg(test)]
 mod virtual_list_tests;
+
+#[cfg(test)]
+mod image_tests;
 
 #[cfg(test)]
 mod input_tests;

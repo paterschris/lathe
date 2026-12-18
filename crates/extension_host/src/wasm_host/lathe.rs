@@ -6,6 +6,7 @@
 //! once; both sets of typed bindings are then loaded from that one instance.
 
 mod dispatch;
+mod legacy_views;
 mod types;
 mod ui_hosts;
 mod workspace_hosts;
@@ -164,11 +165,8 @@ pub(super) async fn instantiate(
 
     let extension = if *zed_api_version >= since_v0_8_0::MIN_VERSION {
         super::wit::authorize_access_to_unreleased_wasm_api_version(release_channel)?;
-        let instance = linker_v0_8_0(executor)
-            .instantiate_async(&mut *store, component)
-            .await
-            .map_err(anyhow::Error::from)
-            .context("failed to instantiate Lathe extension")?;
+        let instance =
+            instantiate_component(store, component, |views| linker_v0_8_0(executor, views)).await?;
         let extension =
             since_v0_8_0::Extension::new(&mut *store, &instance).map_err(anyhow::Error::from)?;
         store.data_mut().lathe.bindings = Some(load_bindings(store, &instance, lathe_api_version)?);
@@ -180,11 +178,8 @@ pub(super) async fn instantiate(
             load_workspace_exports(store, &instance, lathe_api_version);
         super::wit::Extension::V0_8_0(extension)
     } else if *zed_api_version >= since_v0_6_0::MIN_VERSION {
-        let instance = linker_v0_6_0(executor)
-            .instantiate_async(&mut *store, component)
-            .await
-            .map_err(anyhow::Error::from)
-            .context("failed to instantiate Lathe extension")?;
+        let instance =
+            instantiate_component(store, component, |views| linker_v0_6_0(executor, views)).await?;
         let extension =
             since_v0_6_0::Extension::new(&mut *store, &instance).map_err(anyhow::Error::from)?;
         store.data_mut().lathe.bindings = Some(load_bindings(store, &instance, lathe_api_version)?);
@@ -295,30 +290,82 @@ pub(super) async fn dispatch_window_changed(store: &mut Store<WasmState>) -> Res
         .map_err(|error| anyhow!(error))
 }
 
+/// Which `view` type a linker's `update-view` takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewsBinding {
+    Current,
+    /// From before `node-kind` had `image` (0.2.0-alpha.5 and earlier).
+    Legacy,
+}
+
+/// Links against the current imports, falling back to the legacy
+/// `update-view` for extensions built before images. wasmtime only links a
+/// variant whose cases match exactly, and the API version an extension
+/// embeds has no pre-release part, so trying both is the only way to tell
+/// them apart. Type checking happens before anything runs, so a failed
+/// first try leaves the store untouched.
+async fn instantiate_component(
+    store: &mut Store<WasmState>,
+    component: &Component,
+    linker: impl Fn(ViewsBinding) -> &'static Linker<WasmState>,
+) -> Result<wasmtime::component::Instance> {
+    let instance_pre = match linker(ViewsBinding::Current).instantiate_pre(component) {
+        Ok(instance_pre) => instance_pre,
+        Err(error) => linker(ViewsBinding::Legacy)
+            .instantiate_pre(component)
+            .map_err(|_| anyhow::Error::from(error))
+            .context("failed to instantiate Lathe extension")?,
+    };
+    instance_pre
+        .instantiate_async(&mut *store)
+        .await
+        .map_err(anyhow::Error::from)
+        .context("failed to instantiate Lathe extension")
+}
+
 /// The 0.2 world includes every 0.1 import, so one linker serves extensions
 /// built against either version; a 0.1 extension simply doesn't import the
 /// 0.2 interfaces.
-fn add_lathe_imports(linker: &mut Linker<WasmState>) -> wasmtime::Result<()> {
-    v0_2_0::Extension::add_to_linker::<_, WasmState>(linker, |state| state)
+fn add_lathe_imports(linker: &mut Linker<WasmState>, views: ViewsBinding) -> wasmtime::Result<()> {
+    v0_2_0::Extension::add_to_linker::<_, WasmState>(linker, |state| state)?;
+    if views == ViewsBinding::Legacy {
+        legacy_views::shadow_update_view(linker)?;
+    }
+    Ok(())
 }
 
-fn linker_v0_8_0(executor: &BackgroundExecutor) -> &'static Linker<WasmState> {
-    static LINKER: OnceLock<Linker<WasmState>> = OnceLock::new();
-    LINKER.get_or_init(|| {
+/// One linker per Zed API version and views binding, built on first use.
+type LinkerCells = [OnceLock<Linker<WasmState>>; 2];
+
+fn cached_linker(
+    cells: &'static LinkerCells,
+    executor: &BackgroundExecutor,
+    views: ViewsBinding,
+    add_zed_imports: fn(&mut Linker<WasmState>) -> wasmtime::Result<()>,
+) -> &'static Linker<WasmState> {
+    let cell = match views {
+        ViewsBinding::Current => &cells[0],
+        ViewsBinding::Legacy => &cells[1],
+    };
+    cell.get_or_init(|| {
         new_linker(executor, |linker| {
-            since_v0_8_0::Extension::add_to_linker::<_, WasmState>(linker, |state| state)?;
-            add_lathe_imports(linker)
+            add_zed_imports(linker)?;
+            add_lathe_imports(linker, views)
         })
     })
 }
 
-fn linker_v0_6_0(executor: &BackgroundExecutor) -> &'static Linker<WasmState> {
-    static LINKER: OnceLock<Linker<WasmState>> = OnceLock::new();
-    LINKER.get_or_init(|| {
-        new_linker(executor, |linker| {
-            since_v0_6_0::Extension::add_to_linker::<_, WasmState>(linker, |state| state)?;
-            add_lathe_imports(linker)
-        })
+fn linker_v0_8_0(executor: &BackgroundExecutor, views: ViewsBinding) -> &'static Linker<WasmState> {
+    static LINKERS: LinkerCells = [const { OnceLock::new() }; 2];
+    cached_linker(&LINKERS, executor, views, |linker| {
+        since_v0_8_0::Extension::add_to_linker::<_, WasmState>(linker, |state| state)
+    })
+}
+
+fn linker_v0_6_0(executor: &BackgroundExecutor, views: ViewsBinding) -> &'static Linker<WasmState> {
+    static LINKERS: LinkerCells = [const { OnceLock::new() }; 2];
+    cached_linker(&LINKERS, executor, views, |linker| {
+        since_v0_6_0::Extension::add_to_linker::<_, WasmState>(linker, |state| state)
     })
 }
 

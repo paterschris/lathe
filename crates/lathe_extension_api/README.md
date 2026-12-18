@@ -90,7 +90,7 @@ not declare, or the user did not allow, returns an error.
 
 ## Views (API 0.2, alpha)
 
-0.2 is an alpha: try it with `lathe_extension_api = "=0.2.0-alpha.5"`. It can
+0.2 is an alpha: try it with `lathe_extension_api = "=0.2.0-alpha.6"`. It can
 still change between alphas, and an extension built against one alpha may
 need rebuilding for the next. It needs Lathe 1.20 beta or newer; 0.1 stays
 the stable choice.
@@ -129,7 +129,7 @@ lathe_extension_api::on_view_event(|view_id, element_id, event| {
   list item (selected, disabled, indent, an expand arrow for trees, and a
   right-click menu via `.menu(...)`), text input, checkbox, select
   (dropdown), progress (bar or spinner), markdown, badge, icon, divider,
-  spacer, and virtual list.
+  spacer, virtual list, and image.
 - Each update replaces the whole view. `remove_view` forgets it.
 - Ids of buttons, list items, inputs, checkboxes, selects and virtual lists
   must be unique within a view. Lathe refuses views that are malformed or
@@ -138,6 +138,26 @@ lathe_extension_api::on_view_event(|view_id, element_id, event| {
   doesn't overwrite what they've typed.
 - Markdown links open only for `http`, `https` and `mailto`.
 - A scroll area scrolls sideways too, so long rows aren't cut off.
+
+### Images
+
+An image node shows SVG, PNG, JPEG or WebP bytes, for example a diagram a
+tool rendered (new in 0.2.0-alpha.6):
+
+```rust
+view.image(svg_bytes, ImageFormat::Svg, Some("Sequence diagram"));
+```
+
+- It's drawn at its own size, shrunk to fit the width it's given and keeping
+  its shape. As a direct child of a scroll it keeps its full size and the user
+  scrolls to see all of it.
+- Lathe decodes an image once and redraws it only when its bytes change, so
+  sending the same image with every update is cheap. While a changed image
+  decodes, the old one stays on screen.
+- The images in a view can add up to 8 MB. When an image can't be decoded,
+  Lathe shows its alt text, or the error if there's none.
+- An extension that uses images won't load in a Lathe build from before them.
+  Extensions built with earlier alphas keep working.
 
 ### Long lists
 

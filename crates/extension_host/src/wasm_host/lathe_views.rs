@@ -30,6 +30,8 @@ pub const MAX_SELECT_OPTIONS: usize = 200;
 pub const MAX_VIRTUAL_ROWS: u32 = 1_000_000;
 /// Most rows Lathe asks an extension for at once.
 pub const ROWS_PER_REQUEST: u32 = 100;
+/// Most bytes all the images in one view may add up to.
+pub const MAX_IMAGE_BYTES_PER_VIEW: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextStyle {
@@ -65,6 +67,52 @@ pub struct MenuEntry {
 pub struct SelectOption {
     pub value: Arc<str>,
     pub label: Arc<str>,
+}
+
+/// The picture an image node shows. Its id is a hash of the bytes, worked
+/// out once when the view arrives, so the renderer can tell whether an
+/// image changed without comparing bytes on every frame.
+#[derive(Clone)]
+pub struct ViewImage(Arc<gpui::Image>);
+
+impl ViewImage {
+    pub fn new(format: gpui::ImageFormat, bytes: Vec<u8>) -> Self {
+        Self(Arc::new(gpui::Image::from_bytes(format, bytes)))
+    }
+
+    pub fn id(&self) -> u64 {
+        self.0.id()
+    }
+
+    pub fn format(&self) -> gpui::ImageFormat {
+        self.0.format()
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        self.0.bytes()
+    }
+
+    pub fn image(&self) -> &Arc<gpui::Image> {
+        &self.0
+    }
+}
+
+impl PartialEq for ViewImage {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+// Printing megabytes of image bytes would bury the rest of a view in logs
+// and test failures.
+impl std::fmt::Debug for ViewImage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ViewImage")
+            .field("format", &self.format())
+            .field("bytes", &self.bytes().len())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -133,6 +181,10 @@ pub enum NodeKind {
     Icon(Arc<str>),
     Divider,
     Spacer,
+    Image {
+        image: ViewImage,
+        alt: Option<Arc<str>>,
+    },
 }
 
 impl NodeKind {
@@ -295,6 +347,12 @@ fn validate_kind(kind: &NodeKind) -> Result<()> {
                 bail!("markdown is longer than {MAX_MARKDOWN_CHARS} characters");
             }
         }
+        NodeKind::Image { image, alt } => {
+            if image.bytes().is_empty() {
+                bail!("an image needs data");
+            }
+            validate_optional_text("image alt text", alt)?;
+        }
         _ => {}
     }
     Ok(())
@@ -373,6 +431,20 @@ pub fn validate(nodes: Vec<Node>) -> Result<LatheView> {
         bail!(
             "a view can have at most {MAX_NODES} nodes, got {}",
             nodes.len()
+        );
+    }
+
+    let image_bytes = nodes
+        .iter()
+        .map(|node| match &node.kind {
+            NodeKind::Image { image, .. } => image.bytes().len(),
+            _ => 0,
+        })
+        .fold(0_usize, usize::saturating_add);
+    if image_bytes > MAX_IMAGE_BYTES_PER_VIEW {
+        bail!(
+            "the images in a view can add up to at most {} MB, got {image_bytes} bytes",
+            MAX_IMAGE_BYTES_PER_VIEW / (1024 * 1024)
         );
     }
 

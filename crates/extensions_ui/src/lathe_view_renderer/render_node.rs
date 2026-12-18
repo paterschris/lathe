@@ -299,6 +299,7 @@ impl ExtensionViewHost {
                 }
             }
             NodeKind::Spacer => div().flex_1().into_any_element(),
+            NodeKind::Image { alt, .. } => self.render_image(index, alt.as_deref()),
         }
     }
 }

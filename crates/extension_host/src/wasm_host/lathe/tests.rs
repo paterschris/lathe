@@ -201,3 +201,97 @@ fn test_api_version_gating() {
         &Version::new(0, 3, 0)
     ));
 }
+
+/// The legacy types have the same names and fields as the current ones, so a
+/// faithful conversion prints the same. This catches fields copied into the
+/// wrong place, which the compiler can't when they share a type.
+#[test]
+fn test_legacy_view_conversion_keeps_every_field() {
+    use super::legacy_views::lathe::extension::views as legacy;
+
+    let nodes = vec![
+        legacy::NodeKind::Column,
+        legacy::NodeKind::Row,
+        legacy::NodeKind::Scroll,
+        legacy::NodeKind::Text(legacy::TextNode {
+            text: "text".into(),
+            style: legacy::TextStyle::Code,
+            tone: legacy::Tone::Warning,
+        }),
+        legacy::NodeKind::Button(legacy::ButtonNode {
+            id: "button".into(),
+            label: "label".into(),
+            icon: Some("icon".into()),
+            tooltip: Some("tooltip".into()),
+            disabled: true,
+        }),
+        legacy::NodeKind::ListItem(legacy::ListItemNode {
+            id: "item".into(),
+            label: "label".into(),
+            detail: Some("detail".into()),
+            icon: Some("icon".into()),
+            tooltip: Some("tooltip".into()),
+            selected: true,
+            disabled: false,
+            indent: 3,
+            disclosure: legacy::Disclosure::Collapsed,
+            menu: vec![legacy::MenuEntry {
+                id: "entry".into(),
+                label: "Entry".into(),
+            }],
+        }),
+        legacy::NodeKind::TextInput(legacy::TextInputNode {
+            id: "input".into(),
+            value: "value".into(),
+            placeholder: Some("placeholder".into()),
+            disabled: true,
+        }),
+        legacy::NodeKind::Checkbox(legacy::CheckboxNode {
+            id: "checkbox".into(),
+            label: "label".into(),
+            checked: true,
+            disabled: false,
+        }),
+        legacy::NodeKind::Badge(legacy::BadgeNode {
+            text: "badge".into(),
+            tone: legacy::Tone::Success,
+        }),
+        legacy::NodeKind::Select(legacy::SelectNode {
+            id: "select".into(),
+            options: vec![legacy::SelectOption {
+                value: "value".into(),
+                label: "label".into(),
+            }],
+            selected: Some("value".into()),
+            placeholder: Some("placeholder".into()),
+            disabled: true,
+        }),
+        legacy::NodeKind::VirtualList(legacy::VirtualListNode {
+            id: "list".into(),
+            row_count: 7,
+            revision: 9,
+        }),
+        legacy::NodeKind::Progress(legacy::ProgressNode {
+            fraction: Some(0.25),
+            label: Some("progress".into()),
+        }),
+        legacy::NodeKind::Markdown("**markdown**".into()),
+        legacy::NodeKind::Icon("icon".into()),
+        legacy::NodeKind::Divider,
+        legacy::NodeKind::Spacer,
+    ];
+    let view = legacy::View {
+        nodes: nodes
+            .into_iter()
+            .enumerate()
+            .map(|(index, kind)| legacy::Node {
+                kind,
+                children: vec![index as u32],
+            })
+            .collect(),
+    };
+
+    let expected = format!("{view:?}");
+    let converted = super::legacy_views::to_current_view(view);
+    assert_eq!(format!("{converted:?}"), expected);
+}

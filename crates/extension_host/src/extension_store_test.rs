@@ -7165,6 +7165,19 @@ async fn test_lathe_extension_v0_2_alpha1_still_loads(cx: &mut TestAppContext) {
         ui.status_text("test-lathe-extension-v2-alpha1"),
         Some(("hello from alpha.1".to_string(), None))
     );
+    // Its `update-view` predates the `image` node, so it only links through
+    // the legacy binding.
+    let views = ui.views.lock();
+    let view = views
+        .get(&(
+            Arc::<str>::from("test-lathe-extension-v2-alpha1"),
+            Arc::<str>::from("hello"),
+        ))
+        .expect("the alpha.1 view arrives");
+    assert!(matches!(
+        &view.node(1).kind,
+        crate::wasm_host::lathe_views::NodeKind::Text { text, .. } if text.as_ref() == "hello from alpha.1"
+    ));
 }
 
 #[gpui::test]
@@ -7313,6 +7326,11 @@ async fn test_lathe_extension_v0_2_views(cx: &mut TestAppContext) {
                 .iter()
                 .any(|kind| matches!(kind, NodeKind::Markdown(_)))
         );
+        assert!(kinds.iter().any(|kind| matches!(
+            kind,
+            NodeKind::Image { image, alt: Some(alt) }
+                if image.format() == gpui::ImageFormat::Svg && alt.as_ref() == "A box"
+        )));
         assert!(
             kinds
                 .iter()

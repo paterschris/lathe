@@ -64,3 +64,19 @@ fn test_view_builder_menu_select_progress_markdown() {
     assert_eq!(select.selected.as_deref(), Some("size"));
     assert!(matches!(&view.nodes[4].kind, NodeKind::Markdown(text) if text == "# Hi"));
 }
+
+#[test]
+fn test_view_builder_image() {
+    let mut builder = ViewBuilder::column();
+    builder.scrolling(|scroll| {
+        scroll.image(b"<svg/>".to_vec(), ImageFormat::Svg, Some("A diagram"));
+    });
+    let view = builder.build();
+    assert_eq!(view.nodes[1].children, vec![2]);
+    let NodeKind::Image(image) = &view.nodes[2].kind else {
+        panic!("expected an image");
+    };
+    assert_eq!(image.data, b"<svg/>");
+    assert!(matches!(image.format, ImageFormat::Svg));
+    assert_eq!(image.alt.as_deref(), Some("A diagram"));
+}
