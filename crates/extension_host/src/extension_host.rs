@@ -1396,6 +1396,16 @@ impl ExtensionStore {
             })
     }
 
+    /// Identifies the loaded copy of an extension. A rebuild, an update or
+    /// any other reload gives the extension a new one, with none of the old
+    /// copy's state, so UI it was told about has to be announced again.
+    pub fn lathe_instance(&self, extension_id: &str) -> Option<wasm_host::lathe::InterruptHandle> {
+        self.wasm_extensions
+            .iter()
+            .find(|(manifest, _)| manifest.id.as_ref() == extension_id)
+            .map(|(_, extension)| extension.lathe_interrupt.clone())
+    }
+
     /// Tells an extension where its UI appears. See
     /// [`wasm_host::lathe::LatheSurfaceEvent`]. `window` is where a status
     /// item was clicked.

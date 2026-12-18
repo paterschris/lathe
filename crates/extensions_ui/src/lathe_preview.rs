@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::{Context as _, Result};
 use editor::Editor;
 use extension_host::ExtensionStore;
-use extension_host::wasm_host::lathe::{LatheEditorDelegate, LathePreview, LatheSurfaceEvent};
+use extension_host::wasm_host::lathe::{
+    InterruptHandle, LatheEditorDelegate, LathePreview, LatheSurfaceEvent,
+};
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, Global, IntoElement, Render,
     SharedString, Subscription, Task, WeakEntity, Window,
@@ -47,6 +49,17 @@ pub struct AvailablePreview {
     pub extension_id: Arc<str>,
     pub extension_name: SharedString,
     pub preview: LathePreview,
+    /// The loaded copy of the extension that registered it. A new one means
+    /// the extension was reloaded and has forgotten its open previews.
+    pub instance: Option<InterruptHandle>,
+}
+
+fn same_instance(left: &Option<InterruptHandle>, right: &Option<InterruptHandle>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left.is_same(right),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 impl AvailablePreview {
@@ -93,13 +106,14 @@ pub(crate) fn init(edited_by_extensions: ExtensionEditedBuffers, cx: &mut App) {
             let Some(store) = ExtensionStore::try_global(cx) else {
                 return Vec::new();
             };
+            let store = store.read(cx);
             store
-                .read(cx)
                 .lathe_previews()
                 .map(|(manifest, preview)| AvailablePreview {
                     extension_id: manifest.id.clone(),
                     extension_name: manifest.name.clone().into(),
                     preview: preview.clone(),
+                    instance: store.lathe_instance(&manifest.id),
                 })
                 .collect()
         }),
@@ -286,6 +300,8 @@ pub struct ExtensionPreview {
     buffer: Entity<Buffer>,
     backend: PreviewBackend,
     state: PreviewState,
+    /// The copy of the extension that last heard `preview-opened`.
+    opened_with: Option<InterruptHandle>,
     focus_handle: FocusHandle,
     pending_change: Option<Task<()>>,
     _open: Option<Task<()>>,
@@ -359,6 +375,7 @@ impl ExtensionPreview {
             buffer,
             backend,
             state: PreviewState::Waiting,
+            opened_with: None,
             focus_handle: cx.focus_handle(),
             pending_change: None,
             _open: None,
@@ -376,17 +393,25 @@ impl ExtensionPreview {
     }
 
     /// Sends `preview-opened` once the extension is loaded and allowed to
-    /// show views, then shows its view.
+    /// show views, then shows its view. Sends it again when the extension is
+    /// rebuilt or otherwise reloaded, since the new copy knows nothing of
+    /// the previews the old one drew, so they'd stay as they were.
     fn open_when_available(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.state, PreviewState::Waiting) {
-            return;
-        }
-        let available = (self.backend.previews)(cx).into_iter().any(|available| {
+        let Some(available) = (self.backend.previews)(cx).into_iter().find(|available| {
             available.extension_id == self.extension_id && available.preview.id == self.preview_id
-        });
-        if !available {
+        }) else {
             return;
+        };
+        match &self.state {
+            PreviewState::Waiting => {}
+            PreviewState::Opening => return,
+            PreviewState::Ready(_) | PreviewState::Failed(_) => {
+                if same_instance(&self.opened_with, &available.instance) {
+                    return;
+                }
+            }
         }
+        self.opened_with = available.instance;
         let location = file_location(self.buffer.read(cx), cx);
         let opened = (self.backend.send)(
             self.extension_id.clone(),
@@ -399,7 +424,12 @@ impl ExtensionPreview {
             Some(self.buffer_delegate()),
             cx,
         );
-        self.state = PreviewState::Opening;
+        // A preview that's showing keeps its view host, so the old drawing
+        // stays up until the reloaded extension replaces it.
+        let reopening = matches!(self.state, PreviewState::Ready(_));
+        if !reopening {
+            self.state = PreviewState::Opening;
+        }
         cx.notify();
         // The view host is created only once the extension has heard about
         // the preview, so it never gets `view-shown` for a view id it hasn't
@@ -409,6 +439,11 @@ impl ExtensionPreview {
         self._open = Some(cx.spawn_in(window, async move |this, cx| {
             let result = opened.await;
             this.update_in(cx, |this, window, cx| {
+                if result.is_ok() && matches!(this.state, PreviewState::Ready(_)) {
+                    // Reopened after a reload; the host already shows the view.
+                    this.open_when_available(window, cx);
+                    return;
+                }
                 let views = cx
                     .try_global::<GlobalExtensionViews>()
                     .map(|views| views.0.clone());
@@ -422,6 +457,8 @@ impl ExtensionPreview {
                     (Err(error), _) => PreviewState::Failed(format!("{error:#}").into()),
                 };
                 cx.notify();
+                // The extension may have been reloaded while it was opening.
+                this.open_when_available(window, cx);
             })
             .log_err();
         }));

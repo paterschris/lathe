@@ -17,17 +17,28 @@ use workspace::{AppState, SaveIntent};
 /// would have returned.
 type Received = Arc<Mutex<Vec<(LatheSurfaceEvent, Option<String>)>>>;
 
-/// Whether the fake extension is loaded, and an entity to notify when
-/// that changes (the way the extension store notifies).
+/// Whether the fake extension is loaded, which copy of it is, and an entity
+/// to notify when that changes (the way the extension store notifies).
 #[derive(Clone)]
 struct Availability {
     loaded: Arc<AtomicBool>,
+    instance: Arc<Mutex<InterruptHandle>>,
     notifier: Entity<()>,
 }
 
 impl Availability {
     fn set_loaded(&self, cx: &mut VisualTestContext) {
         self.loaded.store(true, Ordering::SeqCst);
+        self.notify(cx);
+    }
+
+    /// What rebuilding the extension does: a new copy replaces the old one.
+    fn reload(&self, cx: &mut VisualTestContext) {
+        *self.instance.lock() = InterruptHandle::default();
+        self.notify(cx);
+    }
+
+    fn notify(&self, cx: &mut VisualTestContext) {
         self.notifier.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
     }
@@ -46,6 +57,7 @@ fn init_test_with(
     let received = Received::default();
     let availability = cx.update(|cx| Availability {
         loaded: Arc::new(AtomicBool::new(loaded)),
+        instance: Arc::default(),
         notifier: cx.new(|_| ()),
     });
     let app_state = cx.update(|cx| {
@@ -55,6 +67,7 @@ fn init_test_with(
         let views = cx.new(|_| ExtensionViews::default());
         cx.set_global(GlobalExtensionViews(views));
         let loaded = availability.loaded.clone();
+        let instance = availability.instance.clone();
         let notifier = availability.notifier.clone();
         cx.set_global(PreviewBackend {
             previews: Arc::new(move |_| {
@@ -69,6 +82,7 @@ fn init_test_with(
                         title: "CSV Preview".into(),
                         file_suffixes: Arc::from([Arc::<str>::from(".csv")]),
                     },
+                    instance: Some(instance.lock().clone()),
                 }]
             }),
             send: Arc::new({
@@ -472,4 +486,89 @@ async fn test_toolbar_matches_by_file_name(cx: &mut TestAppContext) {
     );
     open_file(&workspace, "notes.json", cx).await;
     assert!(matching(&workspace, cx).is_empty());
+}
+
+#[gpui::test]
+async fn test_rebuilding_the_extension_redraws_open_previews(cx: &mut TestAppContext) {
+    let (app_state, received, availability) = init_test_with(Arc::default(), true, cx);
+    let (workspace, cx) = open_workspace(&app_state, cx).await;
+    open_file(&workspace, "data.csv", cx).await;
+    open(&workspace, open_preview_action(), cx);
+    let preview = previews(&workspace, cx)
+        .into_iter()
+        .next()
+        .expect("the preview");
+    let view_id = match received.lock().first() {
+        Some((LatheSurfaceEvent::PreviewOpened { view_id, .. }, _)) => view_id.clone(),
+        other => panic!("expected preview-opened, got {other:?}"),
+    };
+    received.lock().clear();
+    let host = |preview: &Entity<ExtensionPreview>, cx: &mut VisualTestContext| {
+        preview.read_with(cx, |preview, _| match &preview.state {
+            PreviewState::Ready(host) => Some(host.entity_id()),
+            _ => None,
+        })
+    };
+    let first_host = host(&preview, cx).expect("ready");
+
+    availability.notify(cx);
+    assert!(
+        received.lock().is_empty(),
+        "a store change that leaves the extension loaded asks for nothing"
+    );
+
+    availability.reload(cx);
+    assert_eq!(
+        std::mem::take(&mut *received.lock()),
+        vec![(
+            LatheSurfaceEvent::PreviewOpened {
+                preview_id: "csv".into(),
+                view_id,
+                path: Some("data.csv".into()),
+                abs_path: Some(path!("/root/data.csv").into()),
+            },
+            Some("a,b\n1,2\n3,4\n".to_string()),
+        )],
+        "the rebuilt extension hears about the open preview, under the same view id"
+    );
+    assert_eq!(
+        host(&preview, cx),
+        Some(first_host),
+        "the old drawing stays up until the new copy replaces it"
+    );
+
+    availability.notify(cx);
+    assert!(received.lock().is_empty(), "once per reload");
+}
+
+#[gpui::test]
+async fn test_rebuilding_retries_a_failed_preview(cx: &mut TestAppContext) {
+    let fail_opens = Arc::new(AtomicBool::new(true));
+    let (app_state, received, availability) = init_test_with(fail_opens.clone(), true, cx);
+    let (workspace, cx) = open_workspace(&app_state, cx).await;
+    open_file(&workspace, "data.csv", cx).await;
+    open(&workspace, open_preview_action(), cx);
+    let preview = previews(&workspace, cx)
+        .into_iter()
+        .next()
+        .expect("the preview");
+    assert!(preview.read_with(cx, |preview, _| matches!(
+        preview.state,
+        PreviewState::Failed(_)
+    )));
+
+    fail_opens.store(false, Ordering::SeqCst);
+    received.lock().clear();
+    availability.reload(cx);
+    assert!(
+        preview.read_with(cx, |preview, _| matches!(
+            preview.state,
+            PreviewState::Ready(_)
+        )),
+        "a fixed and rebuilt extension gets another chance"
+    );
+    assert!(matches!(
+        received.lock().first(),
+        Some((LatheSurfaceEvent::PreviewOpened { .. }, _))
+    ));
 }
