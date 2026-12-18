@@ -140,6 +140,9 @@ pub struct ExtensionViewHost {
     image_shown: HashMap<u32, u64>,
     /// Image nodes that are direct children of a `scroll`, drawn at full size.
     images_in_scroll: HashSet<u32>,
+    /// Image nodes laid out in a row, which share its width with their
+    /// siblings.
+    images_in_row: HashSet<u32>,
     _image_release_subscription: Subscription,
     /// The window this host draws in, sent with its events.
     window: AnyWindowHandle,
@@ -213,6 +216,7 @@ impl ExtensionViewHost {
             images: HashMap::default(),
             image_shown: HashMap::default(),
             images_in_scroll: HashSet::default(),
+            images_in_row: HashSet::default(),
             _image_release_subscription: image_release_subscription,
             window: window.window_handle(),
             _views_subscription: subscription,
@@ -258,6 +262,7 @@ impl ExtensionViewHost {
         let mut seen_lists = Vec::new();
         let mut seen_images = Vec::new();
         self.images_in_scroll.clear();
+        self.images_in_row.clear();
         let mut tab_index = 0_isize;
         for index in 0..view.len() as u32 {
             match &view.node(index).kind {
@@ -308,12 +313,16 @@ impl ExtensionViewHost {
                         state.requested.clear();
                     }
                 }
-                NodeKind::Scroll => {
-                    self.images_in_scroll.extend(
+                NodeKind::Scroll | NodeKind::Row => {
+                    let images =
                         view.node(index).children.iter().copied().filter(|child| {
                             matches!(view.node(*child).kind, NodeKind::Image { .. })
-                        }),
-                    );
+                        });
+                    if matches!(view.node(index).kind, NodeKind::Scroll) {
+                        self.images_in_scroll.extend(images);
+                    } else {
+                        self.images_in_row.extend(images);
+                    }
                 }
                 NodeKind::Image { image, .. } => {
                     seen_images.push((index, image.id()));

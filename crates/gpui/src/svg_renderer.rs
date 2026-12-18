@@ -105,6 +105,15 @@ pub struct SvgRenderer {
 /// scales should retain this value to avoid re-paying the parse cost.
 pub struct ParsedSvg(usvg::Tree);
 
+impl ParsedSvg {
+    /// The size the SVG declares for itself, in logical pixels: what
+    /// [`SvgSize::ScaleFactor`] multiplies.
+    pub fn size(&self) -> Size<f32> {
+        let size = self.0.size();
+        Size::new(size.width(), size.height())
+    }
+}
+
 /// The font of an SVG `<text>` element, as the values of its presentation attributes.
 #[derive(Clone, Copy, Debug)]
 pub struct SvgTextFont<'a> {
@@ -553,6 +562,16 @@ mod tests {
     const IBM_PLEX_REGULAR: &[u8] =
         include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
     const LILEX_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
+
+    #[test]
+    fn parsed_svg_reports_its_own_size() -> Result<()> {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let svg = renderer.parse_svg(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="120"></svg>"#,
+        )?;
+        assert_eq!(svg.size(), Size::new(300.0, 120.0));
+        Ok(())
+    }
 
     #[test]
     fn renders_parsed_svg_at_requested_size() -> Result<()> {

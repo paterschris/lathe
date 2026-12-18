@@ -1,5 +1,6 @@
 use super::*;
-use gpui::{ImageFormat, RenderImage, SMOOTH_SVG_SCALE_FACTOR, Size, SvgRenderer, img};
+use anyhow::Context as _;
+use gpui::{ImageFormat, RenderImage, SMOOTH_SVG_SCALE_FACTOR, Size, SvgRenderer, SvgSize, img};
 
 pub(super) struct ImageState {
     /// `None` while the image is decoding.
@@ -9,30 +10,104 @@ pub(super) struct ImageState {
 
 #[derive(Clone)]
 pub(super) struct DecodedImage {
-    image: Arc<RenderImage>,
+    pub(super) image: Arc<RenderImage>,
     /// The image's own size, in logical pixels.
-    size: Size<gpui::Pixels>,
+    pub(super) size: Size<gpui::Pixels>,
 }
 
-fn decode(image: &ViewImage, svg_renderer: SvgRenderer) -> anyhow::Result<DecodedImage> {
-    let decoded = image.image().to_image_data(svg_renderer)?;
-    // gpui rasterizes SVG at this many pixels per point so it stays sharp,
-    // and draws other images one pixel per point.
-    let scale_factor = match image.format() {
-        ImageFormat::Svg => SMOOTH_SVG_SCALE_FACTOR,
-        _ => 1.0,
+/// The most pixels an image may decode to: 16,384 on a side and 32 million
+/// in all, 128 MB as RGBA. A view's image bytes are capped at 8 MB, but a few
+/// KB of PNG or SVG can declare a far bigger picture.
+pub(super) const MAX_IMAGE_SIDE: u32 = 16_384;
+pub(super) const MAX_IMAGE_PIXELS: u64 = 32 * 1024 * 1024;
+
+/// The fewest device pixels per logical pixel an SVG is drawn at before it
+/// counts as too big. Below this it would be too blurry to read.
+const MIN_SVG_SCALE: f32 = 0.5;
+
+pub(super) fn decode(image: &ViewImage, svg_renderer: SvgRenderer) -> anyhow::Result<DecodedImage> {
+    match image.format() {
+        ImageFormat::Svg => decode_svg(image.bytes(), &svg_renderer),
+        format => decode_raster(image, format, svg_renderer),
+    }
+}
+
+/// Checks the size in the image's header before decoding, so an image too
+/// big to draw is refused without allocating for it.
+fn decode_raster(
+    image: &ViewImage,
+    format: ImageFormat,
+    svg_renderer: SvgRenderer,
+) -> anyhow::Result<DecodedImage> {
+    let header_format = match format {
+        ImageFormat::Png => image::ImageFormat::Png,
+        ImageFormat::Jpeg => image::ImageFormat::Jpeg,
+        ImageFormat::Webp => image::ImageFormat::WebP,
+        other => anyhow::bail!("{other:?} images aren't supported"),
     };
+    let (width, height) =
+        image::ImageReader::with_format(std::io::Cursor::new(image.bytes()), header_format)
+            .into_dimensions()
+            .context("reading the image's size")?;
+    check_pixels(width, height)?;
+    let decoded = image.image().to_image_data(svg_renderer)?;
     let pixels = decoded.size(0);
     if pixels.width.0 <= 0 || pixels.height.0 <= 0 {
         anyhow::bail!("the image has no pixels");
     }
     Ok(DecodedImage {
-        size: gpui::size(
-            px(pixels.width.0 as f32 / scale_factor),
-            px(pixels.height.0 as f32 / scale_factor),
-        ),
+        size: gpui::size(px(pixels.width.0 as f32), px(pixels.height.0 as f32)),
         image: decoded,
     })
+}
+
+fn check_pixels(width: u32, height: u32) -> anyhow::Result<()> {
+    if width > MAX_IMAGE_SIDE
+        || height > MAX_IMAGE_SIDE
+        || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS
+    {
+        anyhow::bail!(
+            "the image is {width}×{height} pixels; images can be at most {MAX_IMAGE_SIDE} pixels \
+             on a side and {} million pixels in all",
+            MAX_IMAGE_PIXELS / (1024 * 1024)
+        );
+    }
+    Ok(())
+}
+
+/// Draws an SVG as sharp as fits the pixel budget: gpui's usual
+/// `SMOOTH_SVG_SCALE_FACTOR` pixels per point, or fewer for a big diagram,
+/// which then stays at its own size, just softer.
+fn decode_svg(bytes: &[u8], svg_renderer: &SvgRenderer) -> anyhow::Result<DecodedImage> {
+    let parsed = svg_renderer.parse_svg(bytes)?;
+    let size = parsed.size();
+    if !(size.width > 0.0 && size.height > 0.0) {
+        anyhow::bail!("the image has no pixels");
+    }
+    let scale = svg_scale(size)?;
+    let decoded = svg_renderer.render_parsed(
+        &parsed,
+        SvgSize::ScaleFactor(scale / SMOOTH_SVG_SCALE_FACTOR),
+    )?;
+    Ok(DecodedImage {
+        size: gpui::size(px(size.width), px(size.height)),
+        image: decoded,
+    })
+}
+
+/// Device pixels per logical pixel to draw an SVG of `size` at.
+pub(super) fn svg_scale(size: Size<f32>) -> anyhow::Result<f32> {
+    let side = MAX_IMAGE_SIDE as f32 / size.width.max(size.height);
+    let area = (MAX_IMAGE_PIXELS as f32 / (size.width * size.height)).sqrt();
+    let scale = SMOOTH_SVG_SCALE_FACTOR.min(side).min(area);
+    if scale < MIN_SVG_SCALE {
+        anyhow::bail!(
+            "the image is {}×{} pixels, too big to draw",
+            size.width.round(),
+            size.height.round()
+        );
+    }
+    Ok(scale)
 }
 
 impl ExtensionViewHost {
@@ -134,6 +209,23 @@ impl ExtensionViewHost {
                         .w(decoded.size.width)
                         .h(decoded.size.height)
                         .child(picture)
+                        .into_any_element()
+                } else if self.images_in_row.contains(&index) {
+                    // In a row, start at the image's own width and give way
+                    // to the siblings when there isn't room for both. The
+                    // shape goes on an inner box: a flex item's height is set
+                    // before it shrinks, so its own aspect ratio would keep
+                    // the full height.
+                    frame
+                        .flex_shrink(1.)
+                        .min_w_0()
+                        .w(decoded.size.width)
+                        .child(
+                            div()
+                                .w_full()
+                                .aspect_ratio(decoded.size.width / decoded.size.height)
+                                .child(picture),
+                        )
                         .into_any_element()
                 } else {
                     // `img` sizes itself to the image and a max width would

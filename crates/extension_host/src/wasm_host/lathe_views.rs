@@ -440,7 +440,7 @@ pub fn validate(nodes: Vec<Node>) -> Result<LatheView> {
             NodeKind::Image { image, .. } => image.bytes().len(),
             _ => 0,
         })
-        .sum::<usize>();
+        .fold(0_usize, usize::saturating_add);
     if image_bytes > MAX_IMAGE_BYTES_PER_VIEW {
         bail!(
             "the images in a view can add up to at most {} MB, got {image_bytes} bytes",

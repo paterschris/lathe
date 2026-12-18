@@ -334,33 +334,38 @@ fn add_lathe_imports(linker: &mut Linker<WasmState>, views: ViewsBinding) -> was
     Ok(())
 }
 
-fn linker_v0_8_0(executor: &BackgroundExecutor, views: ViewsBinding) -> &'static Linker<WasmState> {
-    static CURRENT: OnceLock<Linker<WasmState>> = OnceLock::new();
-    static LEGACY: OnceLock<Linker<WasmState>> = OnceLock::new();
+/// One linker per Zed API version and views binding, built on first use.
+type LinkerCells = [OnceLock<Linker<WasmState>>; 2];
+
+fn cached_linker(
+    cells: &'static LinkerCells,
+    executor: &BackgroundExecutor,
+    views: ViewsBinding,
+    add_zed_imports: fn(&mut Linker<WasmState>) -> wasmtime::Result<()>,
+) -> &'static Linker<WasmState> {
     let cell = match views {
-        ViewsBinding::Current => &CURRENT,
-        ViewsBinding::Legacy => &LEGACY,
+        ViewsBinding::Current => &cells[0],
+        ViewsBinding::Legacy => &cells[1],
     };
     cell.get_or_init(|| {
         new_linker(executor, |linker| {
-            since_v0_8_0::Extension::add_to_linker::<_, WasmState>(linker, |state| state)?;
+            add_zed_imports(linker)?;
             add_lathe_imports(linker, views)
         })
     })
 }
 
+fn linker_v0_8_0(executor: &BackgroundExecutor, views: ViewsBinding) -> &'static Linker<WasmState> {
+    static LINKERS: LinkerCells = [const { OnceLock::new() }; 2];
+    cached_linker(&LINKERS, executor, views, |linker| {
+        since_v0_8_0::Extension::add_to_linker::<_, WasmState>(linker, |state| state)
+    })
+}
+
 fn linker_v0_6_0(executor: &BackgroundExecutor, views: ViewsBinding) -> &'static Linker<WasmState> {
-    static CURRENT: OnceLock<Linker<WasmState>> = OnceLock::new();
-    static LEGACY: OnceLock<Linker<WasmState>> = OnceLock::new();
-    let cell = match views {
-        ViewsBinding::Current => &CURRENT,
-        ViewsBinding::Legacy => &LEGACY,
-    };
-    cell.get_or_init(|| {
-        new_linker(executor, |linker| {
-            since_v0_6_0::Extension::add_to_linker::<_, WasmState>(linker, |state| state)?;
-            add_lathe_imports(linker, views)
-        })
+    static LINKERS: LinkerCells = [const { OnceLock::new() }; 2];
+    cached_linker(&LINKERS, executor, views, |linker| {
+        since_v0_6_0::Extension::add_to_linker::<_, WasmState>(linker, |state| state)
     })
 }
 
