@@ -1,11 +1,11 @@
 use super::*;
-use crate::lathe_ui::ExtensionViews;
-use extension_host::wasm_host::lathe::LatheSurfaceEvent;
-use gpui::{TestAppContext, VisualTestContext};
+use crate::lathe_ui::{ExtensionViews, GlobalExtensionViews};
+use extension_host::wasm_host::lathe::{LatheDockSide, LatheSurfaceEvent};
+use gpui::{Focusable as _, TestAppContext, VisualTestContext};
 use parking_lot::Mutex;
 use project::Project;
 use workspace::AppState;
-use workspace::dock::PanelHandle as _;
+use workspace::dock::{Panel as _, PanelDrop, PanelHandle as _, PanelSizeState};
 
 type Shown = Arc<Mutex<Vec<LatheSurfaceEvent>>>;
 
@@ -381,4 +381,121 @@ async fn test_unknown_panel_is_an_error(cx: &mut TestAppContext) {
     let (workspace, _fake, cx) = open(cx).await;
     toggle(&workspace, "missing", cx);
     assert!(!right_dock_open(&workspace, cx));
+}
+
+fn drop_panel(
+    target: &Entity<ExtensionPanel>,
+    dropped: &Entity<ExtensionPanel>,
+    cx: &mut VisualTestContext,
+) {
+    let drop = PanelDrop::Panel(dropped.entity_id());
+    cx.update(|window, cx| target.handle_drop(drop, window, cx));
+    cx.run_until_parked();
+}
+
+fn dock_of(
+    workspace: &Entity<Workspace>,
+    panel: &Entity<ExtensionPanel>,
+    cx: &mut VisualTestContext,
+) -> Option<DockPosition> {
+    extension_panels(workspace, cx)
+        .into_iter()
+        .find(|(_, candidate)| candidate == panel)
+        .map(|(position, _)| position)
+}
+
+#[gpui::test]
+async fn test_group_keeps_its_place_when_its_first_tab_leaves(cx: &mut TestAppContext) {
+    let (workspace, fake, cx) = open(cx).await;
+    fake.set(
+        vec![
+            panel("counter", "Counter", LatheDockSide::Right),
+            panel("files", "Files", LatheDockSide::Right),
+            panel("notes", "Notes", LatheDockSide::Right),
+        ],
+        cx,
+    );
+    let counter = panel_with(&workspace, "counter", cx);
+    let files = panel_with(&workspace, "files", cx);
+    drop_panel(&counter, &files, cx);
+    let notes = panel_with(&workspace, "notes", cx);
+    drop_panel(&counter, &notes, cx);
+
+    let size = PanelSizeState {
+        size: Some(px(420.)),
+        flex: None,
+    };
+    workspace.update_in(cx, |workspace, _, cx| {
+        workspace.move_panel_to_position(&counter, DockPosition::Left, cx);
+    });
+    cx.run_until_parked();
+    workspace.update_in(cx, |workspace, _, cx| {
+        workspace.left_dock().update(cx, |dock, cx| {
+            dock.set_panel_size_state(&counter, size, cx);
+        });
+    });
+    assert_eq!(dock_of(&workspace, &counter, cx), Some(DockPosition::Left));
+
+    // What another window sees when the group is split in this one: only
+    // the layout changes under it.
+    cx.update(|_, cx| {
+        cx.update_global::<PanelLayout, _>(|layout, cx| {
+            layout.separate(&tab("counter"));
+            layout.save(cx);
+        })
+    });
+    cx.run_until_parked();
+
+    let rest = panel_with(&workspace, "files", cx);
+    assert_ne!(rest, counter, "the rest of the group is a panel of its own");
+    assert_eq!(
+        rest.read_with(cx, |panel, _| panel.tabs.clone()),
+        vec![tab("files"), tab("notes")]
+    );
+    assert_eq!(
+        dock_of(&workspace, &rest, cx),
+        Some(DockPosition::Left),
+        "it stays where the group was, not on the side its extension asked for"
+    );
+    let kept_size = workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .left_dock()
+            .read(cx)
+            .stored_panel_size_state(&rest)
+    });
+    assert_eq!(kept_size, Some(size), "and keeps the group's size");
+}
+
+#[gpui::test]
+async fn test_combining_shows_a_loaded_tab(cx: &mut TestAppContext) {
+    let (workspace, fake, cx) = open(cx).await;
+    fake.set(
+        vec![
+            panel("counter", "Counter", LatheDockSide::Right),
+            panel("files", "Files", LatheDockSide::Right),
+            panel("notes", "Notes", LatheDockSide::Left),
+        ],
+        cx,
+    );
+    let counter = panel_with(&workspace, "counter", cx);
+    let files = panel_with(&workspace, "files", cx);
+    drop_panel(&counter, &files, cx);
+
+    // The group's first tab's extension unloads; the group still shows Files.
+    fake.set(
+        vec![
+            panel("files", "Files", LatheDockSide::Right),
+            panel("notes", "Notes", LatheDockSide::Left),
+        ],
+        cx,
+    );
+    let group = panel_with(&workspace, "files", cx);
+    let notes = panel_with(&workspace, "notes", cx);
+    drop_panel(&notes, &group, cx);
+
+    assert_eq!(
+        notes.read_with(cx, |panel, _| panel.selected.clone()),
+        Some(tab("files")),
+        "the dropped tab that can show something is the one shown"
+    );
 }
