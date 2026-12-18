@@ -4,6 +4,7 @@
 //! editor, the way Markdown previews open. The text editor stays available,
 //! since a preview can't edit the file.
 
+mod item;
 mod persistence;
 
 use std::sync::Arc;
@@ -16,17 +17,17 @@ use extension_host::wasm_host::lathe::{
     InterruptHandle, LatheEditorDelegate, LathePreview, LatheSurfaceEvent,
 };
 use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, Global, IntoElement, Render,
-    SharedString, Subscription, Task, WeakEntity, Window,
+    App, Context, Entity, FocusHandle, Focusable, Global, SharedString, Subscription, Task,
+    WeakEntity, Window,
 };
 use language::{Buffer, BufferEvent};
 use project::{Project, ProjectPath};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use ui::{Icon, IconName, Label, prelude::*, v_flex};
+use ui::prelude::*;
 use util::ResultExt as _;
 use workspace::Workspace;
-use workspace::item::{Item, ItemEvent, SerializableItem};
+use workspace::item::SerializableItem;
 
 use crate::lathe_editor::{ExtensionBufferDelegate, ExtensionEditedBuffers, file_location};
 use crate::lathe_ui::{CHANGE_DEBOUNCE, GlobalExtensionViews};
@@ -439,10 +440,37 @@ impl ExtensionPreview {
         self._open = Some(cx.spawn_in(window, async move |this, cx| {
             let result = opened.await;
             this.update_in(cx, |this, window, cx| {
-                if result.is_ok() && matches!(this.state, PreviewState::Ready(_)) {
-                    // Reopened after a reload; the host already shows the view.
-                    this.open_when_available(window, cx);
-                    return;
+                let current = this.opened_with_current_instance(cx);
+                if result.is_ok() {
+                    match (&this.state, current) {
+                        // Reopened after a reload. The host already shows the
+                        // view, but this copy never heard that it's shown.
+                        (PreviewState::Ready(_), true) => {
+                            if let Some(views) = cx
+                                .try_global::<GlobalExtensionViews>()
+                                .map(|views| views.0.clone())
+                            {
+                                views.update(cx, |views, cx| {
+                                    views.announce_shown(extension_id, view_id, cx)
+                                });
+                            }
+                            return;
+                        }
+                        // Reloaded again while reopening: tell the newest copy.
+                        (PreviewState::Ready(_), false) => {
+                            this.open_when_available(window, cx);
+                            return;
+                        }
+                        // Reloaded during the first open. The copy that heard
+                        // `preview-opened` is gone, and a host now would show
+                        // the view to one that hasn't, so open it again first.
+                        (_, false) => {
+                            this.state = PreviewState::Waiting;
+                            this.open_when_available(window, cx);
+                            return;
+                        }
+                        (_, true) => {}
+                    }
                 }
                 let views = cx
                     .try_global::<GlobalExtensionViews>()
@@ -462,6 +490,16 @@ impl ExtensionPreview {
             })
             .log_err();
         }));
+    }
+
+    /// Whether the copy of the extension `preview-opened` went to is still
+    /// the loaded one.
+    fn opened_with_current_instance(&self, cx: &App) -> bool {
+        (self.backend.previews)(cx).into_iter().any(|available| {
+            available.extension_id == self.extension_id
+                && available.preview.id == self.preview_id
+                && same_instance(&self.opened_with, &available.instance)
+        })
     }
 
     /// Tells the extension the file changed, once edits pause. Changes the
@@ -492,63 +530,6 @@ impl ExtensionPreview {
             })
             .log_err();
         }));
-    }
-}
-
-impl EventEmitter<ItemEvent> for ExtensionPreview {}
-
-impl Focusable for ExtensionPreview {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-}
-
-impl Render for ExtensionPreview {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = match &self.state {
-            PreviewState::Waiting => Label::new(format!(
-                "Waiting for the {} extension to load…",
-                self.extension_id
-            ))
-            .color(Color::Muted)
-            .into_any_element(),
-            PreviewState::Opening => Label::new("Opening preview…")
-                .color(Color::Muted)
-                .into_any_element(),
-            PreviewState::Ready(host) => host.clone().into_any_element(),
-            PreviewState::Failed(error) => v_flex()
-                .gap_1()
-                .child(Label::new("The extension couldn't open this preview.").color(Color::Error))
-                .child(Label::new(error.clone()).color(Color::Muted))
-                .into_any_element(),
-        };
-        v_flex()
-            .key_context("ExtensionPreview")
-            .track_focus(&self.focus_handle)
-            .size_full()
-            .p_2()
-            .bg(cx.theme().colors().editor_background)
-            .child(content)
-    }
-}
-
-impl Item for ExtensionPreview {
-    type Event = ItemEvent;
-
-    fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
-        self.title.clone()
-    }
-
-    fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
-        Some(Icon::new(IconName::Eye))
-    }
-
-    fn show_toolbar(&self) -> bool {
-        false
-    }
-
-    fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(ItemEvent)) {
-        f(*event)
     }
 }
 

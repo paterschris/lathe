@@ -385,6 +385,18 @@ impl ExtensionViews {
         }
     }
 
+    /// Tells the extension again that a view some surface shows is shown, for
+    /// a newly loaded copy of the extension that never heard it.
+    pub(crate) fn announce_shown(&self, extension_id: Arc<str>, view_id: Arc<str>, cx: &mut App) {
+        let shown = self
+            .shown
+            .get(&(extension_id.clone(), view_id.clone()))
+            .is_some_and(|count| *count > 0);
+        if shown && let Some(sink) = &self.surface_sink {
+            sink(extension_id, LatheSurfaceEvent::ViewShown(view_id), cx);
+        }
+    }
+
     /// Records that a surface stopped showing a view. The last one tells the
     /// extension the view is hidden.
     pub(crate) fn detach(&mut self, extension_id: Arc<str>, view_id: Arc<str>, cx: &mut App) {
