@@ -2,6 +2,54 @@
 
 Most recent releases first. Beta releases (`-beta` suffix) ship as GitHub pre-releases and typically batch new features ahead of a stable cut.
 
+## v1.32.0 - 2026-12-18
+
+Everything from the 1.29, 1.30 and 1.31 betas. Same code as 1.31.0-beta, on the stable channel. Biggest things: Intel Macs are back, extension panels get their own dock buttons, and the extension API grew a lot.
+
+### Intel Macs
+
+- **Builds for Intel Macs again.** `Lathe-1.32.0-x86_64-macos.dmg` and `.zip` sit next to the Apple Silicon ones, signed and notarized the same way, with an Intel remote server too. The Homebrew cask now installs the right one for your Mac.
+- `brew uninstall --zap lathe` removes Lathe's own folders and preferences. It used to delete stock Zed's data and leave Lathe's behind.
+
+### Extension panels
+
+- **One button per panel.** Each extension panel has its own dock button, icon and tooltip, and remembers its own dock and size. Move it anywhere, like a built-in panel.
+- **Combine them if you want.** Drag one panel's button onto another's to make one panel with tabs. Drag a tab out onto a dock to split it off. Groups are saved, and every window uses the same ones.
+- Panels can follow the folders of whichever window you're in, and an extension's status bar item stays in the window it was set for.
+
+### Extensions
+
+API `0.2.0-alpha.6` is on crates.io. New since 1.28:
+
+- Read, find, search, edit and watch files across every open folder, and create, copy, move and delete them (behind a new `workspace:manage` permission, so Lathe asks first).
+- Read language server diagnostics, and send commands to your own extension's language servers.
+- Start an agent thread with a prompt, after the user picks the agent.
+- Images in views (SVG, PNG, JPEG, WebP), icons with tones like `check:success`, and icon-only buttons.
+- Rebuilding or updating an extension redraws its open previews, and restarts its language servers.
+
+There's a new [PlantUML extension](https://github.com/paterschris/lathe-plantuml) built on these: highlighting, an outline and live previews.
+
+### Editor and git
+
+- **Git Graph branch filters.** Local Only, or pick exactly which branches to show. The branch you're on stays in the leftmost lane.
+- **`lathe --merge`** steps through one-sided changes in files without conflict markers (chezmoi's, say), and `--finish-on-close` makes closing the merge editor finish the merge.
+- `"mouse_wheel_zoom_scope"` picks what mouse wheel zoom scales: `"all"`, `"buffer"` or `"ui"`.
+- The pull request view loads GitHub PRs too big for its single-diff endpoint file by file, and the "my reviews" filter lists your own PRs too.
+
+### Agent
+
+- `language_models."zed.dev".show_models: false` hides Zed-hosted models without signing you out.
+- Two opt-in ACP extensions for agent authors: hearing when you reject their edits, and starting new sessions on their own defaults.
+
+### Fixes
+
+- `allow_binary_downloads` and `prompt_before_binary_downloads` cover Node.js and npm downloads again.
+- Lathe and Lathe Beta write separate log files, so running both doesn't mix their logs.
+
+### Usage counts
+
+When metrics are on, Lathe also counts the first time per session you use a Lathe-only feature, like the git graph or the merge editor. Just the feature's name from a fixed list. Details in [telemetry](https://github.com/paterschris/lathe/blob/main/docs/src/telemetry.md#lathe-usage-counts). `"telemetry": { "metrics": false }` turns it off.
+
 ## v1.31.0-beta - 2026-12-18
 
 Extension panels get their own dock buttons, and extensions can draw images now. That's what the new PlantUML extension uses for its previews.
