@@ -364,15 +364,15 @@ impl Dock {
         }
     }
 
-    fn persisted_split(&self) -> Option<PersistedDockSplit> {
+    fn persisted_split(&self, cx: &App) -> Option<PersistedDockSplit> {
         let split = self.split?;
         Some(PersistedDockSplit {
-            primary: self.active_panel()?.persistent_name().to_string(),
+            primary: self.active_panel()?.persistent_name(cx).to_string(),
             secondary: self
                 .panel_entries
                 .get(split.panel_index)?
                 .panel
-                .persistent_name()
+                .persistent_name(cx)
                 .to_string(),
             fraction: split.fraction,
         })
@@ -386,7 +386,7 @@ impl Dock {
             return;
         };
         let key = storage_key(i64::from(workspace_id), self.position);
-        let split = self.persisted_split();
+        let split = self.persisted_split(cx);
         let kvp = KeyValueStore::global(cx);
         self._persist_split_task = Some(cx.spawn(async move |_, cx| {
             cx.background_executor().timer(PERSIST_DEBOUNCE).await;
@@ -427,14 +427,14 @@ impl Dock {
         if self.split.is_some()
             || self
                 .active_panel()
-                .is_none_or(|panel| panel.persistent_name() != pending.primary)
+                .is_none_or(|panel| panel.persistent_name(cx) != pending.primary)
         {
             return;
         }
         let Some(panel_index) = self
             .panel_entries
             .iter()
-            .position(|entry| entry.panel.persistent_name() == pending.secondary)
+            .position(|entry| entry.panel.persistent_name(cx) == pending.secondary)
         else {
             return;
         };
@@ -599,17 +599,50 @@ impl Render for DraggedPanel {
     }
 }
 
-/// Which panel is being dragged, so the workspace knows to show drop zones.
-/// GPUI does not expose the type of the active drag, so this is set when a
-/// panel drag starts and cleared once no drag is active.
+/// One tab being dragged out of a panel that shows several, to a dock of its
+/// own or onto another panel's button.
+#[derive(Clone)]
+pub struct DraggedPanelTab {
+    /// The panel the tab is in.
+    pub source: gpui::EntityId,
+    /// Identifies the tab to the source panel's `detach_tab`.
+    pub tab: SharedString,
+    pub icon: IconName,
+    pub label: SharedString,
+}
+
+impl DraggedPanelTab {
+    /// Call when the drag starts, so the workspace shows the dock drop zones.
+    pub fn begin(&self, cx: &mut App) {
+        cx.set_global(ActivePanelDrag(Some(self.source), true));
+    }
+}
+
+impl Render for DraggedPanelTab {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .elevation_2(cx)
+            .child(Icon::new(self.icon).size(IconSize::Small))
+            .child(Label::new(self.label.clone()).size(LabelSize::Small))
+    }
+}
+
+/// Which panel is being dragged, and whether it's one of its tabs, so the
+/// workspace knows to show drop zones. GPUI does not expose the type of the
+/// active drag, so this is set when a drag starts and cleared once no drag is
+/// active.
 #[derive(Default)]
-pub(crate) struct ActivePanelDrag(Option<gpui::EntityId>);
+pub(crate) struct ActivePanelDrag(Option<gpui::EntityId>, bool);
 
 impl gpui::Global for ActivePanelDrag {}
 
 impl ActivePanelDrag {
     pub(crate) fn start(panel_id: gpui::EntityId, cx: &mut App) {
-        cx.set_global(Self(Some(panel_id)));
+        cx.set_global(Self(Some(panel_id), false));
     }
 }
 
@@ -656,14 +689,34 @@ impl Workspace {
         self.serialize_workspace(window, cx);
     }
 
+    /// Asks the panel a tab was dragged out of to move it to `position`.
+    pub(crate) fn detach_panel_tab(
+        &mut self,
+        dragged: &DraggedPanelTab,
+        position: DockPosition,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source) = self
+            .all_docks()
+            .into_iter()
+            .find_map(|dock| dock.read(cx).panel_for_id(dragged.source).cloned())
+        else {
+            return;
+        };
+        source.detach_tab(dragged.tab.clone(), position, window, cx);
+    }
+
     /// Drop targets for a panel being dragged from the status bar: the two
     /// halves of each dock it can live in, laid out where those halves sit.
     pub(crate) fn render_panel_drop_zones(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let dragged_panel = cx.try_global::<ActivePanelDrag>().and_then(|drag| drag.0)?;
+        let (dragged_panel, dragging_tab) = cx
+            .try_global::<ActivePanelDrag>()
+            .and_then(|drag| Some((drag.0?, drag.1)))?;
         if !cx.has_active_drag() {
             // The drag ended without a drop. Cleared on the next frame rather
             // than here, since globals can't change mid-render.
-            cx.defer(|cx| cx.set_global(ActivePanelDrag(None)));
+            cx.defer(|cx| cx.set_global(ActivePanelDrag::default()));
             return None;
         }
         let panel = self
@@ -701,11 +754,20 @@ impl Workspace {
                             Color::Disabled
                         }),
                 )
-                .when(valid, |this| {
+                .when(valid && dragging_tab, |this| {
+                    this.drag_over::<DraggedPanelTab>(move |style, _, _, _| style.bg(hover_bg))
+                        .on_drop(cx.listener(
+                            move |workspace, dragged: &DraggedPanelTab, window, cx| {
+                                cx.set_global(ActivePanelDrag::default());
+                                workspace.detach_panel_tab(dragged, position, window, cx);
+                            },
+                        ))
+                })
+                .when(valid && !dragging_tab, |this| {
                     this.drag_over::<DraggedPanel>(move |style, _, _, _| style.bg(hover_bg))
                         .on_drop(cx.listener(
                             move |workspace, dragged: &DraggedPanel, window, cx| {
-                                cx.set_global(ActivePanelDrag(None));
+                                cx.set_global(ActivePanelDrag::default());
                                 workspace.move_panel_to(
                                     dragged.panel_id,
                                     position,
@@ -718,12 +780,16 @@ impl Workspace {
                 })
         };
 
+        // A tab becomes a panel of its own in the dock it's dropped on, rather
+        // than taking a chosen half, so it gets one zone per dock.
         let side = |position: DockPosition, cx: &mut Context<Self>| {
             v_flex()
                 .w(px(220.))
                 .h_full()
                 .child(zone(position, DockSlot::Primary, cx))
-                .child(zone(position, DockSlot::Secondary, cx))
+                .when(!dragging_tab, |this| {
+                    this.child(zone(position, DockSlot::Secondary, cx))
+                })
         };
         let left = side(DockPosition::Left, cx);
         let right = side(DockPosition::Right, cx);
@@ -731,7 +797,9 @@ impl Workspace {
             .h(px(140.))
             .w_full()
             .child(zone(DockPosition::Bottom, DockSlot::Primary, cx))
-            .child(zone(DockPosition::Bottom, DockSlot::Secondary, cx));
+            .when(!dragging_tab, |this| {
+                this.child(zone(DockPosition::Bottom, DockSlot::Secondary, cx))
+            });
 
         Some(
             h_flex()

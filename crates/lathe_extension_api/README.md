@@ -189,11 +189,13 @@ lathe_extension_api::on_surface_event(|event| match event {
   tab sends `PreviewClosed` and Lathe drops the view. Open previews come back
   after a restart, once your extension has loaded.
 - `register_panel(id, title, icon, dock)` adds a dock panel showing the
-  view with the same id. Each dock side has one Extension Panels button;
-  extension panels on that side are tabs inside it. Users open yours from
-  that button or the palette ("<Extension Name>: Toggle <title>"). Its view
-  gets `ViewShown` when the panel opens and `ViewHidden` when it closes or
-  another tab is picked, so you can skip work while nobody's looking.
+  view with the same id. It gets a dock button of its own on the side you
+  ask for, and users can move it to another dock. Users open it from that
+  button or the palette ("<Extension Name>: Toggle <title>"), and can
+  combine it with other extension panels, which makes them tabs of one
+  panel. Its view gets `ViewShown` when the panel opens and `ViewHidden`
+  when it closes or another tab is picked, so you can skip work while
+  nobody's looking.
 - Both are called from `zed::Extension::new`. Registering always works;
   they only appear while the user allows `ui:views`.
 - `set_status_item(Some(&StatusItem { .. }))` puts a clickable item in the
