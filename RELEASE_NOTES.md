@@ -2,6 +2,28 @@
 
 Most recent releases first. Beta releases (`-beta` suffix) ship as GitHub pre-releases and typically batch new features ahead of a stable cut.
 
+## v1.31.0-beta - 2026-12-18
+
+Extension panels get their own dock buttons, and extensions can draw images now. That's what the new PlantUML extension uses for its previews.
+
+### Extension panels
+
+- **One button per panel.** Every extension panel used to be a tab in one shared "Extension Panels" panel per dock side. Now each one has its own dock button, icon and tooltip, and remembers its own dock and size. Move it anywhere, like a built-in panel.
+- **Combine them if you want.** Drag one extension panel's button onto another's and they become one panel with tabs. Drag a tab out onto a dock to split it off again. Combined groups are saved, and every window uses the same ones.
+
+### Extensions
+
+API `0.2.0-alpha.6` is on crates.io.
+
+- **Images in views.** SVG, PNG, JPEG or WebP, with alt text. They shrink to fit their space and keep their shape, or keep full size inside a scroll. Up to 8 MB of images per view, and an image can't decode to more than 32 million pixels.
+- Icons in views take a tone, like `check:success` or `stop:error`, and buttons can be icon-only.
+- An extension's status bar item stays in the window it was set for. Before, every window showed the active window's.
+- Rebuilding or updating an extension redraws its open previews. They used to keep the old drawing until you edited the file.
+
+### PlantUML
+
+There's a [PlantUML extension](https://github.com/paterschris/lathe-plantuml) for this: syntax highlighting, an outline, and live previews drawn by your local `plantuml`. It'll be in the extension registry once this release is out, since it needs the image support.
+
 ## v1.30.0-beta - 2026-12-15
 
 Intel Macs are back. Plus extensions can work with files across the whole workspace now.
