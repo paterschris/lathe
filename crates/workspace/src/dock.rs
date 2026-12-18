@@ -23,6 +23,7 @@ use util::ResultExt as _;
 
 mod dock_split;
 pub use dock_split::DockSlot;
+pub use dock_split::DraggedPanelTab;
 pub(crate) use dock_split::{ActivePanelDrag, DraggedPanel};
 
 pub(crate) const RESIZE_HANDLE_SIZE: Pixels = px(6.);
@@ -114,12 +115,54 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     fn hide_button_setting(&self, _: &App) -> Option<HideStatusItem> {
         None
     }
+    /// Replaces `persistent_name` and `panel_key` for this one panel. Lets a
+    /// panel type have several instances in the docks, each with its own
+    /// saved placement and size. Must not change while the panel is added.
+    fn instance_key(&self) -> Option<&'static str> {
+        None
+    }
+    /// Whether another panel, or a tab dragged out of one, can be dropped on
+    /// this panel's dock button to combine them.
+    fn accepts_drop(&self, _drop: &PanelDrop, _cx: &App) -> bool {
+        false
+    }
+    fn handle_drop(&mut self, _drop: PanelDrop, _window: &mut Window, _cx: &mut Context<Self>) {}
+    /// Moves one of this panel's tabs out into a panel of its own, in the
+    /// dock at `position`.
+    fn detach_tab(
+        &mut self,
+        _tab: SharedString,
+        _position: DockPosition,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+    }
+}
+
+fn panel_drop(dragged: &dyn std::any::Any) -> Option<PanelDrop> {
+    if let Some(dragged) = dragged.downcast_ref::<DraggedPanel>() {
+        return Some(PanelDrop::Panel(dragged.panel_id));
+    }
+    let dragged = dragged.downcast_ref::<DraggedPanelTab>()?;
+    Some(PanelDrop::Tab {
+        source: dragged.source,
+        tab: dragged.tab.clone(),
+    })
+}
+
+/// What was dropped on a panel's dock button.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PanelDrop {
+    /// A whole panel, dragged by its dock button.
+    Panel(EntityId),
+    /// One tab, dragged out of the panel `source`.
+    Tab { source: EntityId, tab: SharedString },
 }
 
 pub trait PanelHandle: Send + Sync {
     fn panel_id(&self) -> EntityId;
-    fn persistent_name(&self) -> &'static str;
-    fn panel_key(&self) -> &'static str;
+    fn persistent_name(&self, cx: &App) -> &'static str;
+    fn panel_key(&self, cx: &App) -> &'static str;
     fn position(&self, window: &Window, cx: &App) -> DockPosition;
     fn position_is_valid(&self, position: DockPosition, cx: &App) -> bool;
     fn set_position(&self, position: DockPosition, window: &mut Window, cx: &mut App);
@@ -148,6 +191,15 @@ pub trait PanelHandle: Send + Sync {
     fn is_awaiting_input(&self, cx: &App) -> bool;
     fn awaiting_input_tooltip(&self, cx: &App) -> &'static str;
     fn hide_button_setting(&self, cx: &App) -> Option<HideStatusItem>;
+    fn accepts_drop(&self, drop: &PanelDrop, cx: &App) -> bool;
+    fn handle_drop(&self, drop: PanelDrop, window: &mut Window, cx: &mut App);
+    fn detach_tab(
+        &self,
+        tab: SharedString,
+        position: DockPosition,
+        window: &mut Window,
+        cx: &mut App,
+    );
 }
 
 impl<T> PanelHandle for Entity<T>
@@ -158,12 +210,32 @@ where
         Entity::entity_id(self)
     }
 
-    fn persistent_name(&self) -> &'static str {
-        T::persistent_name()
+    fn persistent_name(&self, cx: &App) -> &'static str {
+        self.read(cx)
+            .instance_key()
+            .unwrap_or_else(T::persistent_name)
     }
 
-    fn panel_key(&self) -> &'static str {
-        T::panel_key()
+    fn panel_key(&self, cx: &App) -> &'static str {
+        self.read(cx).instance_key().unwrap_or_else(T::panel_key)
+    }
+
+    fn accepts_drop(&self, drop: &PanelDrop, cx: &App) -> bool {
+        self.read(cx).accepts_drop(drop, cx)
+    }
+
+    fn handle_drop(&self, drop: PanelDrop, window: &mut Window, cx: &mut App) {
+        self.update(cx, |this, cx| this.handle_drop(drop, window, cx))
+    }
+
+    fn detach_tab(
+        &self,
+        tab: SharedString,
+        position: DockPosition,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.update(cx, |this, cx| this.detach_tab(tab, position, window, cx))
     }
 
     fn position(&self, window: &Window, cx: &App) -> DockPosition {
@@ -437,7 +509,7 @@ fn resize_panel_entry(
         entry.size_state.size = size;
     }
     entry.panel.size_state_changed(window, cx);
-    (entry.panel.panel_key(), entry.size_state)
+    (entry.panel.panel_key(cx), entry.size_state)
 }
 
 impl Dock {
@@ -558,16 +630,22 @@ impl Dock {
             .position(|entry| entry.panel.to_any().downcast::<T>().is_ok())
     }
 
-    pub fn panel_index_for_persistent_name(&self, ui_name: &str, _cx: &App) -> Option<usize> {
+    pub fn panel_index_for_persistent_name(&self, ui_name: &str, cx: &App) -> Option<usize> {
         self.panel_entries
             .iter()
-            .position(|entry| entry.panel.persistent_name() == ui_name)
+            .position(|entry| entry.panel.persistent_name(cx) == ui_name)
     }
 
     pub fn panel_index_for_proto_id(&self, panel_id: PanelId) -> Option<usize> {
         self.panel_entries
             .iter()
             .position(|entry| entry.panel.remote_id() == Some(panel_id))
+    }
+
+    pub fn panel_index_for_id(&self, panel_id: EntityId) -> Option<usize> {
+        self.panel_entries
+            .iter()
+            .position(|entry| entry.panel.panel_id() == panel_id)
     }
 
     pub fn panel_for_id(&self, panel_id: EntityId) -> Option<&Arc<dyn PanelHandle>> {
@@ -779,7 +857,7 @@ impl Dock {
                     panic!(
                         "Panels `{}` and `{}` have the same activation priority. Each panel must have a unique priority so the status bar order is deterministic.",
                         T::panel_key(),
-                        self.panel_entries[ix].panel.panel_key()
+                        self.panel_entries[ix].panel.panel_key(cx)
                     );
                 }
                 ix
@@ -1086,7 +1164,7 @@ impl Dock {
         } else {
             entry.size_state.flex = current_flex;
         }
-        let panel_key = entry.panel.panel_key();
+        let panel_key = entry.panel.panel_key(cx);
         let size_state = entry.size_state;
         let workspace = self.workspace.clone();
         entry
@@ -1521,7 +1599,7 @@ impl Render for PanelButtons {
                         anyhow::anyhow!("can't render a panel button without an icon tooltip")
                     })
                     .log_err()?;
-                let name = entry.panel.persistent_name();
+                let name = entry.panel.persistent_name(cx);
                 let panel = entry.panel.clone();
                 let supports_flexible = panel.supports_flexible_size(cx);
                 let currently_flexible = panel.has_flexible_size(window, cx);
@@ -1529,6 +1607,7 @@ impl Render for PanelButtons {
                 let workspace_for_menu = workspace.clone();
                 let dock_for_button = dock_entity.clone();
                 let panel_id_for_drag = entry.panel.panel_id();
+                let panel_for_drop = entry.panel.clone();
 
                 let is_split_button = Some(i) == split_index && is_open;
                 let can_open_in_split =
@@ -1677,7 +1756,7 @@ impl Render for PanelButtons {
                                 let has_placement = workspace_for_menu
                                     .upgrade()
                                     .and_then(|ws| {
-                                        ws.read(cx).panel_dock_position(panel.panel_key(), cx)
+                                        ws.read(cx).panel_dock_position(panel.panel_key(cx), cx)
                                     })
                                     .is_some();
                                 if has_placement {
@@ -1690,7 +1769,7 @@ impl Render for PanelButtons {
                                             if let Some(ws) = workspace_for_default.upgrade() {
                                                 ws.update(cx, |workspace, cx| {
                                                     workspace.clear_panel_dock_position(
-                                                        panel_for_default.panel_key(),
+                                                        panel_for_default.panel_key(cx),
                                                         cx,
                                                     );
                                                 });
@@ -1822,9 +1901,50 @@ impl Render for PanelButtons {
                             div()
                                 .id(SharedString::from(format!("panel-button-drag-{name}")))
                                 .relative()
+                                .rounded_sm()
                                 .on_drag(dragged, |dragged, _, _, cx| {
                                     ActivePanelDrag::start(dragged.panel_id, cx);
                                     cx.new(|_| dragged.clone())
+                                })
+                                // Dropping a panel, or a tab dragged out of one,
+                                // on a button that accepts it combines the two.
+                                .can_drop({
+                                    let panel = panel_for_drop.clone();
+                                    move |dragged, _, cx| {
+                                        panel_drop(dragged)
+                                            .is_some_and(|drop| panel.accepts_drop(&drop, cx))
+                                    }
+                                })
+                                .drag_over::<DraggedPanel>(|style, _, _, cx| {
+                                    style.bg(cx.theme().colors().drop_target_background)
+                                })
+                                .drag_over::<DraggedPanelTab>(|style, _, _, cx| {
+                                    style.bg(cx.theme().colors().drop_target_background)
+                                })
+                                .on_drop({
+                                    let panel = panel_for_drop.clone();
+                                    move |dragged: &DraggedPanel, window, cx| {
+                                        cx.set_global(ActivePanelDrag::default());
+                                        panel.handle_drop(
+                                            PanelDrop::Panel(dragged.panel_id),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                })
+                                .on_drop({
+                                    let panel = panel_for_drop.clone();
+                                    move |dragged: &DraggedPanelTab, window, cx| {
+                                        cx.set_global(ActivePanelDrag::default());
+                                        panel.handle_drop(
+                                            PanelDrop::Tab {
+                                                source: dragged.source,
+                                                tab: dragged.tab.clone(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }
                                 })
                                 .child(button)
                                 .when_some(

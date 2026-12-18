@@ -2998,7 +2998,7 @@ impl Workspace {
         let left_visible = left_dock.is_open();
         let left_active_panel = left_dock
             .active_panel()
-            .map(|panel| panel.persistent_name().to_string());
+            .map(|panel| panel.persistent_name(cx).to_string());
         // `zoomed_position` is kept in sync with individual panel zoom state
         // by the dock code in `Dock::new` and `Dock::add_panel`.
         let left_dock_zoom = self.zoomed_position == Some(DockPosition::Left);
@@ -3007,14 +3007,14 @@ impl Workspace {
         let right_visible = right_dock.is_open();
         let right_active_panel = right_dock
             .active_panel()
-            .map(|panel| panel.persistent_name().to_string());
+            .map(|panel| panel.persistent_name(cx).to_string());
         let right_dock_zoom = self.zoomed_position == Some(DockPosition::Right);
 
         let bottom_dock = self.bottom_dock.read(cx);
         let bottom_visible = bottom_dock.is_open();
         let bottom_active_panel = bottom_dock
             .active_panel()
-            .map(|panel| panel.persistent_name().to_string());
+            .map(|panel| panel.persistent_name(cx).to_string());
         let bottom_dock_zoom = self.zoomed_position == Some(DockPosition::Bottom);
 
         DockStructure {
@@ -3202,7 +3202,7 @@ impl Workspace {
         window: &Window,
         cx: &App,
     ) -> DockPosition {
-        self.panel_dock_position(panel.panel_key(), cx)
+        self.panel_dock_position(panel.panel_key(cx), cx)
             .filter(|position| panel.position_is_valid(*position, cx))
             .unwrap_or_else(|| panel.position(window, cx))
     }
@@ -3222,7 +3222,7 @@ impl Workspace {
         if !panel.position_is_valid(position, cx) {
             return;
         }
-        self.set_panel_dock_position(panel.panel_key(), position, cx);
+        self.set_panel_dock_position(panel.panel_key(cx), position, cx);
     }
 
     /// Places `panel_key` in `position` for this workspace only.
@@ -3298,7 +3298,7 @@ impl Workspace {
         });
 
         if did_set {
-            self.persist_panel_size_state(T::panel_key(), size_state, cx);
+            self.persist_panel_size_state(panel.panel_key(cx), size_state, cx);
         }
 
         did_set
@@ -3444,18 +3444,17 @@ impl Workspace {
         let dock_position = self.resolved_panel_position(&panel, window, cx);
         let dock = self.dock_at_position(dock_position);
         let any_panel = panel.to_any();
-        let persisted_size_state =
-            self.persisted_panel_size_state(T::panel_key(), cx)
-                .or_else(|| {
-                    load_legacy_panel_size(T::panel_key(), dock_position, self, cx).map(|size| {
-                        let state = dock::PanelSizeState {
-                            size: Some(size),
-                            flex: None,
-                        };
-                        self.persist_panel_size_state(T::panel_key(), state, cx);
-                        state
-                    })
-                });
+        let panel_key = panel.panel_key(cx);
+        let persisted_size_state = self.persisted_panel_size_state(panel_key, cx).or_else(|| {
+            load_legacy_panel_size(panel_key, dock_position, self, cx).map(|size| {
+                let state = dock::PanelSizeState {
+                    size: Some(size),
+                    flex: None,
+                };
+                self.persist_panel_size_state(panel_key, state, cx);
+                state
+            })
+        });
 
         dock.update(cx, |dock, cx| {
             dock.load_persisted_split(self, cx);
@@ -5345,7 +5344,7 @@ impl Workspace {
         if let Some(panel) = self.dock_at_position(dock_side).read(cx).active_panel() {
             telemetry::event!(
                 "Panel Button Clicked",
-                name = panel.persistent_name(),
+                name = panel.persistent_name(cx),
                 toggle_state = !was_visible
             );
         }
@@ -5567,10 +5566,25 @@ impl Workspace {
         cx: &mut Context<Self>,
         should_focus: &mut dyn FnMut(&dyn PanelHandle, &mut Window, &mut Context<Dock>) -> bool,
     ) -> Option<Arc<dyn PanelHandle>> {
+        self.focus_or_unfocus_panel_where(
+            &|dock| dock.panel_index_for_type::<T>(),
+            window,
+            cx,
+            should_focus,
+        )
+    }
+
+    fn focus_or_unfocus_panel_where(
+        &mut self,
+        find: &dyn Fn(&Dock) -> Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        should_focus: &mut dyn FnMut(&dyn PanelHandle, &mut Window, &mut Context<Dock>) -> bool,
+    ) -> Option<Arc<dyn PanelHandle>> {
         let mut result_panel = None;
         let mut serialize = false;
         for dock in self.all_docks() {
-            if let Some(panel_index) = dock.read(cx).panel_index_for_type::<T>() {
+            if let Some(panel_index) = find(dock.read(cx)) {
                 let mut focus_center = false;
                 let panel = dock.update(cx, |dock, cx| {
                     dock.activate_panel(panel_index, window, cx);
@@ -5631,9 +5645,44 @@ impl Workspace {
     }
 
     pub fn close_panel<T: Panel>(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_panel_where(&|dock| dock.panel_index_for_type::<T>(), window, cx);
+    }
+
+    /// Focuses one panel, for panel types with several instances in the
+    /// docks, where `focus_panel` would find the first.
+    pub fn focus_panel_with_id(
+        &mut self,
+        panel_id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<dyn PanelHandle>> {
+        self.focus_or_unfocus_panel_where(
+            &|dock| dock.panel_index_for_id(panel_id),
+            window,
+            cx,
+            &mut |_, _, _| true,
+        )
+    }
+
+    /// Closes one panel, like `close_panel` does for a panel type.
+    pub fn close_panel_with_id(
+        &self,
+        panel_id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_panel_where(&|dock| dock.panel_index_for_id(panel_id), window, cx);
+    }
+
+    fn close_panel_where(
+        &self,
+        find: &dyn Fn(&Dock) -> Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         for dock in self.all_docks().iter() {
             dock.update(cx, |dock, cx| {
-                if let Some(panel_index) = dock.panel_index_for_type::<T>() {
+                if let Some(panel_index) = find(dock) {
                     if dock.split_panel_index() == Some(panel_index) {
                         dock.close_split(window, cx)
                     } else {
@@ -9075,19 +9124,19 @@ impl Workspace {
 
         if self.left_dock.read(cx).is_open() {
             if let Some(active_panel) = self.left_dock.read(cx).active_panel() {
-                context.set("left_dock", active_panel.panel_key());
+                context.set("left_dock", active_panel.panel_key(cx));
             }
         }
 
         if self.right_dock.read(cx).is_open() {
             if let Some(active_panel) = self.right_dock.read(cx).active_panel() {
-                context.set("right_dock", active_panel.panel_key());
+                context.set("right_dock", active_panel.panel_key(cx));
             }
         }
 
         if self.bottom_dock.read(cx).is_open() {
             if let Some(active_panel) = self.bottom_dock.read(cx).active_panel() {
-                context.set("bottom_dock", active_panel.panel_key());
+                context.set("bottom_dock", active_panel.panel_key(cx));
             }
         }
 

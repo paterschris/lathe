@@ -1,30 +1,33 @@
 //! Dock panels from Lathe extensions.
 //!
-//! Each dock side gets one container panel. Extension panels registered for
-//! that side are tabs inside it, and the container's button only shows while
-//! it has any. One container per side, rather than one dock panel per
-//! extension panel, because the workspace keys dock state and sizes by a
-//! panel type's static name, and every panel needs its own activation
-//! priority.
+//! Every extension panel is a dock panel of its own, with its own button,
+//! placement and size. Dropping one panel's button on another's combines them
+//! into one panel with tabs, and dragging a tab out to a dock splits it off
+//! again. The workspace keys placement and sizes by `Panel::instance_key`,
+//! which here comes from a panel's first tab, so a panel keeps its place
+//! across restarts and extension reloads.
 
-use std::marker::PhantomData;
 use std::sync::Arc;
 
 use extension_host::ExtensionStore;
-use extension_host::wasm_host::lathe::{LatheDockSide, LathePanel};
+use extension_host::wasm_host::lathe::LathePanel;
 use gpui::{
-    Action, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Global, IntoElement,
-    Pixels, Render, SharedString, Subscription, Window, actions, px,
+    App, AppContext as _, Context, Entity, EntityId, Global, SharedString, Subscription, Window,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
-use ui::{Button, IconName, Label, LabelSize, prelude::*, v_flex};
+use ui::{IconName, prelude::*};
+use util::ResultExt as _;
 use workspace::Workspace;
-use workspace::dock::{DockPosition, Panel, PanelEvent};
+use workspace::dock::DockPosition;
 
 use crate::lathe_preview::ObserveAvailability;
-use crate::lathe_ui::GlobalExtensionViews;
-use crate::lathe_view_renderer::ExtensionViewHost;
+
+mod layout;
+mod panel;
+
+use layout::*;
+use panel::*;
 
 /// Opens an extension's panel, or closes it if it's showing.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, gpui::Action)]
@@ -37,18 +40,6 @@ pub struct TogglePanel {
     pub panel: String,
 }
 
-actions!(
-    extension,
-    [
-        /// Toggles the panel of extension panels on the left dock.
-        ToggleLeftPanels,
-        /// Toggles the panel of extension panels on the right dock.
-        ToggleRightPanels,
-        /// Toggles the panel of extension panels on the bottom dock.
-        ToggleBottomPanels
-    ]
-);
-
 /// A panel an extension registered, with the extension's name for titles.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AvailablePanel {
@@ -58,15 +49,23 @@ pub struct AvailablePanel {
 }
 
 impl AvailablePanel {
-    fn is(&self, extension_id: &str, panel_id: &str) -> bool {
-        self.extension_id.as_ref() == extension_id && self.panel.id.as_ref() == panel_id
+    fn is(&self, panel: &PanelRef) -> bool {
+        self.extension_id == panel.extension_id && self.panel.id == panel.panel_id
     }
 
-    fn action(&self) -> TogglePanel {
-        TogglePanel {
-            extension_id: self.extension_id.to_string(),
-            panel: self.panel.id.to_string(),
-        }
+    /// The icon without its tone. The dock button can't color its icon.
+    fn icon(&self) -> IconName {
+        self.panel
+            .icon
+            .as_deref()
+            .and_then(crate::lathe_view_renderer::icon_name)
+            .unwrap_or(IconName::Blocks)
+    }
+
+    fn icon_color(&self) -> Color {
+        self.panel.icon.as_deref().map_or(Color::Default, |spec| {
+            crate::lathe_view_renderer::icon_color(spec, Color::Default)
+        })
     }
 }
 
@@ -100,12 +99,16 @@ pub(crate) fn init(cx: &mut App) {
             Some(cx.observe(&store, move |_, cx| callback(cx)))
         }),
     });
+    cx.set_global(PanelLayout::load(cx));
     register(cx);
 }
 
-/// Registers the palette entries, actions and the containers in every
-/// workspace. Separate from [`init`] so tests can install their own backend.
+/// Registers the palette entries, the toggle action and every workspace's
+/// panels. Separate from [`init`] so tests can install their own backend.
 pub(crate) fn register(cx: &mut App) {
+    if !cx.has_global::<PanelLayout>() {
+        cx.set_global(PanelLayout::default());
+    }
     command_palette_hooks::register_extra_commands(cx, |cx| {
         let Some(backend) = cx.try_global::<PanelBackend>() else {
             return Vec::new();
@@ -118,63 +121,218 @@ pub(crate) fn register(cx: &mut App) {
                     available.extension_name, available.panel.title
                 )
                 .into(),
-                action: Box::new(available.action()),
+                action: Box::new(PanelRef::of(&available).toggle_action()),
             })
             .collect()
     });
     command_palette_hooks::CommandPaletteFilter::update_global(cx, |filter, _| {
-        filter.hide_action_types(&[
-            std::any::TypeId::of::<TogglePanel>(),
-            std::any::TypeId::of::<ToggleLeftPanels>(),
-            std::any::TypeId::of::<ToggleRightPanels>(),
-            std::any::TypeId::of::<ToggleBottomPanels>(),
-        ]);
+        filter.hide_action_types(&[std::any::TypeId::of::<TogglePanel>()]);
     });
     cx.observe_new(|workspace: &mut Workspace, window, cx| {
         let Some(window) = window else {
             return;
         };
-        add_container::<LeftSide>(workspace, window, cx);
-        add_container::<RightSide>(workspace, window, cx);
-        add_container::<BottomSide>(workspace, window, cx);
-        workspace.register_action(toggle_panel);
-        workspace.register_action(|workspace, _: &ToggleLeftPanels, window, cx| {
-            workspace.toggle_panel_focus::<ExtensionPanels<LeftSide>>(window, cx);
+        let Some(backend) = cx.try_global::<PanelBackend>().cloned() else {
+            return;
+        };
+        let panels = cx.new(|_| WorkspacePanels {
+            backend: backend.clone(),
+            panels: Vec::new(),
+            _subscriptions: Vec::new(),
         });
-        workspace.register_action(|workspace, _: &ToggleRightPanels, window, cx| {
-            workspace.toggle_panel_focus::<ExtensionPanels<RightSide>>(window, cx);
+        sync_panels(workspace, &panels, window, cx);
+
+        let availability = (backend.observe)(
+            Box::new({
+                let workspace = cx.weak_entity();
+                let panels = panels.downgrade();
+                let window_handle = window.window_handle();
+                move |cx| {
+                    let (Some(workspace), Some(panels)) = (workspace.upgrade(), panels.upgrade())
+                    else {
+                        return;
+                    };
+                    window_handle
+                        .update(cx, |_, window, cx| {
+                            workspace.update(cx, |workspace, cx| {
+                                sync_panels(workspace, &panels, window, cx)
+                            })
+                        })
+                        .log_err();
+                }
+            }),
+            cx,
+        );
+        let layout = cx.observe_global_in::<PanelLayout>(window, {
+            let panels = panels.downgrade();
+            move |workspace, window, cx| {
+                if let Some(panels) = panels.upgrade() {
+                    sync_panels(workspace, &panels, window, cx);
+                }
+            }
         });
-        workspace.register_action(|workspace, _: &ToggleBottomPanels, window, cx| {
-            workspace.toggle_panel_focus::<ExtensionPanels<BottomSide>>(window, cx);
+        panels.update(cx, |panels, _| {
+            panels._subscriptions.extend(availability);
+            panels._subscriptions.push(layout);
+        });
+
+        // The action handler is what keeps this workspace's panel list alive.
+        workspace.register_action(move |workspace, action: &TogglePanel, window, cx| {
+            toggle_panel(workspace, &panels, action, window, cx)
         });
     })
     .detach();
 }
 
-fn add_container<S: Side>(
+/// One workspace's extension panels, one per group in the layout.
+struct WorkspacePanels {
+    backend: PanelBackend,
+    panels: Vec<Entity<ExtensionPanel>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl WorkspacePanels {
+    fn find(&self, panel_id: EntityId) -> Option<&Entity<ExtensionPanel>> {
+        self.panels
+            .iter()
+            .find(|panel| panel.entity_id() == panel_id)
+    }
+
+    fn containing(&self, tab: &PanelRef, cx: &App) -> Option<Entity<ExtensionPanel>> {
+        self.panels
+            .iter()
+            .find(|panel| panel.read(cx).tabs.contains(tab))
+            .cloned()
+    }
+
+    fn with_key(&self, key: &str, cx: &App) -> Option<Entity<ExtensionPanel>> {
+        self.panels
+            .iter()
+            .find(|panel| panel.read(cx).key == key)
+            .cloned()
+    }
+}
+
+/// Brings the workspace's dock panels in line with the layout and with which
+/// extension panels are registered right now.
+fn sync_panels(
     workspace: &mut Workspace,
+    panels: &Entity<WorkspacePanels>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let Some(backend) = cx.try_global::<PanelBackend>().cloned() else {
-        return;
-    };
-    let container = cx.new(|cx| ExtensionPanels::<S>::new(backend, window, cx));
-    workspace.add_panel(container, window, cx);
+    let available = (panels.read(cx).backend.panels)(cx);
+    // Only touched when there's something new: updating the layout notifies
+    // its observers, which sync again.
+    let has_new = available.iter().any(|available| {
+        cx.global::<PanelLayout>()
+            .side(&PanelRef::of(available))
+            .is_none()
+    });
+    if has_new {
+        cx.update_global::<PanelLayout, _>(|layout, cx| {
+            layout.learn(&available);
+            layout.save(cx);
+        });
+    }
+    let layout = cx.global::<PanelLayout>().clone();
+
+    let mut existing = panels.read(cx).panels.clone();
+    // Each panel's tabs before this sync, so a group whose first tab changed
+    // (and with it the key its placement and size are saved under) can take
+    // them over from the panel it was.
+    let before = existing
+        .iter()
+        .map(|panel| (panel.clone(), panel.read(cx).tabs.clone()))
+        .collect::<Vec<_>>();
+    let mut kept = Vec::new();
+    for tabs in layout.groups() {
+        let Some(anchor) = tabs.first() else {
+            continue;
+        };
+        let key = anchor.key();
+        let shown = tabs
+            .iter()
+            .filter_map(|tab| available.iter().find(|available| available.is(tab)))
+            .cloned()
+            .collect::<Vec<_>>();
+        match existing.iter().position(|panel| panel.read(cx).key == key) {
+            Some(index) => {
+                let panel = existing.remove(index);
+                panel.update(cx, |panel, cx| panel.set_tabs(tabs, shown, window, cx));
+                kept.push(panel);
+            }
+            None => {
+                let was = before
+                    .iter()
+                    .find(|(_, tabs)| tabs.contains(anchor))
+                    .map(|(panel, _)| panel.clone());
+                // The dock it's in, which a move between docks may not have
+                // told the panel itself.
+                let inherited = was.as_ref().and_then(|was| {
+                    workspace.all_docks().into_iter().find_map(|dock| {
+                        let dock = dock.read(cx);
+                        dock.panel_index_for_id(was.entity_id())
+                            .map(|_| (dock.position(), dock.stored_panel_size_state(was)))
+                    })
+                });
+                let position = inherited
+                    .map(|(position, _)| position)
+                    .or_else(|| layout.side(anchor).map(DockPosition::from))
+                    .unwrap_or(DockPosition::Right);
+                if inherited.is_some() {
+                    workspace.set_panel_dock_position(key, position, cx);
+                }
+                let priority = layout.priority(anchor);
+                let workspace_handle = cx.weak_entity();
+                let workspace_panels = panels.downgrade();
+                let panel = cx.new(|cx| {
+                    ExtensionPanel::new(
+                        key,
+                        priority,
+                        position,
+                        workspace_handle,
+                        workspace_panels,
+                        cx,
+                    )
+                });
+                panel.update(cx, |panel, cx| panel.set_tabs(tabs, shown, window, cx));
+                workspace.add_panel(panel.clone(), window, cx);
+                if let Some((_, Some(size))) = inherited {
+                    workspace.dock_at_position(position).update(cx, |dock, cx| {
+                        dock.set_panel_size_state(&panel, size, cx);
+                    });
+                    workspace.persist_panel_size_state(key, size, cx);
+                }
+                kept.push(panel);
+            }
+        }
+    }
+    for gone in existing {
+        workspace.remove_panel(&gone, window, cx);
+    }
+    panels.update(cx, |panels, _| panels.panels = kept);
 }
 
+/// Closes the panel if it's showing; otherwise selects its tab, opens the
+/// dock and focuses it. Running it from the palette means the palette has
+/// focus, so this goes by what's showing rather than by focus.
 fn toggle_panel(
     workspace: &mut Workspace,
+    panels: &Entity<WorkspacePanels>,
     action: &TogglePanel,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let available = cx.try_global::<PanelBackend>().and_then(|backend| {
-        (backend.panels)(cx)
-            .into_iter()
-            .find(|available| available.is(&action.extension_id, &action.panel))
-    });
-    let Some(available) = available else {
+    let tab = PanelRef {
+        extension_id: action.extension_id.as_str().into(),
+        panel_id: action.panel.as_str().into(),
+    };
+    let available = (panels.read(cx).backend.panels)(cx)
+        .into_iter()
+        .any(|available| available.is(&tab));
+    let panel = panels.read(cx).containing(&tab, cx);
+    let Some(panel) = panel.filter(|_| available) else {
         workspace.show_error(
             format!(
                 "{}'s panel {:?} isn't available: the extension isn't loaded, or isn't \
@@ -185,373 +343,29 @@ fn toggle_panel(
         );
         return;
     };
-    match available.panel.dock {
-        LatheDockSide::Left => toggle_in::<LeftSide>(workspace, &available, window, cx),
-        LatheDockSide::Right => toggle_in::<RightSide>(workspace, &available, window, cx),
-        LatheDockSide::Bottom => toggle_in::<BottomSide>(workspace, &available, window, cx),
-    }
-}
-
-/// Closes the panel if it's showing; otherwise selects its tab, opens the
-/// dock and focuses it. Running it from the palette means the palette has
-/// focus, so this goes by what's showing rather than by focus.
-fn toggle_in<S: Side>(
-    workspace: &mut Workspace,
-    available: &AvailablePanel,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    let Some(container) = workspace.panel::<ExtensionPanels<S>>(cx) else {
-        return;
-    };
-    let showing = container.read(cx).active && container.read(cx).is_selected(available);
+    let showing = panel.read(cx).active && panel.read(cx).selected.as_ref() == Some(&tab);
     if showing {
-        workspace.close_panel::<ExtensionPanels<S>>(window, cx);
+        workspace.close_panel_with_id(panel.entity_id(), window, cx);
         return;
     }
-    container.update(cx, |container, cx| {
-        container.select(
-            available.extension_id.clone(),
-            available.panel.id.clone(),
-            window,
-            cx,
-        )
-    });
-    workspace.focus_panel::<ExtensionPanels<S>>(window, cx);
+    panel.update(cx, |panel, cx| panel.select(tab, window, cx));
+    workspace.focus_panel_with_id(panel.entity_id(), window, cx);
 }
 
-/// A dock side, as a type, so each side's container has its own static names.
-pub trait Side: 'static {
-    const DOCK: LatheDockSide;
-    const POSITION: DockPosition;
-    const NAME: &'static str;
-    const PRIORITY: u32;
-    fn toggle_action() -> Box<dyn Action>;
-}
-
-pub struct LeftSide;
-pub struct RightSide;
-pub struct BottomSide;
-
-// Activation priorities must be unique across all panels (the dock panics in
-// debug builds otherwise). Zed's and Lathe's panels use 0 to 9 and 200.
-impl Side for LeftSide {
-    const DOCK: LatheDockSide = LatheDockSide::Left;
-    const POSITION: DockPosition = DockPosition::Left;
-    const NAME: &'static str = "LatheExtensionPanelsLeft";
-    const PRIORITY: u32 = 100;
-    fn toggle_action() -> Box<dyn Action> {
-        Box::new(ToggleLeftPanels)
-    }
-}
-
-impl Side for RightSide {
-    const DOCK: LatheDockSide = LatheDockSide::Right;
-    const POSITION: DockPosition = DockPosition::Right;
-    const NAME: &'static str = "LatheExtensionPanelsRight";
-    const PRIORITY: u32 = 101;
-    fn toggle_action() -> Box<dyn Action> {
-        Box::new(ToggleRightPanels)
-    }
-}
-
-impl Side for BottomSide {
-    const DOCK: LatheDockSide = LatheDockSide::Bottom;
-    const POSITION: DockPosition = DockPosition::Bottom;
-    const NAME: &'static str = "LatheExtensionPanelsBottom";
-    const PRIORITY: u32 = 102;
-    fn toggle_action() -> Box<dyn Action> {
-        Box::new(ToggleBottomPanels)
-    }
-}
-
-/// The extension panels registered for one dock side, as tabs.
-pub struct ExtensionPanels<S: Side> {
-    backend: PanelBackend,
-    panels: Vec<AvailablePanel>,
-    /// (extension id, panel id) of the selected tab.
-    selected: Option<(Arc<str>, Arc<str>)>,
-    /// The selected panel's view, only while the dock shows this container,
-    /// so extensions hear `view-hidden` when it's closed.
-    host: Option<Entity<ExtensionViewHost>>,
-    active: bool,
-    position: DockPosition,
-    focus_handle: FocusHandle,
-    _availability: Option<Subscription>,
-    _side: PhantomData<S>,
-}
-
-impl<S: Side> ExtensionPanels<S> {
-    fn new(backend: PanelBackend, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let this = cx.weak_entity();
-        let window_handle = window.window_handle();
-        let availability = (backend.observe)(
-            Box::new(move |cx| {
-                window_handle
-                    .update(cx, |_, window, cx| {
-                        this.update(cx, |this, cx| this.refresh(window, cx)).ok();
-                    })
-                    .ok();
-            }),
-            cx,
-        );
-        let mut panels = Self {
-            backend,
-            panels: Vec::new(),
-            selected: None,
-            host: None,
-            active: false,
-            position: S::POSITION,
-            focus_handle: cx.focus_handle(),
-            _availability: availability,
-            _side: PhantomData,
-        };
-        panels.refresh(window, cx);
-        panels
-    }
-
-    /// Re-reads which panels are registered for this side.
-    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let panels = (self.backend.panels)(cx)
-            .into_iter()
-            .filter(|available| available.panel.dock == S::DOCK)
-            .collect::<Vec<_>>();
-        let selection_gone = self
-            .selected
-            .as_ref()
-            .is_some_and(|(extension_id, panel_id)| {
-                !panels
-                    .iter()
-                    .any(|available| available.is(extension_id, panel_id))
-            });
-        self.panels = panels;
-        if self.selected.is_none() || selection_gone {
-            self.selected = self
-                .panels
-                .first()
-                .map(|available| (available.extension_id.clone(), available.panel.id.clone()));
-            self.update_host(window, cx);
-        }
-        cx.notify();
-    }
-
-    fn is_selected(&self, available: &AvailablePanel) -> bool {
-        self.selected
-            .as_ref()
-            .is_some_and(|(extension_id, panel_id)| available.is(extension_id, panel_id))
-    }
-
-    fn select(
-        &mut self,
-        extension_id: Arc<str>,
-        panel_id: Arc<str>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.selected.as_ref() == Some(&(extension_id.clone(), panel_id.clone())) {
-            return;
-        }
-        self.selected = Some((extension_id, panel_id));
-        self.update_host(window, cx);
-        cx.notify();
-    }
-
-    /// Shows the selected panel's view while the container is visible, and
-    /// nothing otherwise.
-    fn update_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let wanted = self.selected.clone().filter(|_| self.active);
-        let current = self.host.as_ref().map(|host| host.read(cx).key());
-        if current.as_ref() == wanted.as_ref() {
-            return;
-        }
-        self.host = match (wanted, cx.try_global::<GlobalExtensionViews>()) {
-            (Some((extension_id, panel_id)), Some(views)) => {
-                let views = views.0.clone();
-                Some(cx.new(|cx| {
-                    ExtensionViewHost::for_extension(extension_id, panel_id, views, window, cx)
-                        .follow_active_window(window, cx)
-                }))
-            }
-            _ => None,
-        };
-    }
-
-    fn selected_panel(&self) -> Option<&AvailablePanel> {
-        let (extension_id, panel_id) = self.selected.as_ref()?;
-        self.panels
-            .iter()
-            .find(|available| available.is(extension_id, panel_id))
-    }
-
-    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
-            .gap_1()
-            .flex_wrap()
-            .children(self.panels.iter().map(|available| {
-                let selected = self.is_selected(available);
-                let mut button = Button::new(
-                    SharedString::from(format!(
-                        "extension-panel-tab-{}-{}",
-                        available.extension_id, available.panel.id
-                    )),
-                    available.panel.title.to_string(),
-                )
-                .label_size(LabelSize::Small)
-                .toggle_state(selected)
-                .on_click(cx.listener({
-                    let extension_id = available.extension_id.clone();
-                    let panel_id = available.panel.id.clone();
-                    move |this, _, window, cx| {
-                        this.select(extension_id.clone(), panel_id.clone(), window, cx)
-                    }
-                }));
-                if let Some(spec) = available.panel.icon.as_deref()
-                    && let Some(icon) = crate::lathe_view_renderer::icon_name(spec)
-                {
-                    button = button.start_icon(
-                        Icon::new(icon)
-                            .size(IconSize::Small)
-                            .color(crate::lathe_view_renderer::icon_color(spec, Color::Default)),
-                    );
-                }
-                button
-            }))
-    }
-}
-
-impl<S: Side> EventEmitter<PanelEvent> for ExtensionPanels<S> {}
-
-impl<S: Side> Focusable for ExtensionPanels<S> {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-}
-
-impl<S: Side> Render for ExtensionPanels<S> {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let header = match self.panels.as_slice() {
-            [] => None,
-            [only] => Some(
-                Label::new(only.panel.title.to_string())
-                    .size(LabelSize::Small)
-                    .color(Color::Muted)
-                    .into_any_element(),
-            ),
-            _ => Some(self.render_tabs(cx).into_any_element()),
-        };
-        let has_view = self
-            .selected
-            .as_ref()
-            .is_some_and(|(extension_id, panel_id)| {
-                cx.try_global::<GlobalExtensionViews>()
-                    .is_some_and(|views| views.0.read(cx).view(extension_id, panel_id).is_some())
-            });
-        let content = match (&self.host, self.selected_panel()) {
-            (Some(host), Some(_)) if has_view => host.clone().into_any_element(),
-            (_, Some(available)) => Label::new(format!(
-                "{} hasn't shown anything here yet.",
-                available.extension_name
-            ))
-            .color(Color::Muted)
-            .into_any_element(),
-            (_, None) => Label::new("No extension panels on this side.")
-                .color(Color::Muted)
-                .into_any_element(),
-        };
-        v_flex()
-            .key_context("ExtensionPanels")
-            .track_focus(&self.focus_handle)
-            .size_full()
-            .p_2()
-            .gap_2()
-            .children(header)
-            .child(v_flex().flex_1().min_h_0().child(content))
-    }
-}
-
-impl<S: Side> Panel for ExtensionPanels<S> {
-    fn persistent_name() -> &'static str {
-        S::NAME
-    }
-
-    fn panel_key() -> &'static str {
-        S::NAME
-    }
-
-    fn position(&self, _: &Window, _: &App) -> DockPosition {
-        self.position
-    }
-
-    fn position_is_valid(&self, _: DockPosition) -> bool {
-        true
-    }
-
-    fn set_position(&mut self, position: DockPosition, _: &mut Window, cx: &mut Context<Self>) {
-        self.position = position;
-        cx.notify();
-    }
-
-    fn default_size(&self, _: &Window, _: &App) -> Pixels {
-        match self.position {
-            DockPosition::Bottom => px(240.),
-            DockPosition::Left | DockPosition::Right => px(300.),
-        }
-    }
-
-    fn icon(&self, _: &Window, _: &App) -> Option<IconName> {
-        match self.panels.as_slice() {
-            [] => None,
-            [only] => Some(
-                only.panel
-                    .icon
-                    .as_deref()
-                    .and_then(crate::lathe_view_renderer::icon_name)
-                    .unwrap_or(IconName::Blocks),
-            ),
-            _ => Some(IconName::Blocks),
-        }
-    }
-
-    fn icon_tooltip(&self, _: &Window, _: &App) -> Option<&'static str> {
-        match self.panels.as_slice() {
-            // Named for the one panel it opens, like the icon.
-            [only] => Some(interned_tooltip(&only.panel.title)),
-            _ => Some("Extension Panels"),
-        }
-    }
-
-    fn toggle_action(&self) -> Box<dyn Action> {
-        S::toggle_action()
-    }
-
-    fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.active = active;
-        self.update_host(window, cx);
-        cx.notify();
-    }
-
-    fn activation_priority(&self) -> u32 {
-        S::PRIORITY
-    }
-
-    fn enabled(&self, _: &App) -> bool {
-        !self.panels.is_empty()
-    }
-}
-
-/// The dock asks for a `&'static str` tooltip, but panel titles come from
-/// extensions at runtime. Each distinct title is leaked once and reused, so
-/// the leak is bounded by the titles extensions have ever registered.
-fn interned_tooltip(title: &str) -> &'static str {
-    static TOOLTIPS: std::sync::LazyLock<parking_lot::Mutex<collections::HashSet<&'static str>>> =
+/// The dock asks for `&'static str` names and tooltips, but extension panels
+/// and their titles come from extensions at runtime. Each distinct string is
+/// leaked once and reused, so the leak is bounded by the panels extensions
+/// have ever registered.
+fn intern(text: &str) -> &'static str {
+    static INTERNED: std::sync::LazyLock<parking_lot::Mutex<collections::HashSet<&'static str>>> =
         std::sync::LazyLock::new(Default::default);
-    let mut tooltips = TOOLTIPS.lock();
-    if let Some(tooltip) = tooltips.get(title) {
-        return tooltip;
+    let mut interned = INTERNED.lock();
+    if let Some(text) = interned.get(text) {
+        return text;
     }
-    let tooltip: &'static str = Box::leak(title.to_owned().into_boxed_str());
-    tooltips.insert(tooltip);
-    tooltip
+    let text: &'static str = Box::leak(text.to_owned().into_boxed_str());
+    interned.insert(text);
+    text
 }
 
 #[cfg(test)]
