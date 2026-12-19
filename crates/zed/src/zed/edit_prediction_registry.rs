@@ -135,7 +135,10 @@ fn edit_prediction_provider_config_for_settings(cx: &App) -> Option<EditPredicti
                 }
             }
 
-            if matches!(format, EditPredictionPromptFormat::Zeta(_)) {
+            if matches!(
+                format,
+                EditPredictionPromptFormat::Zeta(_) | EditPredictionPromptFormat::Structured
+            ) {
                 Some(EditPredictionProviderConfig::Zed(EditPredictionModel::Zeta))
             } else if format == EditPredictionPromptFormat::Sweep {
                 Some(EditPredictionProviderConfig::Zed(

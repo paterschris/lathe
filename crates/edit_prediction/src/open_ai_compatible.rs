@@ -1,5 +1,12 @@
 use anyhow::{Context as _, Result};
-use cloud_llm_client::predict_edits_v3::{RawCompletionRequest, RawCompletionResponse};
+use cloud_llm_client::{
+    PredictEditsRequestTrigger,
+    predict_edits_v3::{
+        PREDICT_EDITS_MODE_HEADER_NAME, PREDICT_EDITS_TRIGGER_HEADER_NAME, PredictEditsMode,
+        RawCompletionRequest, RawCompletionResponse,
+    },
+    predict_edits_v4::{PredictEditsV4Request, PredictEditsV4Response},
+};
 use futures::AsyncReadExt as _;
 use gpui::{App, AppContext as _, Entity, Global, SharedString, Task, http_client};
 use language::language_settings::{OpenAiCompatibleEditPredictionSettings, all_language_settings};
@@ -130,4 +137,57 @@ pub(crate) async fn send_custom_server_request(
             Ok((text, parsed.id))
         }
     }
+}
+
+/// Sends a request for the `"structured"` prompt format.
+///
+/// The request is a `POST` to `api_url` with a JSON body shaped like
+/// [`PredictEditsV4Request`] (the fields of `zeta_prompt::Zeta3PromptInput`,
+/// uncompressed), an `Authorization: Bearer <key>` header when an API key is
+/// configured, and the `X-Zed-Predict-Edits-Mode` (`eager` or `subtle`) and
+/// `X-Zed-Predict-Edits-Trigger` headers. All paths in the request are
+/// project-relative paths whose first component is the worktree name.
+///
+/// The server must reply with a 2xx status and a JSON body shaped like
+/// [`PredictEditsV4Response`]: `{"request_id": "...", "patch": "...",
+/// "model_version": "..."}` (`model_version` is optional). `patch` is a
+/// unified diff that modifies one existing file, which may differ from the
+/// cursor's file, using the same paths as the request (optionally prefixed
+/// with `a/` and `b/`). Hunks are located by their context lines; line numbers
+/// in `@@` headers only break ties. Added text may contain `<|user_cursor|>`
+/// to place the cursor after the prediction is accepted. An empty `patch`
+/// means no prediction.
+pub(crate) async fn send_structured_custom_server_request(
+    settings: &OpenAiCompatibleEditPredictionSettings,
+    input: zeta_prompt::Zeta3PromptInput,
+    trigger: PredictEditsRequestTrigger,
+    mode: PredictEditsMode,
+    api_key: Option<Arc<str>>,
+    http_client: &Arc<dyn http_client::HttpClient>,
+) -> Result<PredictEditsV4Response> {
+    let request_body = serde_json::to_string(&PredictEditsV4Request { input })?;
+    let mut http_request_builder = http_client::Request::builder()
+        .method(http_client::Method::POST)
+        .uri(settings.api_url.as_ref())
+        .header("Content-Type", "application/json")
+        .header(PREDICT_EDITS_MODE_HEADER_NAME, mode.as_ref())
+        .header(PREDICT_EDITS_TRIGGER_HEADER_NAME, trigger.as_ref());
+
+    if let Some(api_key) = api_key {
+        http_request_builder =
+            http_request_builder.header("Authorization", format!("Bearer {}", api_key));
+    }
+
+    let http_request = http_request_builder.body(http_client::AsyncBody::from(request_body))?;
+
+    let mut response = http_client.send(http_request).await?;
+    let status = response.status();
+    let mut body = String::new();
+    response.body_mut().read_to_string(&mut body).await?;
+
+    if !status.is_success() {
+        anyhow::bail!("custom server error: {} - {}", status, body);
+    }
+
+    serde_json::from_str(&body).context("Failed to parse structured edit prediction response")
 }

@@ -1245,7 +1245,7 @@ See [Switching Modes](../ai/edit-prediction.md#switching-modes) and [Edit Predic
 
 - `api_url`: Completion endpoint of your server; required.
 - `model`: Model identifier sent to the server; required.
-- `prompt_format`: Prompt format for the model; `"infer"` picks one from the model name.
+- `prompt_format`: Prompt format for the model; `"infer"` picks one from the model name. `"structured"` sends structured JSON context and accepts a unified diff that can edit other files; see [Structured requests](../ai/edit-prediction.md#structured-requests).
 - `max_output_tokens`: Maximum generated tokens.
 
 The [Local and Self-Hosted Models](../ai/edit-prediction.md#local-and-self-hosted-models) guide lists the supported prompt formats and has complete Ollama and OpenAI-compatible examples.
