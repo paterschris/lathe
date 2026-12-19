@@ -423,7 +423,7 @@ Your OpenAI-compatible server must implement the OpenAI `/v1/completions` endpoi
 
 #### Structured requests
 
-With `"prompt_format": "structured"`, Zed sends an `open_ai_compatible_api` server the same structured context its hosted model receives, instead of a text prompt, and accepts a unified diff in reply. The diff can edit any existing file in the project, not just the area around the cursor, so the editor can offer to jump to a prediction elsewhere. This is meant for an adapter that builds its own prompt for a model of its choice. `model` and `max_output_tokens` are not sent in this mode.
+With `"prompt_format": "structured"`, Zed sends an `open_ai_compatible_api` server the same structured context its hosted model receives, instead of a text prompt, and accepts a unified diff in reply. The diff can edit any existing file in the project, not just the area around the cursor, so the editor can offer to jump to a prediction elsewhere. This is meant for an adapter that builds its own prompt for a model of its choice. `model` must still be set to a non-empty name, but neither it nor `max_output_tokens` is sent in this mode.
 
 ```json [settings]
 {
@@ -486,7 +486,7 @@ Zed sends a `POST` to `api_url` with an uncompressed JSON body, an `Authorizatio
 }
 ```
 
-- Paths start with the worktree's name. Rows and columns are zero-based; `row_range` ends are exclusive.
+- Paths start with the worktree's name. Rows and columns are zero-based, and `column` counts UTF-8 bytes from the start of the line. `row_range` ends are exclusive.
 - `events` lists recent edits, oldest first, as unified diffs; `old_range` and `new_range` are byte offsets.
 - `editable_context` holds excerpts of files the model may edit: the cursor's file and recently edited files.
 - `syntax_ranges` are byte offsets in the cursor's file of the syntax nodes containing the cursor, innermost first. `active_buffer_diagnostics` are diagnostics near the cursor, with LSP severity numbers (1 is an error). Both are left out when empty.
@@ -501,7 +501,7 @@ The server must reply with a 2xx status and this JSON body:
 }
 ```
 
-- `patch` is a unified diff that modifies one existing file, which can differ from the cursor's file. Use the paths from the request, optionally prefixed with `a/` and `b/`.
+- `patch` is a unified diff that modifies one existing file, which can differ from the cursor's file. Use the paths from the request, optionally prefixed with `a/` and `b/`. Wrap a path that contains whitespace in double quotes, escaping `"` and `\` with a backslash, as in `--- "a/my project/main.rs"`.
 - Zed finds each hunk by its context and removed lines, so include enough of them to be unique; line numbers in `@@` headers only break ties.
 - Added text may contain `<|user_cursor|>` to place the cursor after the prediction is accepted.
 - An empty `patch` means no prediction. A non-2xx status or invalid JSON is reported as an error.

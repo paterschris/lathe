@@ -146,14 +146,15 @@ pub(crate) async fn send_custom_server_request(
 /// uncompressed), an `Authorization: Bearer <key>` header when an API key is
 /// configured, and the `X-Zed-Predict-Edits-Mode` (`eager` or `subtle`) and
 /// `X-Zed-Predict-Edits-Trigger` headers. All paths in the request are
-/// project-relative paths whose first component is the worktree name.
+/// project-relative paths whose first component is the worktree name, and the
+/// cursor column counts UTF-8 bytes.
 ///
 /// The server must reply with a 2xx status and a JSON body shaped like
 /// [`PredictEditsV4Response`]: `{"request_id": "...", "patch": "...",
 /// "model_version": "..."}` (`model_version` is optional). `patch` is a
 /// unified diff that modifies one existing file, which may differ from the
 /// cursor's file, using the same paths as the request (optionally prefixed
-/// with `a/` and `b/`). Hunks are located by their context lines; line numbers
+/// with `a/` and `b/`, and double-quoted if they contain whitespace). Hunks are located by their context lines; line numbers
 /// in `@@` headers only break ties. Added text may contain `<|user_cursor|>`
 /// to place the cursor after the prediction is accepted. An empty `patch`
 /// means no prediction.
