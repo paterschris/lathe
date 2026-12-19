@@ -442,7 +442,8 @@ pub struct DiffParser<'a> {
     hunk: Hunk,
     diff: std::str::Lines<'a>,
     pending_start_line: Option<u32>,
-    processed_no_newline: bool,
+    old_side_missing_newline: bool,
+    new_side_missing_newline: bool,
     last_diff_op: LastDiffOp,
 }
 
@@ -503,7 +504,8 @@ impl<'a> DiffParser<'a> {
             current_line,
             diff,
             pending_start_line: None,
-            processed_no_newline: false,
+            old_side_missing_newline: false,
+            new_side_missing_newline: false,
             last_diff_op: LastDiffOp::None,
         }
     }
@@ -534,7 +536,8 @@ impl<'a> DiffParser<'a> {
                     };
                     let mut hunk = mem::take(&mut self.hunk);
                     hunk.start_line = self.pending_start_line.take();
-                    self.processed_no_newline = false;
+                    self.old_side_missing_newline = false;
+                    self.new_side_missing_newline = false;
                     self.last_diff_op = LastDiffOp::None;
                     return Ok(Some(DiffEvent::Hunk { path, hunk, status }));
                 }
@@ -614,30 +617,35 @@ impl<'a> DiffParser<'a> {
                             self.last_diff_op = LastDiffOp::Addition;
                         }
                     }
-                    DiffLine::NoNewlineAtEOF => {
-                        if !self.processed_no_newline {
-                            self.processed_no_newline = true;
-                            match self.last_diff_op {
-                                LastDiffOp::Addition => {
-                                    // Remove trailing newline from the last addition
-                                    if let Some(last_edit) = self.hunk.edits.last_mut() {
-                                        last_edit.text.pop();
-                                    }
-                                }
-                                LastDiffOp::Deletion => {
-                                    // Remove trailing newline from context (which includes the deletion)
-                                    self.hunk.context.pop();
-                                    if let Some(last_edit) = self.hunk.edits.last_mut() {
-                                        last_edit.range.end -= 1;
-                                    }
-                                }
-                                LastDiffOp::Context | LastDiffOp::None => {
-                                    // Remove trailing newline from context
-                                    self.hunk.context.pop();
+                    // When a hunk changes the last line of a file that has no
+                    // trailing newline, both the old and the new side carry a
+                    // marker, so each side is tracked separately.
+                    DiffLine::NoNewlineAtEOF => match self.last_diff_op {
+                        LastDiffOp::Addition => {
+                            if !self.new_side_missing_newline {
+                                self.new_side_missing_newline = true;
+                                if let Some(last_edit) = self.hunk.edits.last_mut() {
+                                    last_edit.text.pop();
                                 }
                             }
                         }
-                    }
+                        LastDiffOp::Deletion => {
+                            if !self.old_side_missing_newline {
+                                self.old_side_missing_newline = true;
+                                self.hunk.context.pop();
+                                if let Some(last_edit) = self.hunk.edits.last_mut() {
+                                    last_edit.range.end -= 1;
+                                }
+                            }
+                        }
+                        LastDiffOp::Context | LastDiffOp::None => {
+                            if !self.old_side_missing_newline && !self.new_side_missing_newline {
+                                self.old_side_missing_newline = true;
+                                self.new_side_missing_newline = true;
+                                self.hunk.context.pop();
+                            }
+                        }
+                    },
                     DiffLine::Garbage(_) => {}
                 }
 
@@ -1130,6 +1138,134 @@ mod tests {
                 },
                 DiffEvent::FileEnd { renamed_to: None }
             ],
+        );
+    }
+
+    #[test]
+    fn test_no_newline_at_eof_on_both_sides() {
+        let diff = indoc! {"
+            --- a/file.txt
+            +++ b/file.txt
+            @@ -1,2 +1,2 @@
+             line1
+            -old
+            \\ No newline at end of file
+            +new
+            \\ No newline at end of file
+        "};
+
+        let mut events = Vec::new();
+        let mut parser = DiffParser::new(diff);
+        while let Some(event) = parser.next().unwrap() {
+            events.push(event);
+        }
+
+        assert_eq!(
+            events,
+            &[
+                DiffEvent::Hunk {
+                    path: "file.txt".into(),
+                    hunk: Hunk {
+                        context: "line1\nold".into(),
+                        edits: vec![Edit {
+                            range: 6..9,
+                            text: "new".into()
+                        }],
+                        start_line: Some(0),
+                    },
+                    status: FileStatus::Modified,
+                },
+                DiffEvent::FileEnd { renamed_to: None }
+            ],
+        );
+        assert_eq!(
+            apply_diff_to_string(diff, "line1\nold").unwrap(),
+            "line1\nnew"
+        );
+    }
+
+    #[test]
+    fn test_hunks_without_no_newline_markers_are_unchanged() {
+        // Tracking the old and new sides' markers separately must not change how
+        // diffs without any `\\ No newline at end of file` marker parse.
+        fn parse(diff: &str) -> Vec<(String, Vec<(Range<usize>, String)>, Option<u32>)> {
+            let mut parser = DiffParser::new(diff);
+            let mut hunks = Vec::new();
+            while let Some(event) = parser.next().unwrap() {
+                if let DiffEvent::Hunk { hunk, .. } = event {
+                    hunks.push((
+                        hunk.context,
+                        hunk.edits
+                            .into_iter()
+                            .map(|edit| (edit.range, edit.text))
+                            .collect(),
+                        hunk.start_line,
+                    ));
+                }
+            }
+            hunks
+        }
+
+        let diff = indoc! {"
+            --- a/file.txt
+            +++ b/file.txt
+            @@ -1,3 +1,3 @@
+             line1
+            -old
+            +new
+             line3
+            @@ -8,2 +8,3 @@
+             line8
+            -last
+            +changed
+            +appended
+        "};
+        assert_eq!(
+            parse(diff),
+            vec![
+                (
+                    "line1\nold\nline3\n".to_string(),
+                    vec![(6..10, "new\n".to_string())],
+                    Some(0),
+                ),
+                (
+                    "line8\nlast\n".to_string(),
+                    vec![(6..11, "changed\nappended\n".to_string())],
+                    Some(7),
+                ),
+            ]
+        );
+
+        let diff = indoc! {"
+            --- a/file.txt
+            +++ b/file.txt
+            @@ -1,2 +1,1 @@
+             keep
+            -drop
+        "};
+        assert_eq!(
+            parse(diff),
+            vec![(
+                "keep\ndrop\n".to_string(),
+                vec![(5..10, String::new())],
+                Some(0),
+            )]
+        );
+
+        let diff = indoc! {"
+            --- a/file.txt
+            +++ b/file.txt
+            @@ -0,0 +1,2 @@
+            +first
+            +second
+        "};
+        assert_eq!(
+            parse(diff),
+            vec![(
+                String::new(),
+                vec![(0..0, "first\nsecond\n".to_string())],
+                Some(0),
+            )]
         );
     }
 
