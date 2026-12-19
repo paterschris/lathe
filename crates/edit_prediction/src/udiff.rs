@@ -14,7 +14,7 @@ use util::{paths::PathStyle, rel_path::RelPath};
 use worktree::Worktree;
 use zeta_prompt::udiff::{
     DiffEvent, DiffParser, FileStatus, Hunk, INLINE_CURSOR_MARKER, disambiguate_by_line_number,
-    find_context_candidates,
+    find_context_candidates, overlapping_candidate_on_line,
 };
 
 pub use zeta_prompt::udiff::{
@@ -313,11 +313,17 @@ pub fn edits_for_diff(content: &str, diff_str: &str) -> Result<Vec<(Range<usize>
 
                 let candidates = find_context_candidates(content, &mut hunk);
 
-                let Some(context_offset) =
-                    disambiguate_by_line_number(&candidates, hunk.start_line, &|offset| {
-                        content[..offset].matches('\n').count() as u32
-                    })
-                else {
+                let offset_to_line = |offset: usize| content[..offset].matches('\n').count() as u32;
+                let Some(context_offset) = overlapping_candidate_on_line(
+                    content,
+                    &hunk.context,
+                    &candidates,
+                    hunk.start_line,
+                    &offset_to_line,
+                )
+                .or_else(|| {
+                    disambiguate_by_line_number(&candidates, hunk.start_line, &offset_to_line)
+                }) else {
                     return Ok(Vec::new());
                 };
 
@@ -350,24 +356,45 @@ fn resolve_hunk_edits_in_buffer(
         0
     } else {
         let mut candidates: Vec<usize> = Vec::new();
+        let mut texts = Vec::new();
         for range in ranges {
             let range = range.to_offset(buffer);
             let text = buffer.text_for_range(range.clone()).collect::<String>();
             for ix in find_context_candidates(&text, &mut hunk) {
                 candidates.push(range.start + ix);
             }
+            texts.push((range.start, text));
         }
 
-        disambiguate_by_line_number(&candidates, hunk.start_line, &|offset| {
-            buffer.offset_to_point(offset).row
-        })
-        .ok_or_else(|| {
-            if candidates.is_empty() {
-                anyhow!("Failed to match context:\n\n```\n{}```\n", hunk.context,)
-            } else {
-                anyhow!("Context is not unique enough:\n{}", hunk.context)
-            }
-        })?
+        let offset_to_line = |offset: usize| buffer.offset_to_point(offset).row;
+        // Candidates hold buffer offsets, so check them here; each range's text is
+        // then searched with offsets relative to that range.
+        let candidate_on_line = hunk.start_line.is_some_and(|line| {
+            candidates
+                .iter()
+                .any(|&offset| offset_to_line(offset) == line)
+        });
+        texts
+            .iter()
+            .filter(|_| !candidate_on_line)
+            .find_map(|(range_start, text)| {
+                overlapping_candidate_on_line(
+                    text,
+                    &hunk.context,
+                    &[],
+                    hunk.start_line,
+                    &|offset| offset_to_line(range_start + offset),
+                )
+                .map(|offset| range_start + offset)
+            })
+            .or_else(|| disambiguate_by_line_number(&candidates, hunk.start_line, &offset_to_line))
+            .ok_or_else(|| {
+                if candidates.is_empty() {
+                    anyhow!("Failed to match context:\n\n```\n{}```\n", hunk.context,)
+                } else {
+                    anyhow!("Context is not unique enough:\n{}", hunk.context)
+                }
+            })?
     };
 
     if let Some(edit) = hunk.edits.iter().find(|edit| edit.range.end > buffer.len()) {
@@ -939,5 +966,26 @@ mod tests {
         let (range, text) = &result[0];
         assert_eq!(&content[range.clone()], "bar");
         assert_eq!(text, "qux");
+    }
+
+    #[test]
+    fn test_edits_for_diff_repeated_lines_uses_line_number() {
+        let content = "x\nx\nx\nx\n";
+        let diff = indoc! {"
+            --- a/file.txt
+            +++ b/file.txt
+            @@ -2,3 +2,4 @@
+             x
+             x
+             x
+            +y
+        "};
+
+        let mut result = content.to_string();
+        for (range, text) in edits_for_diff(content, diff).unwrap().into_iter().rev() {
+            result.replace_range(range, &text);
+        }
+        assert_eq!(result, apply_diff_to_string(diff, content).unwrap());
+        assert_eq!(result, "x\nx\nx\nx\ny\n");
     }
 }
