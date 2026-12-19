@@ -501,7 +501,7 @@ The server must reply with a 2xx status and this JSON body:
 }
 ```
 
-- `patch` is a unified diff that modifies one existing file, which can differ from the cursor's file. Use the paths from the request, optionally prefixed with `a/` and `b/`. Wrap a path that contains whitespace in double quotes, escaping `"` and `\` with a backslash, as in `--- "a/my project/main.rs"`.
+- `patch` is a unified diff that modifies one existing file, which can differ from the cursor's file. Use the paths from the request, optionally prefixed with `a/` and `b/`. Wrap a path that contains whitespace, `"` or `\` (as Windows paths do) in double quotes, escaping `"` and `\` with a backslash, as in `--- "a/my project/main.rs"`.
 - Zed finds each hunk by its context and removed lines, so include enough of them to be unique; line numbers in `@@` headers only break ties.
 - Added text may contain `<|user_cursor|>` to place the cursor after the prediction is accepted.
 - An empty `patch` means no prediction. A non-2xx status or invalid JSON is reported as an error.
