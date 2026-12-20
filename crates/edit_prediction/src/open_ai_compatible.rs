@@ -153,8 +153,9 @@ pub(crate) async fn send_custom_server_request(
 /// [`PredictEditsV4Response`]: `{"request_id": "...", "patch": "...",
 /// "model_version": "..."}` (`model_version` is optional). `patch` is a
 /// unified diff that modifies one existing file, which may differ from the
-/// cursor's file, using the same paths as the request (optionally prefixed
-/// with `a/` and `b/`, and double-quoted if they contain whitespace, quotes or
+/// cursor's file, using the same paths as the request (prefixed with `a/` and
+/// `b/`, which unprefixed paths in a worktree named `a` or `b` would be
+/// mistaken for, and double-quoted if they contain whitespace, quotes or
 /// backslashes). Hunks are located by their context lines; line numbers in
 /// `@@` headers only break ties. Added text may contain `<|user_cursor|>`
 /// to place the cursor after the prediction is accepted. An empty `patch`
