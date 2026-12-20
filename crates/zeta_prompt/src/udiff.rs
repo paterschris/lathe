@@ -230,7 +230,8 @@ pub fn overlapping_candidate_on_line(
         let offset = start + found;
         // A context without a trailing newline can only match at the end of the text.
         let complete = context.ends_with('\n') || offset + context.len() == text.len();
-        if complete && offset_to_line(offset) == expected_line {
+        let line_start = offset == 0 || text[..offset].ends_with('\n');
+        if complete && line_start && offset_to_line(offset) == expected_line {
             return Some(offset);
         }
         start = offset + text[offset..].chars().next().map_or(1, char::len_utf8);
@@ -1329,6 +1330,25 @@ mod tests {
             }
         }
         assert_eq!(paths, ["a.txt", "c.txt"]);
+    }
+
+    #[test]
+    fn test_apply_diff_to_string_ignores_overlapping_match_inside_a_line() {
+        // "a\nba\n" also occurs starting at the second character of line 2,
+        // overlapping the match on line 1. That occurrence isn't a line start,
+        // so the single real match is used.
+        let diff = indoc! {"
+            --- a/file.txt
+            +++ b/file.txt
+            @@ -2,2 +2,3 @@
+             a
+             ba
+            +c
+        "};
+        assert_eq!(
+            apply_diff_to_string(diff, "a\nba\nba\n").unwrap(),
+            "a\nba\nc\nba\n"
+        );
     }
 
     #[test]
