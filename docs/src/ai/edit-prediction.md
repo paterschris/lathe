@@ -502,7 +502,7 @@ The server must reply with a 2xx status and this JSON body:
 ```
 
 - `patch` is a unified diff that modifies one existing file, which can differ from the cursor's file. Use the paths from the request, optionally prefixed with `a/` and `b/`. Wrap a path that contains whitespace, `"` or `\` (as Windows paths do) in double quotes, escaping `"` and `\` with a backslash, as in `--- "a/my project/main.rs"`.
-- Zed finds each hunk by its context and removed lines, so include enough of them to be unique; line numbers in `@@` headers only break ties.
+- Zed finds each hunk by its context and removed lines, so include enough of them to be unique; line numbers in `@@` headers only break ties. A hunk with neither (such as an insertion from `diff -U0`) is refused unless the file is empty.
 - If the file has no trailing newline, follow its last line with `\ No newline at end of file`, on the old side, the new side or both, as `diff -u` does.
 - Added text may contain `<|user_cursor|>` to place the cursor after the prediction is accepted.
 - An empty `patch` means no prediction. A non-2xx status or invalid JSON is reported as an error.

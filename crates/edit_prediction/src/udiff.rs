@@ -352,8 +352,17 @@ fn resolve_hunk_edits_in_buffer(
     ranges: &[Range<Anchor>],
     status: FileStatus,
 ) -> Result<Vec<(Range<Anchor>, Arc<str>)>, anyhow::Error> {
-    let context_offset = if status == FileStatus::Created || hunk.context.is_empty() {
+    let context_offset = if status == FileStatus::Created
+        || (hunk.context.is_empty() && buffer.is_empty())
+    {
         0
+    } else if hunk.context.is_empty() {
+        // Without context or removed lines there is nothing to locate the hunk
+        // by, and guessing the start of the file would put the edit in the
+        // wrong place.
+        return Err(anyhow!(
+            "Hunk has no context or removed lines to locate it by"
+        ));
     } else {
         let mut candidates: Vec<usize> = Vec::new();
         let mut texts = Vec::new();
@@ -537,6 +546,52 @@ mod tests {
         );
         buffer.read_with(cx, |buffer, _cx| {
             assert_eq!(buffer.text(), "Hola!\nComo estas?\nAdios\n");
+        });
+    }
+
+    #[gpui::test]
+    async fn test_prediction_edits_for_single_file_diff_refuses_context_free_hunks(
+        cx: &mut TestAppContext,
+    ) {
+        let fs = init_test(cx);
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                "file": "one\ntwo\n",
+                "empty": "",
+            }),
+        )
+        .await;
+        let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+
+        // A `diff -U0` insertion has nothing to locate it by.
+        let diff = indoc! {r#"
+            --- a/file
+            +++ b/file
+            @@ -1,0 +2 @@
+            +middle
+        "#};
+        assert!(
+            prediction_edits_for_single_file_diff(diff, &project, &mut cx.to_async())
+                .await
+                .is_err()
+        );
+
+        // In an empty file the only place to insert is the start.
+        let diff = indoc! {r#"
+            --- a/empty
+            +++ b/empty
+            @@ -0,0 +1 @@
+            +first
+        "#};
+        let (buffer, _snapshot, edits, _cursor_position) =
+            prediction_edits_for_single_file_diff(diff, &project, &mut cx.to_async())
+                .await
+                .unwrap()
+                .unwrap();
+        buffer.update(cx, |buffer, cx| buffer.edit(edits, None, cx));
+        buffer.read_with(cx, |buffer, _cx| {
+            assert_eq!(buffer.text(), "first\n");
         });
     }
 
