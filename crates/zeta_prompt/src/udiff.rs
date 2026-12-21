@@ -690,7 +690,9 @@ impl<'a> DiffParser<'a> {
                             }
                         }
                     },
-                    DiffLine::Garbage(_) => {}
+                    DiffLine::Garbage(_) => {
+                        self.hunk_lines_left = None;
+                    }
                 }
 
                 anyhow::Ok(())
@@ -1275,6 +1277,29 @@ mod tests {
             --- a/c.txt
             +++ b/c.txt
             @@ -1 +1 @@
+            -c
+            +d
+        "};
+        let mut paths = Vec::new();
+        let mut parser = DiffParser::new(diff);
+        while let Some(event) = parser.next().unwrap() {
+            if let DiffEvent::Hunk { path, .. } = event {
+                paths.push(path.into_owned());
+            }
+        }
+        assert_eq!(paths, ["a.txt", "c.txt"]);
+
+        // Nor does it carry over a line that ends the file, such as a
+        // `diff --git` line before the next file's headers.
+        let diff = indoc! {"
+            --- a/a.txt
+            +++ b/a.txt
+            @@ -1,5 +1,5 @@
+            -a
+            +b
+            diff --git a/c.txt b/c.txt
+            --- a/c.txt
+            +++ b/c.txt
             -c
             +d
         "};
