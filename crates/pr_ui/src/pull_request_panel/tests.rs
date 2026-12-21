@@ -356,3 +356,126 @@ async fn sync_sections_includes_each_open_repository(cx: &mut TestAppContext) {
         panel.collapsed_sections.contains(&backend_id)
     }));
 }
+
+/// A host that only has a name and a base URL, for matching sections.
+struct NamedHost(&'static str);
+
+#[async_trait::async_trait]
+impl git::GitHostingProvider for NamedHost {
+    fn name(&self) -> String {
+        "Named".into()
+    }
+    fn base_url(&self) -> url::Url {
+        url::Url::parse(self.0).unwrap()
+    }
+    fn build_commit_permalink(
+        &self,
+        _: &ParsedGitRemote,
+        _: git::BuildCommitPermalinkParams,
+    ) -> url::Url {
+        self.base_url()
+    }
+    fn build_permalink(&self, _: ParsedGitRemote, _: git::BuildPermalinkParams) -> url::Url {
+        self.base_url()
+    }
+    fn supports_avatars(&self) -> bool {
+        false
+    }
+    fn format_line_number(&self, line: u32) -> String {
+        line.to_string()
+    }
+    fn format_line_numbers(&self, start: u32, end: u32) -> String {
+        format!("{start}-{end}")
+    }
+    fn parse_remote_url(&self, _: &str) -> Option<ParsedGitRemote> {
+        None
+    }
+}
+
+#[gpui::test]
+async fn reviewing_with_an_agent_marks_the_pull_request_read(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        zlog::init_test();
+        let settings = SettingsStore::test(cx);
+        cx.set_global(settings);
+        theme_settings::init(theme::LoadThemes::JustBase, cx);
+        GitHostingProviderRegistry::default_global(cx);
+    });
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "backend": { ".git": {} },
+            "management-ui": { ".git": {} },
+        }),
+    )
+    .await;
+    let project = Project::test(
+        fs,
+        [
+            path!("/root/backend").as_ref(),
+            path!("/root/management-ui").as_ref(),
+        ],
+        cx,
+    )
+    .await;
+    let scan_complete = project.read_with(cx, |project, cx| project.wait_for_initial_scan(cx));
+    scan_complete.await;
+
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
+    let panel = workspace.update_in(cx, |workspace, window, cx| {
+        PullRequestPanel::new(workspace, window, cx)
+    });
+
+    // Both repositories have PR #7 updated since it was last seen; only the
+    // backend is on the host.
+    let remote = |repo: &str| ParsedGitRemote {
+        owner: "acme".into(),
+        repo: repo.to_string().into(),
+    };
+    let backend_id = panel.update(cx, |panel, _| {
+        for (section, repo) in panel.sections.iter_mut().zip(["backend", "management-ui"]) {
+            section.updated_since_seen.extend([7, 8]);
+            section.host_context = Some((
+                Arc::new(NamedHost("https://git.example"))
+                    as Arc<dyn git::GitHostingProvider + Send + Sync>,
+                remote(repo),
+            ));
+        }
+        panel.sections[0].id
+    });
+    let updated = |panel: &Entity<PullRequestPanel>, cx: &mut gpui::VisualTestContext| {
+        panel.read_with(cx, |panel, _| {
+            panel
+                .sections
+                .iter()
+                .map(|section| {
+                    let mut numbers = section
+                        .updated_since_seen
+                        .iter()
+                        .copied()
+                        .collect::<Vec<_>>();
+                    numbers.sort();
+                    numbers
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+
+    // From the panel's own row: by repository.
+    panel.update(cx, |panel, cx| {
+        panel.mark_read_in_repository(backend_id, 8, cx)
+    });
+    assert_eq!(updated(&panel, cx), vec![vec![7], vec![7, 8]]);
+
+    // From a pull request view: by host and remote, so another host or
+    // repository with the same number keeps its indicator.
+    panel.update(cx, |panel, cx| {
+        panel.mark_read_for_remote("https://other.example/", &remote("backend"), 7, cx);
+        panel.mark_read_for_remote("https://git.example/", &remote("backend"), 7, cx);
+    });
+    assert_eq!(updated(&panel, cx), vec![Vec::<u32>::new(), vec![7, 8]]);
+}
