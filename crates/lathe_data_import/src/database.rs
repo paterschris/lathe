@@ -18,6 +18,7 @@ pub(super) fn copy_database(
         .parent()
         .ok_or_else(|| anyhow!("{} has no parent", destination.display()))?;
     fs::create_dir_all(parent)?;
+    let lathe_identity = identity_rows(destination)?;
     if destination.exists() {
         for suffix in ["", "-wal", "-shm"] {
             let path = path_with_suffix(destination, suffix);
@@ -44,9 +45,70 @@ pub(super) fn copy_database(
         let destination_database =
             sqlite::Database::open(&temporary, sqlite::OpenMode::ReadWriteCreate)?;
         source_database.backup_to(&destination_database)?;
+        replace_identity(&destination_database, &lathe_identity)?;
     }
     fs::rename(&temporary, destination)
         .with_context(|| format!("moving {} into place", destination.display()))?;
+    Ok(())
+}
+
+/// Key-value entries that identify stock Zed's installation (`installation_id`,
+/// and `device_id`, its older name) or the machine as Zed saw it (`system_id`).
+const ZED_IDENTITY_KEYS: &[&str] = &["installation_id", "device_id", "system_id"];
+
+fn identity_key_list() -> String {
+    ZED_IDENTITY_KEYS
+        .iter()
+        .map(|key| format!("'{key}'"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The identity rows of a database Lathe already has, which a copy is about to
+/// replace. That's Lathe's own identity: one it generated, and possibly already
+/// reported, on a launch before a retried import, or one Stable's refresh would
+/// otherwise swap for Zed's.
+fn identity_rows(path: &Path) -> Result<Vec<(String, String)>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let database = sqlite::Database::open(path, sqlite::OpenMode::ReadOnly)?;
+    if !database.has_table("kv_store")? {
+        return Ok(Vec::new());
+    }
+    let mut rows = Vec::new();
+    database.query(
+        &format!(
+            "SELECT key, value FROM kv_store WHERE key IN ({})",
+            identity_key_list()
+        ),
+        |row| rows.push((row.text(0), row.text(1))),
+    )?;
+    Ok(rows)
+}
+
+/// Swaps Zed's identifiers in Lathe's copy of a database for `lathe_identity`,
+/// before the copy is moved into place. Zed's are always dropped: kept, Lathe and
+/// Zed would share one ID and a new Lathe install would report itself as
+/// returning. With no identity of its own yet, Lathe makes one on first launch.
+fn replace_identity(
+    database: &sqlite::Database,
+    lathe_identity: &[(String, String)],
+) -> Result<()> {
+    if !database.has_table("kv_store")? {
+        return Ok(());
+    }
+    database.execute(&format!(
+        "DELETE FROM kv_store WHERE key IN ({})",
+        identity_key_list()
+    ))?;
+    for (key, value) in lathe_identity {
+        database.execute(&format!(
+            "INSERT OR REPLACE INTO kv_store (key, value) VALUES ('{}', '{}')",
+            key.replace('\'', "''"),
+            value.replace('\'', "''")
+        ))?;
+    }
     Ok(())
 }
 
