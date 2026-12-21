@@ -14,7 +14,7 @@ use util::{paths::PathStyle, rel_path::RelPath};
 use worktree::Worktree;
 use zeta_prompt::udiff::{
     DiffEvent, DiffParser, FileStatus, Hunk, INLINE_CURSOR_MARKER, disambiguate_by_line_number,
-    find_context_candidates, overlapping_candidate_on_line,
+    find_context_candidates,
 };
 
 pub use zeta_prompt::udiff::{
@@ -40,6 +40,26 @@ impl OpenedBuffers {
 pub async fn prediction_edits_for_single_file_diff(
     diff_str: &str,
     project: &Entity<Project>,
+    cx: &mut AsyncApp,
+) -> Result<
+    Option<(
+        Entity<Buffer>,
+        BufferSnapshot,
+        Vec<(Range<Anchor>, Arc<str>)>,
+        Option<PredictedCursorPosition>,
+    )>,
+> {
+    prediction_edits_for_single_file_diff_with_locator(diff_str, project, &locate_hunk, cx).await
+}
+
+/// Finds the buffer offset where a hunk's context starts.
+pub(crate) type HunkLocator<'a> =
+    dyn Fn(&mut Hunk, &TextBufferSnapshot, &[Range<Anchor>], FileStatus) -> Result<usize> + 'a;
+
+pub(crate) async fn prediction_edits_for_single_file_diff_with_locator(
+    diff_str: &str,
+    project: &Entity<Project>,
+    locate_hunk: &HunkLocator<'_>,
     cx: &mut AsyncApp,
 ) -> Result<
     Option<(
@@ -101,6 +121,7 @@ pub async fn prediction_edits_for_single_file_diff(
                     snapshot,
                     &[Anchor::min_max_range_for_buffer(snapshot.remote_id())],
                     status,
+                    locate_hunk,
                 )? {
                     if let Some(marker_offset) = text.find(INLINE_CURSOR_SENTINEL) {
                         cursor_position.get_or_insert_with(|| {
@@ -219,6 +240,7 @@ pub async fn apply_diff(
                         buffer,
                         &[Anchor::min_max_range_for_buffer(buffer.remote_id())],
                         status,
+                        &locate_hunk,
                     )?);
                     anyhow::Ok(())
                 })?;
@@ -313,17 +335,11 @@ pub fn edits_for_diff(content: &str, diff_str: &str) -> Result<Vec<(Range<usize>
 
                 let candidates = find_context_candidates(content, &mut hunk);
 
-                let offset_to_line = |offset: usize| content[..offset].matches('\n').count() as u32;
-                let Some(context_offset) = overlapping_candidate_on_line(
-                    content,
-                    &hunk.context,
-                    &candidates,
-                    hunk.start_line,
-                    &offset_to_line,
-                )
-                .or_else(|| {
-                    disambiguate_by_line_number(&candidates, hunk.start_line, &offset_to_line)
-                }) else {
+                let Some(context_offset) =
+                    disambiguate_by_line_number(&candidates, hunk.start_line, &|offset| {
+                        content[..offset].matches('\n').count() as u32
+                    })
+                else {
                     return Ok(Vec::new());
                 };
 
@@ -346,65 +362,45 @@ pub fn edits_for_diff(content: &str, diff_str: &str) -> Result<Vec<(Range<usize>
     Ok(result)
 }
 
+pub(crate) fn locate_hunk(
+    hunk: &mut Hunk,
+    buffer: &TextBufferSnapshot,
+    ranges: &[Range<Anchor>],
+    status: FileStatus,
+) -> Result<usize> {
+    if status == FileStatus::Created || hunk.context.is_empty() {
+        return Ok(0);
+    }
+
+    let mut candidates: Vec<usize> = Vec::new();
+    for range in ranges {
+        let range = range.to_offset(buffer);
+        let text = buffer.text_for_range(range.clone()).collect::<String>();
+        for ix in find_context_candidates(&text, hunk) {
+            candidates.push(range.start + ix);
+        }
+    }
+
+    disambiguate_by_line_number(&candidates, hunk.start_line, &|offset| {
+        buffer.offset_to_point(offset).row
+    })
+    .ok_or_else(|| {
+        if candidates.is_empty() {
+            anyhow!("Failed to match context:\n\n```\n{}```\n", hunk.context,)
+        } else {
+            anyhow!("Context is not unique enough:\n{}", hunk.context)
+        }
+    })
+}
+
 fn resolve_hunk_edits_in_buffer(
     mut hunk: Hunk,
     buffer: &TextBufferSnapshot,
     ranges: &[Range<Anchor>],
     status: FileStatus,
+    locate_hunk: &HunkLocator<'_>,
 ) -> Result<Vec<(Range<Anchor>, Arc<str>)>, anyhow::Error> {
-    let context_offset = if status == FileStatus::Created
-        || (hunk.context.is_empty() && buffer.is_empty())
-    {
-        0
-    } else if hunk.context.is_empty() {
-        // Without context or removed lines there is nothing to locate the hunk
-        // by, and guessing the start of the file would put the edit in the
-        // wrong place.
-        return Err(anyhow!(
-            "Hunk has no context or removed lines to locate it by"
-        ));
-    } else {
-        let mut candidates: Vec<usize> = Vec::new();
-        let mut texts = Vec::new();
-        for range in ranges {
-            let range = range.to_offset(buffer);
-            let text = buffer.text_for_range(range.clone()).collect::<String>();
-            for ix in find_context_candidates(&text, &mut hunk) {
-                candidates.push(range.start + ix);
-            }
-            texts.push((range.start, text));
-        }
-
-        let offset_to_line = |offset: usize| buffer.offset_to_point(offset).row;
-        // Candidates hold buffer offsets, so check them here; each range's text is
-        // then searched with offsets relative to that range.
-        let candidate_on_line = hunk.start_line.is_some_and(|line| {
-            candidates
-                .iter()
-                .any(|&offset| offset_to_line(offset) == line)
-        });
-        texts
-            .iter()
-            .filter(|_| !candidate_on_line)
-            .find_map(|(range_start, text)| {
-                overlapping_candidate_on_line(
-                    text,
-                    &hunk.context,
-                    &[],
-                    hunk.start_line,
-                    &|offset| offset_to_line(range_start + offset),
-                )
-                .map(|offset| range_start + offset)
-            })
-            .or_else(|| disambiguate_by_line_number(&candidates, hunk.start_line, &offset_to_line))
-            .ok_or_else(|| {
-                if candidates.is_empty() {
-                    anyhow!("Failed to match context:\n\n```\n{}```\n", hunk.context,)
-                } else {
-                    anyhow!("Context is not unique enough:\n{}", hunk.context)
-                }
-            })?
-    };
+    let context_offset = locate_hunk(&mut hunk, buffer, ranges, status)?;
 
     if let Some(edit) = hunk.edits.iter().find(|edit| edit.range.end > buffer.len()) {
         return Err(anyhow!("Edit range {:?} exceeds buffer length", edit.range));
@@ -546,52 +542,6 @@ mod tests {
         );
         buffer.read_with(cx, |buffer, _cx| {
             assert_eq!(buffer.text(), "Hola!\nComo estas?\nAdios\n");
-        });
-    }
-
-    #[gpui::test]
-    async fn test_prediction_edits_for_single_file_diff_refuses_context_free_hunks(
-        cx: &mut TestAppContext,
-    ) {
-        let fs = init_test(cx);
-        fs.insert_tree(
-            path!("/root"),
-            json!({
-                "file": "one\ntwo\n",
-                "empty": "",
-            }),
-        )
-        .await;
-        let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
-
-        // A `diff -U0` insertion has nothing to locate it by.
-        let diff = indoc! {r#"
-            --- a/file
-            +++ b/file
-            @@ -1,0 +2 @@
-            +middle
-        "#};
-        assert!(
-            prediction_edits_for_single_file_diff(diff, &project, &mut cx.to_async())
-                .await
-                .is_err()
-        );
-
-        // In an empty file the only place to insert is the start.
-        let diff = indoc! {r#"
-            --- a/empty
-            +++ b/empty
-            @@ -0,0 +1 @@
-            +first
-        "#};
-        let (buffer, _snapshot, edits, _cursor_position) =
-            prediction_edits_for_single_file_diff(diff, &project, &mut cx.to_async())
-                .await
-                .unwrap()
-                .unwrap();
-        buffer.update(cx, |buffer, cx| buffer.edit(edits, None, cx));
-        buffer.read_with(cx, |buffer, _cx| {
-            assert_eq!(buffer.text(), "first\n");
         });
     }
 
@@ -1021,26 +971,5 @@ mod tests {
         let (range, text) = &result[0];
         assert_eq!(&content[range.clone()], "bar");
         assert_eq!(text, "qux");
-    }
-
-    #[test]
-    fn test_edits_for_diff_repeated_lines_uses_line_number() {
-        let content = "x\nx\nx\nx\n";
-        let diff = indoc! {"
-            --- a/file.txt
-            +++ b/file.txt
-            @@ -2,3 +2,4 @@
-             x
-             x
-             x
-            +y
-        "};
-
-        let mut result = content.to_string();
-        for (range, text) in edits_for_diff(content, diff).unwrap().into_iter().rev() {
-            result.replace_range(range, &text);
-        }
-        assert_eq!(result, apply_diff_to_string(diff, content).unwrap());
-        assert_eq!(result, "x\nx\nx\nx\ny\n");
     }
 }

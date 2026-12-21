@@ -202,43 +202,6 @@ pub fn disambiguate_by_line_number(
     }
 }
 
-/// When none of `candidates` is on `expected_line`, looks for an occurrence of
-/// `context` on that line that overlaps an earlier occurrence. Such occurrences
-/// are invisible to [`find_context_candidates`] because `str::match_indices`
-/// skips overlapping matches (for example, three repeated lines among four), so
-/// a hunk with an accurate line number would otherwise land on the wrong one.
-/// Returns `None` when a candidate already sits on the expected line or there is
-/// no line number, so the caller's existing resolution is unchanged.
-pub fn overlapping_candidate_on_line(
-    text: &str,
-    context: &str,
-    candidates: &[usize],
-    expected_line: Option<u32>,
-    offset_to_line: &dyn Fn(usize) -> u32,
-) -> Option<usize> {
-    let expected_line = expected_line?;
-    if context.is_empty()
-        || candidates
-            .iter()
-            .any(|&offset| offset_to_line(offset) == expected_line)
-    {
-        return None;
-    }
-
-    let mut start = 0;
-    while let Some(found) = text.get(start..).and_then(|rest| rest.find(context)) {
-        let offset = start + found;
-        // A context without a trailing newline can only match at the end of the text.
-        let complete = context.ends_with('\n') || offset + context.len() == text.len();
-        let line_start = offset == 0 || text[..offset].ends_with('\n');
-        if complete && line_start && offset_to_line(offset) == expected_line {
-            return Some(offset);
-        }
-        start = offset + text[offset..].chars().next().map_or(1, char::len_utf8);
-    }
-    None
-}
-
 pub fn unified_diff_with_context(
     old_text: &str,
     new_text: &str,
@@ -439,18 +402,11 @@ pub fn apply_diff_to_string_with_hunk_offset(
                     .start_line
                     .and_then(|start_line| u32::try_from(start_line as i64 + line_delta).ok());
 
-                let offset_to_line = |offset: usize| text[..offset].matches('\n').count() as u32;
-                let hunk_offset = overlapping_candidate_on_line(
-                    &text,
-                    &hunk.context,
-                    &candidates,
-                    adjusted_start_line,
-                    &offset_to_line,
-                )
-                .or_else(|| {
-                    disambiguate_by_line_number(&candidates, adjusted_start_line, &offset_to_line)
-                })
-                .ok_or_else(|| anyhow!("couldn't resolve hunk"))?;
+                let hunk_offset =
+                    disambiguate_by_line_number(&candidates, adjusted_start_line, &|offset| {
+                        text[..offset].matches('\n').count() as u32
+                    })
+                    .ok_or_else(|| anyhow!("couldn't resolve hunk"))?;
 
                 if first_hunk_offset.is_none() {
                     first_hunk_offset = Some(hunk_offset);
@@ -1330,60 +1286,6 @@ mod tests {
             }
         }
         assert_eq!(paths, ["a.txt", "c.txt"]);
-    }
-
-    #[test]
-    fn test_apply_diff_to_string_ignores_overlapping_match_inside_a_line() {
-        // "a\nba\n" also occurs starting at the second character of line 2,
-        // overlapping the match on line 1. That occurrence isn't a line start,
-        // so the single real match is used.
-        let diff = indoc! {"
-            --- a/file.txt
-            +++ b/file.txt
-            @@ -2,2 +2,3 @@
-             a
-             ba
-            +c
-        "};
-        assert_eq!(
-            apply_diff_to_string(diff, "a\nba\nba\n").unwrap(),
-            "a\nba\nc\nba\n"
-        );
-    }
-
-    #[test]
-    fn test_apply_diff_to_string_repeated_lines_uses_line_number() {
-        // The context (three "x" lines) also matches starting one line earlier,
-        // and that earlier match hides this one from `match_indices`.
-        let diff = indoc! {"
-            --- a/file.txt
-            +++ b/file.txt
-            @@ -2,3 +2,4 @@
-             x
-             x
-             x
-            +y
-        "};
-        assert_eq!(
-            apply_diff_to_string(diff, "x\nx\nx\nx\n").unwrap(),
-            "x\nx\nx\nx\ny\n"
-        );
-
-        // Line numbers that point nowhere useful keep today's behavior: the
-        // single visible match is used.
-        let diff = indoc! {"
-            --- a/file.txt
-            +++ b/file.txt
-            @@ -40,3 +40,4 @@
-             x
-             x
-             x
-            +y
-        "};
-        assert_eq!(
-            apply_diff_to_string(diff, "x\nx\nx\nx\n").unwrap(),
-            "x\nx\nx\ny\nx\n"
-        );
     }
 
     #[test]

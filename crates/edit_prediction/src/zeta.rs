@@ -6,7 +6,6 @@ use crate::{
     cursor_excerpt::{self, compute_cursor_excerpt, compute_syntax_ranges},
     data_collection::CapturedPredictionContext,
     prediction::EditPredictionResult,
-    udiff::prediction_edits_for_single_file_diff,
 };
 use anyhow::{Context as _, Result};
 use cloud_llm_client::{
@@ -34,9 +33,9 @@ use zeta_prompt::{
     zeta1::{self, EDITABLE_REGION_END_MARKER},
 };
 
+use crate::lathe_structured::{self, sends_v4_request};
 use crate::open_ai_compatible::{
     load_open_ai_compatible_api_key_if_needed, send_custom_server_request,
-    send_structured_custom_server_request,
 };
 
 pub(crate) fn request_prediction_with_zeta(
@@ -72,14 +71,11 @@ pub(crate) fn request_prediction_with_zeta(
         }
         _ => None,
     };
-    let uses_structured_format = custom_server_settings
-        .as_ref()
-        .is_some_and(|settings| settings.prompt_format == EditPredictionPromptFormat::Structured);
-    if uses_structured_format && provider != settings::EditPredictionProvider::OpenAiCompatibleApi {
-        return Task::ready(Err(anyhow::anyhow!(
-            "the \"structured\" edit prediction prompt format is only supported by the open_ai_compatible_api provider"
-        )));
-    }
+    let uses_structured_format =
+        match lathe_structured::uses_structured_format(provider, custom_server_settings.as_ref()) {
+            Ok(uses_structured_format) => uses_structured_format,
+            Err(error) => return Task::ready(Err(error)),
+        };
 
     let http_client = cx.http_client();
     let request_start = cx.background_executor().now();
@@ -155,60 +151,55 @@ pub(crate) fn request_prediction_with_zeta(
             }
 
             let cursor_offset = position.to_offset(&snapshot);
-            let use_structured_request = allow_jump
-                && if custom_server_settings.is_some() {
-                    uses_structured_format
+            let request_input =
+                if sends_v4_request(allow_jump, &custom_server_settings, &raw_config) {
+                    let cursor_point = snapshot.offset_to_point(cursor_offset);
+                    let editable_context = editable_context
+                        .context("missing editable context task")?
+                        .await?;
+                    let active_buffer_diagnostics = active_buffer_diagnostics(
+                        &snapshot,
+                        diagnostic_search_range,
+                        cursor_point.row,
+                        ACTIVE_BUFFER_DIAGNOSTIC_ADDITIONAL_CONTEXT_TOKEN_COUNT,
+                    );
+                    let syntax_ranges =
+                        compute_syntax_ranges(&snapshot, cursor_offset, &(0..snapshot.len()));
+
+                    RequestInput::V4(Zeta3PromptInput {
+                        cursor_path: excerpt_path,
+                        cursor_position: FilePosition {
+                            row: cursor_point.row,
+                            column: cursor_point.column,
+                        },
+                        events,
+                        editable_context,
+                        syntax_ranges,
+                        active_buffer_diagnostics,
+                        in_open_source_repo: is_open_source,
+                        can_collect_data,
+                        repo_url,
+                    })
                 } else {
-                    raw_config.is_none()
+                    let (full_context_offset_range, prompt_input) = zeta2_prompt_input(
+                        &snapshot,
+                        related_files,
+                        events,
+                        diagnostic_search_range,
+                        excerpt_path,
+                        cursor_offset,
+                        is_open_source,
+                        can_collect_data,
+                        repo_url,
+                    );
+                    let formatted_prompt = format_zeta_prompt(&prompt_input, zeta_format);
+
+                    RequestInput::V3 {
+                        full_context_offset_range,
+                        prompt_input,
+                        formatted_prompt,
+                    }
                 };
-            let request_input = if use_structured_request {
-                let cursor_point = snapshot.offset_to_point(cursor_offset);
-                let editable_context = editable_context
-                    .context("missing editable context task")?
-                    .await?;
-                let active_buffer_diagnostics = active_buffer_diagnostics(
-                    &snapshot,
-                    diagnostic_search_range,
-                    cursor_point.row,
-                    ACTIVE_BUFFER_DIAGNOSTIC_ADDITIONAL_CONTEXT_TOKEN_COUNT,
-                );
-                let syntax_ranges =
-                    compute_syntax_ranges(&snapshot, cursor_offset, &(0..snapshot.len()));
-
-                RequestInput::V4(Zeta3PromptInput {
-                    cursor_path: excerpt_path,
-                    cursor_position: FilePosition {
-                        row: cursor_point.row,
-                        column: cursor_point.column,
-                    },
-                    events,
-                    editable_context,
-                    syntax_ranges,
-                    active_buffer_diagnostics,
-                    in_open_source_repo: is_open_source,
-                    can_collect_data,
-                    repo_url,
-                })
-            } else {
-                let (full_context_offset_range, prompt_input) = zeta2_prompt_input(
-                    &snapshot,
-                    related_files,
-                    events,
-                    diagnostic_search_range,
-                    excerpt_path,
-                    cursor_offset,
-                    is_open_source,
-                    can_collect_data,
-                    repo_url,
-                );
-                let formatted_prompt = format_zeta_prompt(&prompt_input, zeta_format);
-
-                RequestInput::V3 {
-                    full_context_offset_range,
-                    prompt_input,
-                    formatted_prompt,
-                }
-            };
 
             if let Some(debug_tx) = &debug_tx {
                 let prompt = match &request_input {
@@ -239,7 +230,7 @@ pub(crate) fn request_prediction_with_zeta(
                 RequestInput::V4(v4_prompt_input) => {
                     let inputs = EditPredictionInputs::V3(v4_prompt_input.clone());
                     let (response, usage) = if let Some(custom_settings) = &custom_server_settings {
-                        let response = send_structured_custom_server_request(
+                        let response = lathe_structured::send_structured_custom_server_request(
                             custom_settings,
                             v4_prompt_input,
                             trigger,
@@ -546,7 +537,14 @@ pub(crate) fn request_prediction_with_zeta(
                 patch,
             } => {
                 let (buffer, snapshot, edits, cursor_position) =
-                    match prediction_edits_for_single_file_diff(&patch, &project, cx).await {
+                    match lathe_structured::prediction_edits_for_patch(
+                        &patch,
+                        &project,
+                        uses_structured_format,
+                        cx,
+                    )
+                    .await
+                    {
                         Ok(Some(edits)) => edits,
                         Ok(None) => {
                             return Ok(Some(

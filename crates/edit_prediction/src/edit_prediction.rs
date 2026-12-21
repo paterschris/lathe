@@ -80,6 +80,7 @@ pub mod cursor_excerpt;
 pub mod data_collection;
 pub mod example_spec;
 pub mod fim;
+mod lathe_structured;
 mod license_detection;
 pub mod mercury;
 pub mod metrics;
@@ -908,21 +909,6 @@ fn compute_diff_between_snapshots_in_range(
         old_start_offset..old_end_offset,
         new_start_offset..new_end_offset,
     ))
-}
-
-/// The structured format always requests editable context, because the
-/// configured server has explicitly opted into returning patches that may jump
-/// elsewhere; the jumps feature flag only gates Zed's cloud rollout.
-fn uses_structured_custom_server(model: EditPredictionModel, cx: &App) -> bool {
-    let settings = &all_language_settings(None, cx).edit_predictions;
-    matches!(model, EditPredictionModel::Zeta)
-        && settings.provider == EditPredictionProvider::OpenAiCompatibleApi
-        && settings
-            .open_ai_compatible_api
-            .as_ref()
-            .is_some_and(|settings| {
-                settings.prompt_format == EditPredictionPromptFormat::Structured
-            })
 }
 
 pub(crate) fn buffer_path_with_id_fallback(
@@ -2852,7 +2838,7 @@ impl EditPredictionStore {
 
         let related_files = self.context_for_project(&project, cx);
         let allow_jump = (is_cloud_zeta && cx.has_flag::<EditPredictionJumpsFeatureFlag>())
-            || uses_structured_custom_server(self.edit_prediction_model, cx);
+            || lathe_structured::uses_structured_custom_server(self.edit_prediction_model, cx);
         let mode = match all_language_settings(snapshot.file(), cx).edit_predictions_mode() {
             EditPredictionsMode::Eager => PredictEditsMode::Eager,
             EditPredictionsMode::Subtle => PredictEditsMode::Subtle,
