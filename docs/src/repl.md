@@ -39,6 +39,18 @@ Once installed, you can start using the REPL in the respective language files, o
 
 Quarto (`.qmd`) files open as Markdown by default. {#action repl::Run} runs the executable cell under the cursor, such as ` ```{python} ` or ` ```{r} `. Blocks that Quarto only displays, such as ` ```python `, don't run. If you install an extension that provides a language named "Quarto", it takes over `.qmd` files and cells run the same way.
 
+You don't need a Quarto extension, but each cell's language needs a Jupyter kernel, and languages that aren't built in need their extension:
+
+| Cells      | What to install                                                    |
+| ---------- | ------------------------------------------------------------------ |
+| Python     | [ipykernel](#python)                                               |
+| TypeScript | [Deno kernel](#typescript-deno)                                    |
+| R          | The `R` extension, and the [Ark](#r-ark) or [Xeus](#r-xeus) kernel |
+| Julia      | The `Julia` extension, and [a Julia kernel](#julia)                |
+| Scala      | The `Scala` extension, and the [Almond](#scala) kernel             |
+
+If you run a cell whose extension is missing, you're offered the option to install it.
+
 If the file's front matter names a kernel with the `jupyter` key, cells in that kernel's language use it. The default name, `python3`, uses your project's Python environment.
 
 ### Multiple languages in one file
@@ -109,6 +121,8 @@ Install [Ark](https://github.com/posit-dev/ark/releases) by downloading the rele
 ```sh
 ark --install
 ```
+
+Then install the R extension (search for `R` in Extensions).
 
 ### R (Xeus Kernel) {#r-xeus}
 

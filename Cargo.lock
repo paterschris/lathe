@@ -15883,6 +15883,7 @@ dependencies = [
  "collections",
  "command_palette_hooks",
  "editor",
+ "extensions_ui",
  "feature_flags",
  "file_icons",
  "futures 0.3.34",

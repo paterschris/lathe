@@ -22,6 +22,29 @@ pub(crate) fn is_quarto(language: Option<&Arc<Language>>, file: Option<&Arc<dyn 
 /// Whether the code starting at `content_row` belongs to a cell Quarto executes
 /// (` ```{python} `), as opposed to a block it only displays (` ```python `).
 pub(crate) fn is_executable_cell(buffer: &BufferSnapshot, content_row: u32) -> bool {
+    // `{{python}}` is Quarto's escape for showing a cell's source, and `{.python}` is a
+    // Pandoc class. Neither executes.
+    fence_info(buffer, content_row).is_some_and(|info| {
+        info.strip_prefix('{')
+            .is_some_and(|info| info.starts_with(|c: char| c.is_ascii_alphabetic()))
+    })
+}
+
+/// The language written on the fence of the block whose content includes `content_row`,
+/// whether or not the editor knows that language.
+pub(crate) fn fence_language(buffer: &BufferSnapshot, content_row: u32) -> Option<String> {
+    let info = fence_info(buffer, content_row)?;
+    let language = info
+        .strip_prefix('{')
+        .unwrap_or(&info)
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '+' | '#'))
+        .collect::<String>()
+        .to_lowercase();
+    (!language.is_empty()).then_some(language)
+}
+
+fn fence_info(buffer: &BufferSnapshot, content_row: u32) -> Option<String> {
     // Some grammars report a block line by line, so the fence can be further up than the
     // row directly above.
     (0..content_row)
@@ -31,15 +54,8 @@ pub(crate) fn is_executable_cell(buffer: &BufferSnapshot, content_row: u32) -> b
             let line = line.trim_start();
             let fence = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
             let info = line.trim_start_matches(fence);
-            (line.len() - info.len() >= 3).then(|| {
-                // `{{python}}` is Quarto's escape for showing a cell's source, and
-                // `{.python}` is a Pandoc class. Neither executes.
-                info.trim_start()
-                    .strip_prefix('{')
-                    .is_some_and(|info| info.starts_with(|c: char| c.is_ascii_alphabetic()))
-            })
+            (line.len() - info.len() >= 3).then(|| info.trim().to_string())
         })
-        .unwrap_or(false)
 }
 
 /// The kernel named by the `jupyter` key in the document's front matter.
@@ -118,6 +134,22 @@ mod tests {
         }
         let snapshot = snapshot("```{python}\none\n```\nprose\n", cx);
         assert!(!is_executable_cell(&snapshot, 3));
+    }
+
+    #[gpui::test]
+    fn test_fence_language(cx: &mut App) {
+        for (fence, expected) in [
+            ("```{r}", Some("r")),
+            ("```{r, echo=FALSE}", Some("r")),
+            ("```R", Some("r")),
+            ("```julia title", Some("julia")),
+            ("```{.r}", None),
+            ("```", None),
+        ] {
+            let snapshot = snapshot(&format!("{fence}\none\n```\nprose\n"), cx);
+            assert_eq!(fence_language(&snapshot, 1).as_deref(), expected, "{fence}");
+            assert_eq!(fence_language(&snapshot, 3), None);
+        }
     }
 
     #[gpui::test]

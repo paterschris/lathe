@@ -425,6 +425,10 @@ impl ReplStore {
             })
     }
 
+    pub(crate) fn is_discovering_kernels(&self, worktree_id: WorktreeId) -> bool {
+        !self.kernelspecs_loaded || self.fetching_python_kernelspecs.contains_key(&worktree_id)
+    }
+
     pub(crate) fn kernelspecs_loaded(&self) -> bool {
         self.kernelspecs_loaded
     }

@@ -175,6 +175,28 @@ fn suggest_for_buffer(
     }
 }
 
+/// Offers to install an extension that the user needs for something they just tried to do.
+///
+/// Returns whether the offer is on screen. It isn't if the user has declined it before or
+/// turned suggestions off, so callers should explain the problem some other way.
+pub fn suggest_extension(
+    workspace: &mut Workspace,
+    extension_id: &str,
+    message: impl Into<SharedString>,
+    cx: &mut Context<Workspace>,
+) -> bool {
+    if ExtensionStore::try_global(cx).is_none() {
+        return false;
+    }
+    let message = message.into();
+    show_suggestion(workspace, extension_id, cx, |cx| {
+        MessageNotification::new(message, cx)
+            .primary_message("Yes, install extension")
+            .secondary_message("No, don't install it")
+    });
+    workspace.has_notification(&notification_id(extension_id))
+}
+
 fn is_active_in_some_pane(workspace: &Workspace, buffer: &Entity<Buffer>, cx: &App) -> bool {
     workspace.panes().iter().any(|pane| {
         pane.read(cx)
@@ -719,6 +741,26 @@ mod tests {
             notification_ids(&workspace, cx),
             vec![notification_id(EMMET_EXTENSION_ID)]
         );
+    }
+
+    #[gpui::test]
+    async fn test_requested_suggestion(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        let (workspace, cx) = open_test_workspace(&app_state, cx).await;
+        let suggest = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                suggest_extension(workspace, "r", "Install R?", cx)
+            })
+        };
+
+        assert!(suggest(cx));
+        assert_eq!(notification_ids(&workspace, cx), vec![notification_id("r")]);
+        assert!(suggest(cx), "an offer already on screen still counts");
+
+        cx.update(|_, cx| dismiss_suggestion("r", cx));
+        cx.run_until_parked();
+        assert!(!suggest(cx));
+        assert_eq!(notification_ids(&workspace, cx), Vec::new());
     }
 
     #[gpui::test]

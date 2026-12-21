@@ -11,13 +11,15 @@ use project::{ProjectItem as _, WorktreeId};
 use workspace::{Workspace, notifications::NotificationId};
 
 use crate::kernels::PythonEnvKernelSpecification;
-use crate::quarto::{declared_kernel, is_executable_cell, is_quarto};
+use crate::quarto::{declared_kernel, fence_language, is_executable_cell, is_quarto};
 use crate::repl_store::ReplStore;
 use crate::session::SessionEvent;
 use crate::{
     ClearCurrentOutput, ClearOutputs, Interrupt, JupyterSettings, KernelSpecification, Restart,
     Session, Shutdown,
 };
+
+const KERNEL_INSTALL_DOCS_URL: &str = "https://zed.dev/docs/repl#language-specific-instructions";
 
 pub fn assign_kernelspec(
     kernel_specification: KernelSpecification,
@@ -296,6 +298,9 @@ pub fn run(
     };
 
     let buffer_snapshot = buffer.read(cx).snapshot();
+    if let Some(cell) = unrunnable_cell(&buffer_snapshot, selected_range.clone(), cx) {
+        explain_unrunnable_cell(&editor, project_path.worktree_id, cell, cx);
+    }
     let (runnable_ranges, next_cell_point) = runnable_ranges(&buffer_snapshot, selected_range, cx);
 
     for runnable_range in runnable_ranges {
@@ -321,7 +326,9 @@ pub fn run(
                     Ok(kernel_specification) => kernel_specification,
                     Err(error) => {
                         if let KernelspecError::Declared(message) = &error {
-                            show_run_error(&editor, message.clone(), cx);
+                            show_run_error(&editor, cx, |id| {
+                                workspace::Toast::new(id, message.clone())
+                            });
                         }
                         return Err(error.into());
                     }
@@ -368,17 +375,174 @@ pub fn run(
     anyhow::Ok(())
 }
 
-fn show_run_error(editor: &Entity<Editor>, message: String, cx: &mut App) {
+/// A language that cells are commonly written in and that has a Jupyter kernel.
+struct CellLanguage {
+    name: &'static str,
+    fences: &'static [&'static str],
+    /// The extension that provides the language, unless it is built in.
+    extension_id: Option<&'static str>,
+}
+
+const CELL_LANGUAGES: &[CellLanguage] = &[
+    CellLanguage {
+        name: "Python",
+        fences: &["python", "python3", "py"],
+        extension_id: None,
+    },
+    CellLanguage {
+        name: "TypeScript",
+        fences: &["typescript", "ts"],
+        extension_id: None,
+    },
+    CellLanguage {
+        name: "R",
+        fences: &["r"],
+        extension_id: Some("r"),
+    },
+    CellLanguage {
+        name: "Julia",
+        fences: &["julia", "jl"],
+        extension_id: Some("julia"),
+    },
+    CellLanguage {
+        name: "Scala",
+        fences: &["scala"],
+        extension_id: Some("scala"),
+    },
+];
+
+#[derive(Debug, PartialEq, Eq)]
+enum UnrunnableCell {
+    NeedsExtension {
+        language: &'static str,
+        extension_id: &'static str,
+    },
+    NeedsKernel {
+        language: &'static str,
+    },
+}
+
+/// The first cell in `range` that the user could run after installing something.
+fn unrunnable_cell(
+    buffer: &BufferSnapshot,
+    range: Range<Point>,
+    cx: &mut App,
+) -> Option<UnrunnableCell> {
+    if !is_document(buffer) {
+        return None;
+    }
+    let is_quarto = is_quarto(buffer.language(), buffer.file());
+    for content_range in injected_ranges(buffer, range) {
+        let start = buffer.offset_to_point(content_range.start);
+        if (is_quarto && !is_executable_cell(buffer, start.row))
+            || kernel_language_at(buffer, start, cx).is_some()
+        {
+            continue;
+        }
+        let Some(fence) = fence_language(buffer, start.row) else {
+            continue;
+        };
+        let Some(cell_language) = CELL_LANGUAGES
+            .iter()
+            .find(|language| language.fences.contains(&fence.as_str()))
+        else {
+            continue;
+        };
+
+        let language = cell_language.name;
+        let is_loaded = languages_at(buffer, content_range.start)
+            .iter()
+            .any(|loaded| loaded.name().as_ref() == language);
+        return Some(match cell_language.extension_id {
+            Some(extension_id) if !is_loaded => UnrunnableCell::NeedsExtension {
+                language,
+                extension_id,
+            },
+            _ => UnrunnableCell::NeedsKernel { language },
+        });
+    }
+    None
+}
+
+fn explain_unrunnable_cell(
+    editor: &Entity<Editor>,
+    worktree_id: WorktreeId,
+    cell: UnrunnableCell,
+    cx: &mut App,
+) {
+    match cell {
+        UnrunnableCell::NeedsExtension {
+            language,
+            extension_id,
+        } => {
+            let Some(workspace) = editor.read(cx).workspace() else {
+                return;
+            };
+            let is_offered = workspace.update(cx, |workspace, cx| {
+                extensions_ui::suggest_extension(
+                    workspace,
+                    extension_id,
+                    format!(
+                        "Running {language} cells needs the '{extension_id}' extension. \
+                         Do you want to install it?"
+                    ),
+                    cx,
+                )
+            });
+            if !is_offered {
+                show_run_error(editor, cx, |id| {
+                    workspace::Toast::new(
+                        id,
+                        format!("Running {language} cells needs the '{extension_id}' extension."),
+                    )
+                    .on_click("Show Extension", move |window, cx| {
+                        window.dispatch_action(
+                            Box::new(zed_actions::Extensions {
+                                category_filter: None,
+                                id: Some(extension_id.to_string()),
+                            }),
+                            cx,
+                        );
+                    })
+                });
+            }
+        }
+        UnrunnableCell::NeedsKernel { language } => {
+            let is_discovering = ReplStore::global(cx)
+                .read(cx)
+                .is_discovering_kernels(worktree_id);
+            show_run_error(editor, cx, |id| {
+                if is_discovering {
+                    workspace::Toast::new(
+                        id,
+                        "Still looking for Jupyter kernels. Try again in a moment.",
+                    )
+                } else {
+                    workspace::Toast::new(
+                        id,
+                        format!("Running {language} cells needs a Jupyter kernel for {language}."),
+                    )
+                    .on_click("How to Install", |_window, cx| {
+                        cx.open_url(KERNEL_INSTALL_DOCS_URL)
+                    })
+                }
+            });
+        }
+    }
+}
+
+fn show_run_error(
+    editor: &Entity<Editor>,
+    cx: &mut App,
+    build_toast: impl FnOnce(NotificationId) -> workspace::Toast,
+) {
     struct ReplRunError;
 
     let Some(workspace) = editor.read(cx).workspace() else {
         return;
     };
     workspace.update(cx, |workspace, cx| {
-        workspace.show_toast(
-            workspace::Toast::new(NotificationId::unique::<ReplRunError>(), message),
-            cx,
-        );
+        workspace.show_toast(build_toast(NotificationId::unique::<ReplRunError>()), cx);
     });
 }
 
@@ -797,6 +961,24 @@ fn runnable_ranges(
     }
 }
 
+/// The ranges of embedded content that `range` touches, in order.
+fn injected_ranges(buffer: &BufferSnapshot, range: Range<Point>) -> Vec<Range<usize>> {
+    let mut content_ranges = buffer
+        .injections_intersecting_range(range.clone())
+        .map(|(content_range, _)| content_range)
+        .filter(|content_range| {
+            // Tree-sitter treats an empty range at the start of the buffer as unbounded,
+            // which would run every block in the file. The fences count as part of their
+            // block.
+            let start = buffer.offset_to_point(content_range.start);
+            let end = buffer.offset_to_point(content_range.end);
+            range.end.row >= start.row.saturating_sub(1) && range.start.row <= end.row
+        })
+        .collect::<Vec<_>>();
+    content_ranges.sort_by_key(|range| (range.start, std::cmp::Reverse(range.end)));
+    content_ranges
+}
+
 // We allow markdown code blocks to end in a trailing newline in order to render the output
 // below the final code fence. This is different than our behavior for selections and Jupytext cells.
 fn markdown_code_blocks(
@@ -805,21 +987,9 @@ fn markdown_code_blocks(
     cx: &mut App,
 ) -> Vec<Range<Point>> {
     let is_quarto = is_quarto(buffer.language(), buffer.file());
-    let mut content_ranges = buffer
-        .injections_intersecting_range(range.clone())
-        .map(|(content_range, _)| content_range)
-        .collect::<Vec<_>>();
-    content_ranges.sort_by_key(|range| (range.start, std::cmp::Reverse(range.end)));
-
     let mut code_blocks: Vec<Range<usize>> = Vec::new();
-    for content_range in content_ranges {
+    for content_range in injected_ranges(buffer, range) {
         let start = buffer.offset_to_point(content_range.start);
-        let end = buffer.offset_to_point(content_range.end);
-        // Tree-sitter treats an empty range at the start of the buffer as unbounded, which
-        // would run every block in the file. The fences count as part of their block.
-        if range.end.row < start.row.saturating_sub(1) || range.start.row > end.row {
-            continue;
-        }
         if kernel_language_at(buffer, start, cx).is_none()
             || (is_quarto && !is_executable_cell(buffer, start.row))
         {
@@ -1771,5 +1941,81 @@ mod tests {
                 .contains("\"analysis\", which isn't installed")
         );
         assert!(session_names(&editor, cx).is_empty());
+    }
+
+    fn unrunnable_at(
+        editor: &Entity<Editor>,
+        rows: Range<u32>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> Option<UnrunnableCell> {
+        cx.update(|_, cx| {
+            let snapshot = buffer_snapshot(editor, cx).unwrap();
+            let range = Point::new(rows.start, 0)..Point::new(rows.end, 0);
+            unrunnable_cell(&snapshot, range, cx)
+        })
+    }
+
+    #[gpui::test]
+    async fn test_cells_that_need_something_installed(cx: &mut gpui::TestAppContext) {
+        let text = indoc! { r#"
+            prose
+
+            ```{r}
+            y = 2
+            ```
+
+            ```{julia}
+            z = 3
+            ```
+
+            ```{python}
+            x = 1
+            ```
+
+            ```{mermaid}
+            graph
+            ```
+
+            ```julia
+            shown = 1
+            ```
+        "# };
+        // R's language is loaded but has no kernel, and Julia's language is missing.
+        let kernels = vec![kernelspec("py", "python")];
+        let (editor, cx) = open_document("report.qmd", text, kernels, cx).await;
+        let needs_julia = UnrunnableCell::NeedsExtension {
+            language: "Julia",
+            extension_id: "julia",
+        };
+
+        assert_eq!(
+            unrunnable_at(&editor, 3..3, cx),
+            Some(UnrunnableCell::NeedsKernel { language: "R" })
+        );
+        assert_eq!(unrunnable_at(&editor, 7..7, cx), Some(needs_julia));
+        for (row, reason) in [
+            (0, "prose"),
+            (11, "runnable"),
+            (15, "not a kernel language"),
+            (19, "only displayed"),
+        ] {
+            assert_eq!(unrunnable_at(&editor, row..row, cx), None, "{reason}");
+        }
+
+        let notifications = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                let workspace = editor.read(cx).workspace().unwrap();
+                workspace.read(cx).notification_ids().len()
+            })
+        };
+        run_at(&editor, Point::new(11, 0)..Point::new(11, 0), cx).unwrap();
+        assert_eq!(notifications(cx), 0);
+        run_at(&editor, Point::new(7, 0)..Point::new(7, 0), cx).unwrap();
+        assert_eq!(notifications(cx), 1);
+
+        // One cell that can't run doesn't stop the others.
+        assert_eq!(session_names(&editor, cx), ["py"]);
+        run_at(&editor, Point::new(7, 0)..Point::new(11, 0), cx).unwrap();
+        assert_eq!(session_names(&editor, cx), ["py"]);
     }
 }
