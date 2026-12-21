@@ -401,6 +401,17 @@ impl zed::Extension for TestLatheExtensionV2 {
         })
         .expect("registering open-pull-request");
 
+        for (id, folder, line) in [
+            ("open-pull-request-relative", "work/lathe", Some(3)),
+            ("open-pull-request-line-zero", "/work/lathe", Some(0)),
+            ("open-pull-request-elsewhere", "/elsewhere", None),
+        ] {
+            lathe_extension_api::register_command(id, id, move || {
+                lathe_extension_api::open_pull_request(folder, 1, Some("a.rs"), line)
+            })
+            .expect("registering a bad open-pull-request");
+        }
+
         lathe_extension_api::register_command("command-own-server", "Command Own Server", || {
             let accepted = lathe_extension_api::execute_language_server_command(
                 "test-lathe-server",

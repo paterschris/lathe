@@ -325,6 +325,19 @@ pub(super) fn reveal_row(
         .map_or(0, |(_, row)| *row)
 }
 
+/// The index of the diffed file `path` names. An exact match wins, so asking
+/// for `src/lib.rs` never lands on a root `lib.rs` listed earlier; only
+/// without one does the looser `paths_match` apply.
+pub(super) fn find_reveal_file<'a>(
+    mut paths: impl Iterator<Item = &'a str> + Clone,
+    path: &str,
+) -> Option<usize> {
+    paths
+        .clone()
+        .position(|candidate| candidate == path)
+        .or_else(|| paths.position(|candidate| paths_match(candidate, path)))
+}
+
 pub(super) fn paths_match(diff_path: &str, comment_path: &str) -> bool {
     if diff_path.is_empty() || comment_path.is_empty() {
         return false;

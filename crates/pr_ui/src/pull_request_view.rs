@@ -52,8 +52,8 @@ use comment_rendering::{
     render_reviewer_chip,
 };
 use comment_threads::{
-    CommentThread, DiffFileMap, ThreadComment, base_from_patch, line_end_anchor, paths_match,
-    resolve_comment_threads, reveal_row,
+    CommentThread, DiffFileMap, ThreadComment, base_from_patch, find_reveal_file, line_end_anchor,
+    paths_match, resolve_comment_threads, reveal_row,
 };
 use diff_buffers::{PrDiffFile, build_buffer, build_buffer_diff};
 use diff_multibuffer::{
@@ -258,33 +258,15 @@ impl PullRequestView {
     }
 }
 
-pub fn register(workspace: &mut Workspace) {
-    workspace.register_action(
-        |workspace, action: &zed_actions::git::OpenPullRequestAt, window, cx| {
-            if let Err(error) = open_pull_request_at(workspace, action, window, cx) {
-                surface_toast(
-                    &workspace.weak_handle(),
-                    format!("Couldn't open PR #{}: {error:#}", action.number).into(),
-                    cx,
-                );
-            }
-        },
-    );
-}
-
-/// Opens the pull request an `OpenPullRequestAt` names, in the repository
-/// whose working directory holds `action.folder`, and scrolls to its target.
-fn open_pull_request_at(
-    workspace: &mut Workspace,
-    action: &zed_actions::git::OpenPullRequestAt,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) -> Result<()> {
-    let folder = std::path::Path::new(&action.folder);
-    // The innermost repository holding the folder, for nested checkouts.
-    let repository = workspace
-        .project()
-        .read(cx)
+/// The host and remote of the innermost repository open in `project` whose
+/// working directory holds `folder`, so a nested checkout gets its own
+/// remote rather than its parent's.
+pub fn pull_request_host(
+    project: &Project,
+    folder: &std::path::Path,
+    cx: &App,
+) -> Result<(Arc<dyn GitHostingProvider + Send + Sync>, ParsedGitRemote)> {
+    let repository = project
         .git_store()
         .read(cx)
         .repositories()
@@ -301,25 +283,36 @@ fn open_pull_request_at(
                 .count()
         })
         .cloned()
-        .with_context(|| format!("{} isn't in a git repository open here", action.folder))?;
+        .with_context(|| {
+            format!(
+                "{} isn't in a git repository open in this window",
+                folder.display()
+            )
+        })?;
     let registry = git::GitHostingProviderRegistry::try_global(cx)
         .context("no git hosting providers are available")?;
-    let (provider, remote) = crate::pull_request_loader::remote_candidates(repository.read(cx))
+    crate::pull_request_loader::remote_candidates(repository.read(cx))
         .into_iter()
         .find_map(|url| git::parse_git_remote_url(registry.clone(), &url))
-        .context("the repository's remotes aren't on a known git host")?;
-    let view =
-        PullRequestView::open_or_refresh(workspace, provider, remote, action.number, window, cx);
-    if let Some(path) = action.path.clone().filter(|path| !path.is_empty()) {
-        view.update(cx, |view, cx| {
-            view.reveal(
-                RevealTarget {
-                    path,
-                    line: action.line,
-                },
-                cx,
-            )
-        });
+        .context("the repository's remotes aren't on a git host Lathe knows")
+}
+
+/// Opens pull request `number` of the repository holding `folder` and, when
+/// `target` is set, scrolls its diff there once it loads. Fails without
+/// opening anything when the repository or its host can't be found, so the
+/// caller (an extension) hears why.
+pub fn open_pull_request_at(
+    workspace: &mut Workspace,
+    folder: &std::path::Path,
+    number: u32,
+    target: Option<RevealTarget>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Result<()> {
+    let (provider, remote) = pull_request_host(workspace.project().read(cx), folder, cx)?;
+    let view = PullRequestView::open_or_refresh(workspace, provider, remote, number, window, cx);
+    if let Some(target) = target {
+        view.update(cx, |view, cx| view.reveal(target, cx));
     }
     Ok(())
 }

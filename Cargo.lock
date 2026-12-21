@@ -6397,6 +6397,7 @@ dependencies = [
  "paths",
  "picker",
  "postage",
+ "pr_ui",
  "project",
  "release_channel",
  "schemars 1.0.4",

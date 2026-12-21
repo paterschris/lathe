@@ -5278,6 +5278,10 @@ impl crate::wasm_host::lathe::LatheUiDelegate for FakeLatheUi {
         _window: Option<gpui::AnyWindowHandle>,
         _cx: &mut gpui::AsyncApp,
     ) -> anyhow::Result<()> {
+        // Stands in for a folder that isn't in any repository open here.
+        if location.folder == "/elsewhere" {
+            anyhow::bail!("/elsewhere isn't in a git repository open in this window");
+        }
         self.opened_pull_requests.lock().push(location);
         Ok(())
     }
@@ -6947,6 +6951,22 @@ async fn test_lathe_extension_v0_2_diagnostics(cx: &mut TestAppContext) {
             line: Some(12),
         }]
     );
+    // Locations Lathe can't use are refused before it looks for the pull
+    // request, and failures to find it reach the extension as errors.
+    for (command, expected) in [
+        ("open-pull-request-relative", "isn't an absolute path"),
+        ("open-pull-request-line-zero", "lines start at 1"),
+        ("open-pull-request-elsewhere", "isn't in a git repository"),
+    ] {
+        let error = run(command, cx)
+            .await
+            .expect_err("opening a pull request Lathe can't open");
+        assert!(
+            format!("{error:#}").contains(expected),
+            "{command}: {error:#}"
+        );
+    }
+    assert_eq!(ui.opened_pull_requests.lock().len(), 1);
 
     // The thread starts in the window the command ran from, which the user
     // may have left by the time the extension asks.
