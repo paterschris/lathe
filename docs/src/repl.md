@@ -35,6 +35,12 @@ Once installed, you can start using the REPL in the respective language files, o
 
 ![Markdown documents become notebooks](https://images.zed.dev/blog/repl/typescript-deno-kernel-markdown.png)
 
+### Quarto
+
+Quarto (`.qmd`) files open as Markdown by default, and their executable cells (such as ` ```{python} ` or ` ```{r} `) run with {#action repl::Run} like any other Markdown code block. If you install an extension that provides a language named "Quarto", it takes over `.qmd` files and its cells run the same way.
+
+Each file uses a single kernel session, so run cells of one language per file.
+
 ## Using the REPL
 
 To start the REPL, open a file with the language you want to use and use the {#action repl::Run} command (defaults to `ctrl-shift-enter` on macOS) to run a block, selection, or line. You can also click on the REPL icon in the toolbar.

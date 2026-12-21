@@ -596,7 +596,7 @@ fn runnable_ranges(
     cx: &mut App,
 ) -> (Vec<Range<Point>>, Option<Point>) {
     if let Some(language) = buffer.language()
-        && language.name() == "Markdown"
+        && (language.name() == "Markdown" || language.name() == "Quarto")
     {
         return (markdown_code_blocks(buffer, range, cx), None);
     }
@@ -657,12 +657,24 @@ fn markdown_code_blocks(
     range: Range<Point>,
     cx: &mut App,
 ) -> Vec<Range<Point>> {
-    buffer
-        .injections_intersecting_range(range)
-        .filter(|(_, language)| language_supported(language, cx))
-        .map(|(content_range, _)| {
-            buffer.offset_to_point(content_range.start)..buffer.offset_to_point(content_range.end)
-        })
+    let mut code_blocks: Vec<Range<usize>> = Vec::new();
+    for (content_range, language) in buffer.injections_intersecting_range(range) {
+        if !language_supported(language, cx) {
+            continue;
+        }
+        // Quarto grammars come from extensions, whose injection queries can match the same
+        // block more than once or match it line by line. Each block must only run once.
+        match code_blocks.last_mut() {
+            Some(previous) if content_range.start <= previous.end => {
+                previous.end = previous.end.max(content_range.end);
+            }
+            _ => code_blocks.push(content_range),
+        }
+    }
+
+    code_blocks
+        .into_iter()
+        .map(|block| buffer.offset_to_point(block.start)..buffer.offset_to_point(block.end))
         .collect()
 }
 
@@ -1021,6 +1033,134 @@ mod tests {
                 "#
             },]
         );
+    }
+
+    #[gpui::test]
+    fn test_quarto_code_cells(cx: &mut App) {
+        use crate::kernels::LocalKernelSpecification;
+        use jupyter_protocol::JupyterKernelspec;
+
+        settings::init(cx);
+        editor::init(cx);
+        let fs = project::RealFs::new(None, cx.background_executor().clone());
+        ReplStore::init(fs, cx);
+        ReplStore::global(cx).update(cx, |store, cx| {
+            let python_spec = KernelSpecification::Jupyter(LocalKernelSpecification {
+                name: "python".into(),
+                kernelspec: JupyterKernelspec {
+                    argv: vec![],
+                    display_name: "Python".into(),
+                    language: "python".into(),
+                    interrupt_mode: None,
+                    metadata: None,
+                    env: None,
+                },
+                path: std::path::PathBuf::new(),
+            });
+            store.set_kernel_specs_for_testing(vec![python_spec], cx);
+        });
+
+        let markdown = languages::language("markdown", tree_sitter_md::LANGUAGE.into());
+        let python = languages::language("python", tree_sitter_python::LANGUAGE.into());
+        // Both patterns match a `{python}` cell, as in the published Quarto extension.
+        let quarto = Arc::new(
+            Language::new(
+                LanguageConfig {
+                    name: "Quarto".into(),
+                    matcher: language::LanguageMatcher {
+                        path_suffixes: vec!["qmd".into()],
+                        ..Default::default()
+                    }
+                    .into(),
+                    ..Default::default()
+                },
+                Some(tree_sitter_md::LANGUAGE.into()),
+            )
+            .with_injection_query(
+                r#"
+                (fenced_code_block
+                  (info_string (language) @injection.language)
+                  (code_fence_content) @injection.content)
+
+                ((fenced_code_block
+                  (info_string) @_lang
+                  (code_fence_content) @injection.content)
+                  (#match? @_lang "^\\{python\\}")
+                  (#set! injection.language "python"))
+                "#,
+            )
+            .unwrap(),
+        );
+
+        let language_registry = Arc::new(LanguageRegistry::new(cx.background_executor().clone()));
+        language_registry.add(python);
+        language_registry.add(markdown.clone());
+        let qmd_path = std::path::Path::new("report.qmd");
+        assert_eq!(
+            language_registry.language_for_file_path(qmd_path),
+            Some(markdown.id())
+        );
+        language_registry.add(quarto.clone());
+        assert_eq!(
+            language_registry.language_for_file_path(qmd_path),
+            Some(quarto.id())
+        );
+
+        for language in [markdown, quarto] {
+            let buffer = cx.new(|cx| {
+                let mut buffer = Buffer::local(
+                    indoc! { r#"
+                        ---
+                        title: Report
+                        ---
+
+                        Some prose.
+
+                        ```{python}
+                        #| label: setup
+                        x = 1
+
+                        print(x)
+                        ```
+
+                        More prose.
+
+                        ```{python}
+                        print(x + 1)
+                        ```
+                        "#
+                    },
+                    cx,
+                );
+                buffer.set_language_registry(language_registry.clone());
+                buffer.set_language(Some(language.clone()), cx);
+                buffer
+            });
+            let snapshot = buffer.read(cx).snapshot();
+            let mut snippets_in = |range: Range<Point>| {
+                runnable_ranges(&snapshot, range, cx)
+                    .0
+                    .into_iter()
+                    .map(|range| snapshot.text_for_range(range).collect::<String>())
+                    .collect::<Vec<_>>()
+            };
+
+            let first_cell = "#| label: setup\nx = 1\n\nprint(x)\n";
+            let second_cell = "print(x + 1)\n";
+            assert_eq!(
+                snippets_in(Point::new(8, 0)..Point::new(8, 0)),
+                vec![first_cell],
+                "cursor in a cell, language {}",
+                language.name()
+            );
+            assert_eq!(
+                snippets_in(Point::new(8, 0)..Point::new(16, 0)),
+                vec![first_cell, second_cell],
+                "selection across cells, language {}",
+                language.name()
+            );
+            assert!(snippets_in(Point::new(4, 0)..Point::new(4, 0)).is_empty());
+        }
     }
 
     #[gpui::test]
