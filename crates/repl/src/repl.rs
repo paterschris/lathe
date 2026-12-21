@@ -3,6 +3,7 @@ mod jupyter_settings;
 pub mod kernels;
 pub mod notebook;
 mod outputs;
+mod quarto;
 mod repl_editor;
 mod repl_sessions_ui;
 mod repl_settings;

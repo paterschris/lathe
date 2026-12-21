@@ -37,9 +37,13 @@ Once installed, you can start using the REPL in the respective language files, o
 
 ### Quarto
 
-Quarto (`.qmd`) files open as Markdown by default, and their executable cells (such as ` ```{python} ` or ` ```{r} `) run with {#action repl::Run} like any other Markdown code block. If you install an extension that provides a language named "Quarto", it takes over `.qmd` files and its cells run the same way.
+Quarto (`.qmd`) files open as Markdown by default. {#action repl::Run} runs the executable cell under the cursor, such as ` ```{python} ` or ` ```{r} `. Blocks that Quarto only displays, such as ` ```python `, don't run. If you install an extension that provides a language named "Quarto", it takes over `.qmd` files and cells run the same way.
 
-Each file uses a single kernel session, so run cells of one language per file.
+If the file's front matter names a kernel with the `jupyter` key, cells in that kernel's language use it. The default name, `python3`, uses your project's Python environment.
+
+### Multiple languages in one file
+
+Each language in a Markdown or Quarto file runs in its own kernel, so a file can mix Python and R cells. Variables aren't shared between languages. The toolbar's kernel selector, and commands like {#action repl::Restart} and {#action repl::Interrupt}, apply to the language of the cell under the cursor.
 
 ## Using the REPL
 

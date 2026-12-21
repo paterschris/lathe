@@ -6,11 +6,12 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result};
 use editor::{Editor, MultiBufferOffset};
 use gpui::{App, Entity, WeakEntity, Window, prelude::*};
-use language::{BufferSnapshot, Language, LanguageName, Point};
+use language::{BufferSnapshot, Language, LanguageName, Point, ToOffset as _};
 use project::{ProjectItem as _, WorktreeId};
 use workspace::{Workspace, notifications::NotificationId};
 
 use crate::kernels::PythonEnvKernelSpecification;
+use crate::quarto::{declared_kernel, is_executable_cell, is_quarto};
 use crate::repl_store::ReplStore;
 use crate::session::SessionEvent;
 use crate::{
@@ -29,49 +30,98 @@ pub fn assign_kernelspec(
         return Ok(());
     }
 
-    let worktree_id = crate::repl_editor::worktree_id_for_editor(weak_editor.clone(), cx)
-        .context("editor is not in a worktree")?;
+    let editor = weak_editor.upgrade().context("editor was dropped")?;
+    let worktree_id =
+        worktree_id_for_editor(weak_editor, cx).context("editor is not in a worktree")?;
+    let language = language_for_chosen_kernel(&editor, &kernel_specification, cx)
+        .context("editor has no language")?;
 
     store.update(cx, |store, cx| {
-        store.set_active_kernelspec(worktree_id, kernel_specification.clone(), cx);
+        store.set_active_kernelspec(
+            worktree_id,
+            language.name(),
+            kernel_specification.clone(),
+            cx,
+        );
     });
 
-    let fs = store.read(cx).fs().clone();
-
-    if let Some(session) = store.read(cx).get_session(weak_editor.entity_id()).cloned() {
-        // Drop previous session, start new one
+    let previous_session = store
+        .read(cx)
+        .session_for_language(editor.entity_id(), &language, cx)
+        .cloned();
+    if let Some(session) = previous_session {
+        store.update(cx, |store, _cx| store.remove_session(session.entity_id()));
         session.update(cx, |session, cx| {
             session.clear_outputs(cx);
             session.shutdown(window, cx);
         });
     }
 
-    let session =
-        cx.new(|cx| Session::new(weak_editor.clone(), fs, kernel_specification, window, cx));
-
-    weak_editor
-        .update(cx, |_editor, cx| {
-            cx.notify();
-
-            cx.subscribe(&session, {
-                let store = store.clone();
-                move |_this, _session, event, cx| match event {
-                    SessionEvent::Shutdown(shutdown_event) => {
-                        store.update(cx, |store, _cx| {
-                            store.remove_session(shutdown_event.entity_id());
-                        });
-                    }
-                }
-            })
-            .detach();
-        })
-        .ok();
-
-    store.update(cx, |store, _cx| {
-        store.insert_session(weak_editor.entity_id(), session.clone());
-    });
+    start_session(&editor, language.name(), kernel_specification, window, cx);
 
     Ok(())
+}
+
+fn start_session(
+    editor: &Entity<Editor>,
+    language: LanguageName,
+    kernel_specification: KernelSpecification,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<Session> {
+    let store = ReplStore::global(cx);
+    let fs = store.read(cx).fs().clone();
+    let weak_editor = editor.downgrade();
+    let session = cx.new(|cx| Session::new(weak_editor, fs, kernel_specification, window, cx));
+
+    editor.update(cx, |_editor, cx| {
+        cx.notify();
+
+        let store = store.clone();
+        cx.subscribe(&session, move |_editor, session, event, cx| match event {
+            SessionEvent::Shutdown => {
+                store.update(cx, |store, _cx| store.remove_session(session.entity_id()));
+            }
+        })
+        .detach();
+    });
+
+    store.update(cx, |store, _cx| {
+        store.insert_session(editor.entity_id(), language, session.clone());
+    });
+
+    session
+}
+
+/// The language a kernel picked in the toolbar should run.
+///
+/// Usually the one at the cursor, even if the kernel calls its language something else. In
+/// a document, picking an R kernel from a Python cell is meant for the R cells.
+fn language_for_chosen_kernel(
+    editor: &Entity<Editor>,
+    kernel_specification: &KernelSpecification,
+    cx: &mut App,
+) -> Option<Arc<Language>> {
+    let kernel_language = kernel_specification.language();
+    let language_at_cursor = language_at_cursor(editor, cx);
+    if let Some(language) = &language_at_cursor
+        && language.matches_kernel_language(kernel_language.as_ref())
+    {
+        return language_at_cursor;
+    }
+
+    let snapshot = buffer_snapshot(editor, cx)?;
+    if is_document(&snapshot) {
+        let language_in_document = snapshot
+            .injections_intersecting_range(0..snapshot.len())
+            .flat_map(|(range, _)| languages_at(&snapshot, range.start))
+            .find(|language| language.matches_kernel_language(kernel_language.as_ref()));
+        if language_in_document.is_some() {
+            return language_in_document;
+        }
+    }
+
+    language_at_cursor.or_else(|| snapshot.language().cloned())
 }
 
 pub fn install_ipykernel_and_assign(
@@ -245,51 +295,43 @@ pub fn run(
         return Ok(());
     };
 
-    let (runnable_ranges, next_cell_point) =
-        runnable_ranges(&buffer.read(cx).snapshot(), selected_range, cx);
+    let buffer_snapshot = buffer.read(cx).snapshot();
+    let (runnable_ranges, next_cell_point) = runnable_ranges(&buffer_snapshot, selected_range, cx);
 
     for runnable_range in runnable_ranges {
-        let Some(language) = multibuffer.read(cx).language_at(runnable_range.start, cx) else {
+        let Some(language) = kernel_language_at(&buffer_snapshot, runnable_range.start, cx)
+            .or_else(|| buffer_snapshot.language_at(runnable_range.start).cloned())
+        else {
             continue;
         };
 
-        let kernel_specification = store
+        let existing_session = store
             .read(cx)
-            .active_kernelspec(project_path.worktree_id, Some(language.clone()), cx)
-            .with_context(|| format!("No kernel found for language: {}", language.name()))?;
-
-        let fs = store.read(cx).fs().clone();
-
-        let session = if let Some(session) = store.read(cx).get_session(editor.entity_id()).cloned()
-        {
-            session
-        } else {
-            let weak_editor = editor.downgrade();
-            let session =
-                cx.new(|cx| Session::new(weak_editor, fs, kernel_specification, window, cx));
-
-            editor.update(cx, |_editor, cx| {
-                cx.notify();
-
-                cx.subscribe(&session, {
-                    let store = store.clone();
-                    move |_this, _session, event, cx| match event {
-                        SessionEvent::Shutdown(shutdown_event) => {
-                            store.update(cx, |store, _cx| {
-                                store.remove_session(shutdown_event.entity_id());
-                            });
+            .session_for_language(editor.entity_id(), &language, cx)
+            .cloned();
+        let session = match existing_session {
+            Some(session) => session,
+            None => {
+                let kernel_specification = match resolve_kernelspec(
+                    &buffer_snapshot,
+                    project_path.worktree_id,
+                    &language,
+                    cx,
+                ) {
+                    Ok(kernel_specification) => kernel_specification,
+                    Err(error) => {
+                        if let KernelspecError::Declared(message) = &error {
+                            show_run_error(&editor, message.clone(), cx);
                         }
+                        return Err(error.into());
                     }
-                })
-                .detach();
-            });
-
-            store.update(cx, |store, _cx| {
-                store.insert_session(editor.entity_id(), session.clone());
-            });
-
-            session
+                };
+                start_session(&editor, language.name(), kernel_specification, window, cx)
+            }
         };
+        store.update(cx, |store, _cx| {
+            store.mark_session_used(editor.entity_id(), session.entity_id());
+        });
 
         let selected_text;
         let anchor_range;
@@ -302,6 +344,13 @@ pub fn run(
             anchor_range = snapshot.anchor_before(runnable_range.start)
                 ..snapshot.anchor_after(runnable_range.end);
             next_cursor = next_cell_point.map(|point| snapshot.anchor_after(point));
+        }
+
+        // A cell whose language was changed still has output from its previous session.
+        for other_session in editor_sessions(&editor.downgrade(), cx) {
+            other_session.update(cx, |session, cx| {
+                session.clear_outputs_overlapping(&anchor_range, cx);
+            });
         }
 
         session.update(cx, |session, cx| {
@@ -317,6 +366,79 @@ pub fn run(
     }
 
     anyhow::Ok(())
+}
+
+fn show_run_error(editor: &Entity<Editor>, message: String, cx: &mut App) {
+    struct ReplRunError;
+
+    let Some(workspace) = editor.read(cx).workspace() else {
+        return;
+    };
+    workspace.update(cx, |workspace, cx| {
+        workspace.show_toast(
+            workspace::Toast::new(NotificationId::unique::<ReplRunError>(), message),
+            cx,
+        );
+    });
+}
+
+#[derive(Debug)]
+enum KernelspecError {
+    /// The document names a kernel that cannot be used. Running its code on another one
+    /// could pick up the wrong environment, so this is reported instead.
+    Declared(String),
+    NotFound(LanguageName),
+}
+
+impl std::fmt::Display for KernelspecError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Declared(message) => formatter.write_str(message),
+            Self::NotFound(language) => {
+                write!(formatter, "No kernel found for language: {language}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for KernelspecError {}
+
+fn resolve_kernelspec(
+    buffer: &BufferSnapshot,
+    worktree_id: WorktreeId,
+    language: &Arc<Language>,
+    cx: &mut App,
+) -> Result<KernelSpecification, KernelspecError> {
+    let store = ReplStore::global(cx);
+    let store = store.read(cx);
+
+    if is_quarto(buffer.language(), buffer.file())
+        && let Some(declared) = declared_kernel(buffer)
+    {
+        if let Some(kernelspec) = store.kernelspec_named(worktree_id, &declared.name) {
+            if language.matches_kernel_language(kernelspec.language().as_ref()) {
+                return Ok(kernelspec.clone());
+            }
+        } else if declared
+            .language
+            .as_ref()
+            .is_none_or(|declared_language| language.matches_kernel_language(declared_language))
+        {
+            let name = &declared.name;
+            return Err(KernelspecError::Declared(if store.kernelspecs_loaded() {
+                format!(
+                    "This document uses the Jupyter kernel \"{name}\", which isn't installed. \
+                     Install it, or choose another kernel from the toolbar."
+                )
+            } else {
+                format!("Still looking for the Jupyter kernel \"{name}\". Try again in a moment.")
+            }));
+        }
+    }
+
+    store
+        .active_kernelspec(worktree_id, Some(language.clone()), cx)
+        .ok_or_else(|| KernelspecError::NotFound(language.name()))
 }
 
 pub enum SessionSupport {
@@ -340,32 +462,33 @@ pub fn worktree_id_for_editor(editor: WeakEntity<Editor>, cx: &mut App) -> Optio
 }
 
 pub fn session(editor: WeakEntity<Editor>, cx: &mut App) -> SessionSupport {
-    let store = ReplStore::global(cx);
-    let entity_id = editor.entity_id();
-
-    if let Some(session) = store.read(cx).get_session(entity_id).cloned() {
+    if let Some(session) = current_session(&editor, cx) {
         return SessionSupport::ActiveSession(session);
     };
 
-    let Some(language) = get_language(editor.clone(), cx) else {
+    let Some(snapshot) = editor
+        .upgrade()
+        .and_then(|editor| buffer_snapshot(&editor, cx))
+    else {
         return SessionSupport::Unsupported;
     };
 
-    let worktree_id = worktree_id_for_editor(editor, cx);
-
-    let Some(worktree_id) = worktree_id else {
+    let language = editor
+        .upgrade()
+        .and_then(|editor| language_at_cursor(&editor, cx));
+    let Some(language) = language.or_else(|| get_language(editor.clone(), cx)) else {
         return SessionSupport::Unsupported;
     };
 
-    let kernelspec = store
-        .read(cx)
-        .active_kernelspec(worktree_id, Some(language.clone()), cx);
+    let Some(worktree_id) = worktree_id_for_editor(editor, cx) else {
+        return SessionSupport::Unsupported;
+    };
 
-    match kernelspec {
-        Some(kernelspec) => SessionSupport::Inactive(kernelspec),
-        None => {
+    match resolve_kernelspec(&snapshot, worktree_id, &language, cx) {
+        Ok(kernelspec) => SessionSupport::Inactive(kernelspec),
+        Err(_) => {
             // For language_supported, need to check available kernels for language
-            if language_supported(&language, cx) {
+            if language_supported(&language, Some(worktree_id), cx) {
                 SessionSupport::RequiresSetup(language.name())
             } else {
                 SessionSupport::Unsupported
@@ -374,16 +497,60 @@ pub fn session(editor: WeakEntity<Editor>, cx: &mut App) -> SessionSupport {
     }
 }
 
-pub fn clear_outputs(editor: WeakEntity<Editor>, cx: &mut App) {
+/// The kernel the user has chosen for the code at the cursor, if any.
+pub fn selected_kernelspec(
+    editor: WeakEntity<Editor>,
+    cx: &mut App,
+) -> Option<KernelSpecification> {
+    if let Some(session) = current_session(&editor, cx) {
+        return Some(session.read(cx).kernel_specification.clone());
+    }
+    let language = language_at_cursor(&editor.upgrade()?, cx)?;
+    let worktree_id = worktree_id_for_editor(editor, cx)?;
+    ReplStore::global(cx)
+        .read(cx)
+        .selected_kernel(worktree_id, Some(&language))
+        .cloned()
+}
+
+/// The session that session commands act on: the one running the code at the cursor, or the
+/// most recently used one when the cursor is not in any code.
+fn current_session(editor: &WeakEntity<Editor>, cx: &mut App) -> Option<Entity<Session>> {
+    let editor = editor.upgrade()?;
+    let editor_id = editor.entity_id();
     let store = ReplStore::global(cx);
-    let entity_id = editor.entity_id();
-    let Some(session) = store.read(cx).get_session(entity_id).cloned() else {
-        return;
-    };
-    session.update(cx, |session, cx| {
-        session.clear_outputs(cx);
-        cx.notify();
-    });
+    store.read(cx).latest_session(editor_id)?;
+
+    if let Some(language) = language_at_cursor(&editor, cx) {
+        let session = store
+            .read(cx)
+            .session_for_language(editor_id, &language, cx)
+            .cloned();
+        let in_document =
+            buffer_snapshot(&editor, cx).is_some_and(|snapshot| is_document(&snapshot));
+        if session.is_some() || in_document {
+            return session;
+        }
+    }
+
+    store.read(cx).latest_session(editor_id).cloned()
+}
+
+fn editor_sessions(editor: &WeakEntity<Editor>, cx: &mut App) -> Vec<Entity<Session>> {
+    ReplStore::global(cx)
+        .read(cx)
+        .editor_sessions(editor.entity_id())
+        .cloned()
+        .collect()
+}
+
+pub fn clear_outputs(editor: WeakEntity<Editor>, cx: &mut App) {
+    for session in editor_sessions(&editor, cx) {
+        session.update(cx, |session, cx| {
+            session.clear_outputs(cx);
+            cx.notify();
+        });
+    }
 }
 
 pub fn clear_current_output(editor: WeakEntity<Editor>, cx: &mut App) {
@@ -391,23 +558,17 @@ pub fn clear_current_output(editor: WeakEntity<Editor>, cx: &mut App) {
         return;
     };
 
-    let store = ReplStore::global(cx);
-    let entity_id = editor.entity_id();
-    let Some(session) = store.read(cx).get_session(entity_id).cloned() else {
-        return;
-    };
-
     let position = editor_entity.read(cx).selections.newest_anchor().head();
 
-    session.update(cx, |session, cx| {
-        session.clear_output_at_position(position, cx);
-    });
+    for session in editor_sessions(&editor, cx) {
+        session.update(cx, |session, cx| {
+            session.clear_output_at_position(position, cx);
+        });
+    }
 }
 
 pub fn interrupt(editor: WeakEntity<Editor>, cx: &mut App) {
-    let store = ReplStore::global(cx);
-    let entity_id = editor.entity_id();
-    let Some(session) = store.read(cx).get_session(entity_id).cloned() else {
+    let Some(session) = current_session(&editor, cx) else {
         return;
     };
 
@@ -418,9 +579,7 @@ pub fn interrupt(editor: WeakEntity<Editor>, cx: &mut App) {
 }
 
 pub fn shutdown(editor: WeakEntity<Editor>, window: &mut Window, cx: &mut App) {
-    let store = ReplStore::global(cx);
-    let entity_id = editor.entity_id();
-    let Some(session) = store.read(cx).get_session(entity_id).cloned() else {
+    let Some(session) = current_session(&editor, cx) else {
         return;
     };
 
@@ -430,17 +589,7 @@ pub fn shutdown(editor: WeakEntity<Editor>, window: &mut Window, cx: &mut App) {
 }
 
 pub fn restart(editor: WeakEntity<Editor>, window: &mut Window, cx: &mut App) {
-    let Some(editor) = editor.upgrade() else {
-        return;
-    };
-
-    let entity_id = editor.entity_id();
-
-    let Some(session) = ReplStore::global(cx)
-        .read(cx)
-        .get_session(entity_id)
-        .cloned()
-    else {
+    let Some(session) = current_session(&editor, cx) else {
         return;
     };
 
@@ -595,9 +744,7 @@ fn runnable_ranges(
     range: Range<Point>,
     cx: &mut App,
 ) -> (Vec<Range<Point>>, Option<Point>) {
-    if let Some(language) = buffer.language()
-        && (language.name() == "Markdown" || language.name() == "Quarto")
-    {
+    if is_document(buffer) {
         return (markdown_code_blocks(buffer, range, cx), None);
     }
 
@@ -657,9 +804,25 @@ fn markdown_code_blocks(
     range: Range<Point>,
     cx: &mut App,
 ) -> Vec<Range<Point>> {
+    let is_quarto = is_quarto(buffer.language(), buffer.file());
+    let mut content_ranges = buffer
+        .injections_intersecting_range(range.clone())
+        .map(|(content_range, _)| content_range)
+        .collect::<Vec<_>>();
+    content_ranges.sort_by_key(|range| (range.start, std::cmp::Reverse(range.end)));
+
     let mut code_blocks: Vec<Range<usize>> = Vec::new();
-    for (content_range, language) in buffer.injections_intersecting_range(range) {
-        if !language_supported(language, cx) {
+    for content_range in content_ranges {
+        let start = buffer.offset_to_point(content_range.start);
+        let end = buffer.offset_to_point(content_range.end);
+        // Tree-sitter treats an empty range at the start of the buffer as unbounded, which
+        // would run every block in the file. The fences count as part of their block.
+        if range.end.row < start.row.saturating_sub(1) || range.start.row > end.row {
+            continue;
+        }
+        if kernel_language_at(buffer, start, cx).is_none()
+            || (is_quarto && !is_executable_cell(buffer, start.row))
+        {
             continue;
         }
         // Quarto grammars come from extensions, whose injection queries can match the same
@@ -678,13 +841,92 @@ fn markdown_code_blocks(
         .collect()
 }
 
-fn language_supported(language: &Arc<Language>, cx: &mut App) -> bool {
-    let store = ReplStore::global(cx);
-    let store_read = store.read(cx);
+/// Whether this is a prose document whose code lives in fenced blocks.
+fn is_document(buffer: &BufferSnapshot) -> bool {
+    buffer
+        .language()
+        .is_some_and(|language| language.name() == "Markdown" || language.name() == "Quarto")
+}
 
-    store_read
+/// The language whose kernel runs the code at `position`.
+///
+/// This is the outermost supported language, because code can itself contain other
+/// languages: a cell may start with a comment or hold a SQL string.
+fn kernel_language_at(
+    buffer: &BufferSnapshot,
+    position: Point,
+    cx: &mut App,
+) -> Option<Arc<Language>> {
+    let worktree_id = buffer.file().map(|file| file.worktree_id(cx));
+    let document_language = is_document(buffer)
+        .then(|| buffer.language().map(|language| language.name()))
+        .flatten();
+    languages_at(buffer, position.to_offset(buffer))
+        .into_iter()
+        .find(|language| {
+            Some(language.name()) != document_language
+                && language_supported(language, worktree_id, cx)
+        })
+}
+
+/// Every language active at `offset`, outermost first.
+fn languages_at(buffer: &BufferSnapshot, offset: usize) -> Vec<Arc<Language>> {
+    let mut languages = buffer
+        .syntax_layers_for_range(offset..offset, false)
+        .filter(|layer| {
+            layer.included_sub_ranges.is_none_or(|ranges| {
+                ranges.iter().any(|range| {
+                    range.start.to_offset(buffer) <= offset && offset < range.end.to_offset(buffer)
+                })
+            })
+        })
+        .map(|layer| layer.language.clone())
+        .collect::<Vec<_>>();
+    if languages.is_empty() {
+        languages.extend(buffer.language().cloned());
+    }
+    languages
+}
+
+fn language_at_cursor(editor: &Entity<Editor>, cx: &mut App) -> Option<Arc<Language>> {
+    let snapshot = buffer_snapshot(editor, cx)?;
+    let head = editor.update(cx, |editor, cx| {
+        editor
+            .selections
+            .newest::<Point>(&editor.display_snapshot(cx))
+            .head()
+    });
+    if is_document(&snapshot) {
+        let block = markdown_code_blocks(&snapshot, head..head, cx)
+            .into_iter()
+            .next()?;
+        kernel_language_at(&snapshot, block.start, cx)
+    } else {
+        kernel_language_at(&snapshot, head, cx)
+    }
+}
+
+fn buffer_snapshot(editor: &Entity<Editor>, cx: &App) -> Option<BufferSnapshot> {
+    let buffer = editor.read(cx).buffer().read(cx).as_singleton()?;
+    Some(buffer.read(cx).snapshot())
+}
+
+fn language_supported(
+    language: &Arc<Language>,
+    worktree_id: Option<WorktreeId>,
+    cx: &mut App,
+) -> bool {
+    let store = ReplStore::global(cx);
+    let store = store.read(cx);
+
+    store
         .pure_jupyter_kernel_specifications()
         .any(|spec| language.matches_kernel_language(spec.language().as_ref()))
+        || worktree_id.is_some_and(|worktree_id| {
+            store
+                .active_kernelspec(worktree_id, Some(language.clone()), cx)
+                .is_some()
+        })
 }
 
 fn get_language(editor: WeakEntity<Editor>, cx: &mut App) -> Option<Arc<Language>> {
@@ -1233,5 +1475,301 @@ mod tests {
 
         let (snippets, _) = runnable_ranges(&snapshot, Point::new(1, 0)..Point::new(1, 0), cx);
         assert!(snippets.is_empty());
+    }
+
+    fn kernelspec(name: &str, language: &str) -> KernelSpecification {
+        KernelSpecification::Jupyter(crate::kernels::LocalKernelSpecification {
+            name: name.into(),
+            kernelspec: jupyter_protocol::JupyterKernelspec {
+                argv: vec![
+                    "/nonexistent/interpreter".into(),
+                    "{connection_file}".into(),
+                ],
+                display_name: name.into(),
+                language: language.into(),
+                interrupt_mode: None,
+                metadata: None,
+                env: None,
+            },
+            path: std::path::PathBuf::from(format!("/kernels/{name}")),
+        })
+    }
+
+    fn python_like_language(name: &'static str) -> Arc<Language> {
+        Arc::new(
+            Language::new(
+                LanguageConfig {
+                    name: name.into(),
+                    line_comments: vec!["# ".into()],
+                    ..Default::default()
+                },
+                Some(tree_sitter_python::LANGUAGE.into()),
+            )
+            .with_injection_query(
+                r#"((comment) @injection.content (#set! injection.language "comment"))"#,
+            )
+            .unwrap(),
+        )
+    }
+
+    async fn open_document<'a>(
+        path: &str,
+        text: &str,
+        kernels: Vec<KernelSpecification>,
+        cx: &'a mut gpui::TestAppContext,
+    ) -> (Entity<Editor>, &'a mut gpui::VisualTestContext) {
+        cx.update(|cx| {
+            settings::init(cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let fs = project::FakeFs::new(cx.executor());
+        fs.insert_tree("/project", serde_json::json!({ path: text }))
+            .await;
+        let project = project::Project::test(fs.clone(), ["/project".as_ref()], cx).await;
+        project.read_with(cx, |project, _| {
+            let languages = project.languages();
+            languages.add(languages::language(
+                "markdown",
+                tree_sitter_md::LANGUAGE.into(),
+            ));
+            languages.add(python_like_language("Python"));
+            languages.add(python_like_language("R"));
+            // Installed as an extension by many people, and matches a cell's first line when
+            // it holds a `#| label` option.
+            languages.add(Arc::new(Language::new(
+                LanguageConfig {
+                    name: "Comment".into(),
+                    ..Default::default()
+                },
+                Some(tree_sitter_python::LANGUAGE.into()),
+            )));
+        });
+        cx.update(|cx| {
+            ReplStore::init(fs, cx);
+            ReplStore::global(cx).update(cx, |store, cx| {
+                store.disable_discovery();
+                store.set_kernel_specs_for_testing(kernels, cx);
+            });
+        });
+
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let worktree_id = project.read_with(cx, |project, cx| {
+            project.worktrees(cx).next().unwrap().read(cx).id()
+        });
+        let editor = workspace
+            .update_in(cx, |workspace, window, cx| {
+                let path = util::rel_path::rel_path(path);
+                workspace.open_path((worktree_id, path), None, true, window, cx)
+            })
+            .await
+            .unwrap()
+            .downcast::<Editor>()
+            .unwrap();
+        cx.run_until_parked();
+        (editor, cx)
+    }
+
+    fn select(editor: &Entity<Editor>, range: Range<Point>, cx: &mut gpui::VisualTestContext) {
+        editor.update_in(cx, |editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([range]);
+            });
+        });
+    }
+
+    fn run_at(
+        editor: &Entity<Editor>,
+        range: Range<Point>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> Result<()> {
+        select(editor, range, cx);
+        cx.update(|window, cx| run(editor.downgrade(), false, window, cx))
+    }
+
+    fn sessions(
+        editor: &Entity<Editor>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> Vec<(gpui::EntityId, String)> {
+        cx.update(|_, cx| {
+            editor_sessions(&editor.downgrade(), cx)
+                .into_iter()
+                .map(|session| {
+                    let name = session.read(cx).kernel_specification.name().to_string();
+                    (session.entity_id(), name)
+                })
+                .collect()
+        })
+    }
+
+    fn session_names(editor: &Entity<Editor>, cx: &mut gpui::VisualTestContext) -> Vec<String> {
+        sessions(editor, cx)
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect()
+    }
+
+    fn toolbar(editor: &Entity<Editor>, row: u32, cx: &mut gpui::VisualTestContext) -> String {
+        select(editor, Point::new(row, 0)..Point::new(row, 0), cx);
+        cx.update(|_, cx| match session(editor.downgrade(), cx) {
+            SessionSupport::ActiveSession(session) => {
+                format!("active {}", session.read(cx).kernel_specification.name())
+            }
+            SessionSupport::Inactive(kernelspec) => format!("inactive {}", kernelspec.name()),
+            SessionSupport::RequiresSetup(language) => format!("setup {language}"),
+            SessionSupport::Unsupported => "unsupported".into(),
+        })
+    }
+
+    const MIXED_DOCUMENT: &str = indoc! { r#"
+        prose
+
+        ```{python}
+        #| label: setup
+        x = 1
+        ```
+
+        ```{r}
+        #| label: plot
+        y = 2
+        ```
+
+        ```python
+        shown = True
+        ```
+    "# };
+
+    #[gpui::test]
+    async fn test_each_language_gets_its_own_session(cx: &mut gpui::TestAppContext) {
+        let kernels = vec![kernelspec("py", "python"), kernelspec("ir", "R")];
+        let (editor, cx) = open_document("report.qmd", MIXED_DOCUMENT, kernels, cx).await;
+
+        assert_eq!(toolbar(&editor, 4, cx), "inactive py");
+        assert_eq!(toolbar(&editor, 9, cx), "inactive ir");
+
+        run_at(&editor, Point::new(4, 0)..Point::new(4, 0), cx).unwrap();
+        assert_eq!(session_names(&editor, cx), ["py"]);
+        assert_eq!(toolbar(&editor, 9, cx), "inactive ir");
+
+        run_at(&editor, Point::new(9, 0)..Point::new(9, 0), cx).unwrap();
+        assert_eq!(session_names(&editor, cx), ["py", "ir"]);
+        assert_eq!(toolbar(&editor, 4, cx), "active py");
+        assert_eq!(toolbar(&editor, 9, cx), "active ir");
+        assert_eq!(toolbar(&editor, 0, cx), "active ir");
+
+        // Rerunning reuses the session, and prose follows the most recent run.
+        let before = sessions(&editor, cx);
+        run_at(&editor, Point::new(4, 0)..Point::new(4, 0), cx).unwrap();
+        let mut after = sessions(&editor, cx);
+        after.reverse();
+        assert_eq!(before, after);
+        assert_eq!(toolbar(&editor, 0, cx), "active py");
+
+        // Shutting down from an R cell leaves Python alone.
+        select(&editor, Point::new(9, 0)..Point::new(9, 0), cx);
+        cx.update(|window, cx| shutdown(editor.downgrade(), window, cx));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(5));
+        cx.run_until_parked();
+        assert_eq!(session_names(&editor, cx), ["py"]);
+    }
+
+    #[gpui::test]
+    async fn test_selection_runs_executable_cells_only(cx: &mut gpui::TestAppContext) {
+        let kernels = vec![kernelspec("py", "python"), kernelspec("ir", "R")];
+        let (editor, cx) = open_document("report.qmd", MIXED_DOCUMENT, kernels, cx).await;
+
+        for row in [0, 13] {
+            run_at(&editor, Point::new(row, 0)..Point::new(row, 0), cx).unwrap();
+            assert!(session_names(&editor, cx).is_empty(), "row {row}");
+        }
+
+        let snapshot = cx
+            .update(|_, cx| buffer_snapshot(&editor, cx))
+            .expect("document should be a single buffer");
+        let ranges = cx
+            .update(|_, cx| runnable_ranges(&snapshot, Point::zero()..snapshot.max_point(), cx).0);
+        let cells = ranges
+            .into_iter()
+            .map(|range| snapshot.text_for_range(range).collect::<String>())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            cells,
+            ["#| label: setup\nx = 1\n", "#| label: plot\ny = 2\n"]
+        );
+
+        run_at(&editor, Point::zero()..snapshot.max_point(), cx).unwrap();
+        assert_eq!(session_names(&editor, cx), ["py", "ir"]);
+    }
+
+    #[gpui::test]
+    async fn test_markdown_still_runs_plain_blocks(cx: &mut gpui::TestAppContext) {
+        let kernels = vec![kernelspec("py", "python"), kernelspec("ir", "R")];
+        let (editor, cx) = open_document("notes.md", MIXED_DOCUMENT, kernels, cx).await;
+        run_at(&editor, Point::zero()..Point::zero(), cx).unwrap();
+        assert!(session_names(&editor, cx).is_empty());
+        run_at(&editor, Point::new(13, 0)..Point::new(13, 0), cx).unwrap();
+        assert_eq!(session_names(&editor, cx), ["py"]);
+    }
+
+    #[gpui::test]
+    async fn test_choosing_a_kernel_only_affects_its_language(cx: &mut gpui::TestAppContext) {
+        let kernels = vec![
+            kernelspec("py", "python"),
+            kernelspec("ir", "R"),
+            kernelspec("other-ir", "R"),
+        ];
+        let other_r = kernels[2].clone();
+        let (editor, cx) = open_document("report.qmd", MIXED_DOCUMENT, kernels, cx).await;
+        run_at(&editor, Point::new(4, 0)..Point::new(4, 0), cx).unwrap();
+        run_at(&editor, Point::new(9, 0)..Point::new(9, 0), cx).unwrap();
+
+        // Picked while the cursor is in a Python cell.
+        select(&editor, Point::new(4, 0)..Point::new(4, 0), cx);
+        cx.update(|window, cx| {
+            assign_kernelspec(other_r.clone(), editor.downgrade(), window, cx).unwrap();
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(5));
+        cx.run_until_parked();
+
+        assert_eq!(session_names(&editor, cx), ["py", "other-ir"]);
+        assert_eq!(toolbar(&editor, 4, cx), "active py");
+        assert_eq!(toolbar(&editor, 9, cx), "active other-ir");
+        cx.update(|_, cx| {
+            let editor = editor.downgrade();
+            assert_eq!(selected_kernelspec(editor, cx), Some(other_r));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_document_declares_its_kernel(cx: &mut gpui::TestAppContext) {
+        let text = format!("---\njupyter: analysis\n---\n{MIXED_DOCUMENT}");
+        let kernels = vec![
+            kernelspec("py", "python"),
+            kernelspec("analysis", "python"),
+            kernelspec("ir", "R"),
+        ];
+        let (editor, cx) = open_document("report.qmd", &text, kernels, cx).await;
+        assert_eq!(toolbar(&editor, 7, cx), "inactive analysis");
+        assert_eq!(toolbar(&editor, 12, cx), "inactive ir");
+        run_at(&editor, Point::new(7, 0)..Point::new(7, 0), cx).unwrap();
+        assert_eq!(session_names(&editor, cx), ["analysis"]);
+    }
+
+    #[gpui::test]
+    async fn test_missing_declared_kernel_is_reported(cx: &mut gpui::TestAppContext) {
+        let text = format!("---\njupyter: analysis\n---\n{MIXED_DOCUMENT}");
+        let kernels = vec![kernelspec("py", "python")];
+        let (editor, cx) = open_document("report.qmd", &text, kernels, cx).await;
+        assert_eq!(toolbar(&editor, 7, cx), "setup Python");
+        let error = run_at(&editor, Point::new(7, 0)..Point::new(7, 0), cx).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("\"analysis\", which isn't installed")
+        );
+        assert!(session_names(&editor, cx).is_empty());
     }
 }

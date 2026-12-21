@@ -15907,6 +15907,7 @@ dependencies = [
  "remote",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
  "settings",
  "shlex 2.0.1",
  "smol",

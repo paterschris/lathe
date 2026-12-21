@@ -11,6 +11,7 @@ use workspace::item::ItemEvent;
 use workspace::{Workspace, item::Item};
 
 use crate::jupyter_settings::JupyterSettings;
+use crate::quarto::is_quarto;
 use crate::repl_store::ReplStore;
 
 fn refresh_python_kernelspecs_for_buffer(
@@ -20,10 +21,10 @@ fn refresh_python_kernelspecs_for_buffer(
 ) {
     let buffer = buffer.read(cx);
 
-    if buffer
+    let is_python = buffer
         .language()
-        .is_none_or(|language| language.name() != "Python")
-    {
+        .is_some_and(|language| language.name() == "Python");
+    if !is_python && !is_quarto(buffer.language(), buffer.file()) {
         return;
     };
 
