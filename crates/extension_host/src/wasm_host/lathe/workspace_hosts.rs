@@ -56,6 +56,43 @@ impl v0_2_0::lathe::extension0_2_0::agents::Host for WasmState {
     }
 }
 
+impl v0_2_0::lathe::extension0_2_0::pull_requests::Host for WasmState {
+    async fn open(
+        &mut self,
+        location: v0_2_0::lathe::extension0_2_0::pull_requests::PullRequestLocation,
+    ) -> wasmtime::Result<Result<(), String>> {
+        // Like opening files: only while handling something the user did, so
+        // a tab never opens on its own.
+        if !self.lathe.running_command {
+            return Ok(Err(
+                "pull requests can only be opened while handling something the user did: \
+                 a command, a view event or a status item click"
+                    .into(),
+            ));
+        }
+        if !std::path::Path::new(&location.folder).is_absolute() {
+            return Ok(Err(format!("{:?} isn't an absolute path", location.folder)));
+        }
+        if location.line == Some(0) {
+            return Ok(Err("lines start at 1".into()));
+        }
+        let Some(ui) = self.host.lathe_ui() else {
+            return Ok(Err("pull requests can't be opened here".to_string()));
+        };
+        let location = LathePullRequestLocation {
+            folder: location.folder,
+            number: location.number,
+            path: location.path.filter(|path| !path.is_empty()),
+            line: location.line,
+        };
+        let window = self.lathe.action_window;
+        let result = self
+            .on_main_thread(async move |cx| ui.open_pull_request(location, window, cx))
+            .await;
+        Ok(result.map_err(|error| format!("{error:#}")))
+    }
+}
+
 /// Parses the JSON array `execute-command` takes as its arguments.
 pub(crate) fn parse_command_arguments(arguments: &str) -> Result<Vec<serde_json::Value>> {
     if arguments.trim().is_empty() {

@@ -173,6 +173,38 @@ impl LatheUiDelegate for LatheUi {
         })
     }
 
+    fn open_pull_request(
+        &self,
+        location: extension_host::wasm_host::lathe::LathePullRequestLocation,
+        window: Option<gpui::AnyWindowHandle>,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
+        cx.update(|cx| {
+            // The window the user acted in, as for agent threads.
+            let window = match window {
+                Some(window) => window
+                    .downcast::<MultiWorkspace>()
+                    .context("the window the request came from has no workspace")?,
+                None => {
+                    active_workspace(cx)
+                        .context("no open window to open the pull request in")?
+                        .0
+                }
+            };
+            let action = zed_actions::git::OpenPullRequestAt {
+                folder: location.folder,
+                number: location.number,
+                path: location.path,
+                line: location.line,
+            };
+            window
+                .update(cx, |_, window, cx| {
+                    window.dispatch_action(Box::new(action), cx);
+                })
+                .context("the window closed")
+        })
+    }
+
     fn execute_language_server_command(
         &self,
         extension_id: Arc<str>,

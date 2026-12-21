@@ -2,9 +2,10 @@ use anyhow::{Context as _, Result};
 use buffer_diff::BufferDiff;
 use collections::{HashMap, HashSet};
 use editor::{
-    Anchor, Editor, EditorEvent, MultiBuffer,
+    Anchor, Editor, EditorEvent, MultiBuffer, SelectionEffects,
     display_map::{BlockContext, BlockPlacement, BlockProperties, BlockStyle, CustomBlockId},
     multibuffer_context_lines,
+    scroll::Autoscroll,
 };
 use git::{
     DiffCommentSide, GitHostAuth, GitHostingProvider, PATCH_OMITTED_MARKER, ParsedGitRemote,
@@ -52,7 +53,7 @@ use comment_rendering::{
 };
 use comment_threads::{
     CommentThread, DiffFileMap, ThreadComment, base_from_patch, line_end_anchor, paths_match,
-    resolve_comment_threads,
+    resolve_comment_threads, reveal_row,
 };
 use diff_buffers::{PrDiffFile, build_buffer, build_buffer_diff};
 use diff_multibuffer::{
@@ -138,6 +139,15 @@ pub struct PullRequestView {
     /// Subscription to the current diff editor for its `AddPrCommentRequested`
     /// gutter events; re-created whenever the diff editor is (re)built.
     _diff_editor_subscription: Option<Subscription>,
+    /// Where to scroll the diff once it has loaded, from `reveal`.
+    pending_reveal: Option<RevealTarget>,
+}
+
+/// A changed file, and optionally a line in its new version, to scroll to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevealTarget {
+    pub path: String,
+    pub line: Option<u32>,
 }
 
 /// An open composer for a brand-new inline review comment anchored at a diff
@@ -198,9 +208,16 @@ impl PullRequestView {
             new_comment_in_flight: false,
             _new_comment_task: None,
             _diff_editor_subscription: None,
+            pending_reveal: None,
         };
         this.refresh(cx);
         this
+    }
+
+    /// Scrolls the diff to `target`, once it has loaded if it hasn't yet.
+    pub fn reveal(&mut self, target: RevealTarget, cx: &mut Context<Self>) {
+        self.pending_reveal = Some(target);
+        cx.notify();
     }
 
     /// Opens a pull request in the active pane, or, when this workspace already
@@ -213,7 +230,7 @@ impl PullRequestView {
         number: u32,
         window: &mut Window,
         cx: &mut Context<Workspace>,
-    ) {
+    ) -> Entity<Self> {
         let base_url = provider.base_url();
         let existing = workspace.items_of_type::<Self>(cx).find(|view| {
             let view = view.read(cx);
@@ -225,10 +242,11 @@ impl PullRequestView {
         if let Some(existing) = existing {
             workspace.activate_item(&existing, true, true, window, cx);
             existing.update(cx, |view, cx| view.refresh(cx));
-            return;
+            return existing;
         }
         let view = cx.new(|cx| Self::new(provider, remote, number, workspace.weak_handle(), cx));
-        workspace.add_item_to_active_pane(Box::new(view), None, true, window, cx);
+        workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+        view
     }
 
     pub fn number(&self) -> u32 {
@@ -238,6 +256,72 @@ impl PullRequestView {
     pub fn remote(&self) -> &ParsedGitRemote {
         &self.remote
     }
+}
+
+pub fn register(workspace: &mut Workspace) {
+    workspace.register_action(
+        |workspace, action: &zed_actions::git::OpenPullRequestAt, window, cx| {
+            if let Err(error) = open_pull_request_at(workspace, action, window, cx) {
+                surface_toast(
+                    &workspace.weak_handle(),
+                    format!("Couldn't open PR #{}: {error:#}", action.number).into(),
+                    cx,
+                );
+            }
+        },
+    );
+}
+
+/// Opens the pull request an `OpenPullRequestAt` names, in the repository
+/// whose working directory holds `action.folder`, and scrolls to its target.
+fn open_pull_request_at(
+    workspace: &mut Workspace,
+    action: &zed_actions::git::OpenPullRequestAt,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Result<()> {
+    let folder = std::path::Path::new(&action.folder);
+    // The innermost repository holding the folder, for nested checkouts.
+    let repository = workspace
+        .project()
+        .read(cx)
+        .git_store()
+        .read(cx)
+        .repositories()
+        .values()
+        .filter(|repository| {
+            folder.starts_with(&repository.read(cx).snapshot().work_directory_abs_path)
+        })
+        .max_by_key(|repository| {
+            repository
+                .read(cx)
+                .snapshot()
+                .work_directory_abs_path
+                .components()
+                .count()
+        })
+        .cloned()
+        .with_context(|| format!("{} isn't in a git repository open here", action.folder))?;
+    let registry = git::GitHostingProviderRegistry::try_global(cx)
+        .context("no git hosting providers are available")?;
+    let (provider, remote) = crate::pull_request_loader::remote_candidates(repository.read(cx))
+        .into_iter()
+        .find_map(|url| git::parse_git_remote_url(registry.clone(), &url))
+        .context("the repository's remotes aren't on a known git host")?;
+    let view =
+        PullRequestView::open_or_refresh(workspace, provider, remote, action.number, window, cx);
+    if let Some(path) = action.path.clone().filter(|path| !path.is_empty()) {
+        view.update(cx, |view, cx| {
+            view.reveal(
+                RevealTarget {
+                    path,
+                    line: action.line,
+                },
+                cx,
+            )
+        });
+    }
+    Ok(())
 }
 
 fn clone_remote(remote: &ParsedGitRemote) -> ParsedGitRemote {

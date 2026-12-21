@@ -327,6 +327,27 @@ pub fn open_location(path: &str, line: Option<u32>, column: Option<u32>) -> Resu
     })
 }
 
+pub use wit::lathe::extension0_2_0::pull_requests::PullRequestLocation;
+
+/// Opens pull request `number` of the repository holding `folder` in Lathe's
+/// pull request view, scrolled to `path` at `line` (1-based, in the pull
+/// request's version of the file) once its diff loads. Only works while
+/// handling something the user did: a command, a view event, or a status
+/// item click.
+pub fn open_pull_request(
+    folder: &str,
+    number: u32,
+    path: Option<&str>,
+    line: Option<u32>,
+) -> Result<()> {
+    wit::lathe::extension0_2_0::pull_requests::open(&PullRequestLocation {
+        folder: folder.to_string(),
+        number,
+        path: path.map(str::to_string),
+        line,
+    })
+}
+
 /// Adds a dockable panel showing the view with the same id. Call from
 /// `zed::Extension::new`. The panel appears while the user allows `ui:views`.
 pub fn register_panel(id: &str, title: &str, icon: Option<&str>, dock: DockSide) -> Result<()> {

@@ -5128,6 +5128,7 @@ struct FakeLatheUi {
     server_command_gate: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
     agent_threads: Mutex<Vec<(Arc<str>, String, String)>>,
     agent_thread_windows: Mutex<Vec<Option<gpui::AnyWindowHandle>>>,
+    opened_pull_requests: Mutex<Vec<crate::wasm_host::lathe::LathePullRequestLocation>>,
     window_folders: Mutex<Vec<String>>,
     /// Files `read-file` and friends see, by path within the one folder
     /// `/project`.
@@ -5268,6 +5269,16 @@ impl crate::wasm_host::lathe::LatheUiDelegate for FakeLatheUi {
             .lock()
             .push((extension_name, title, prompt));
         self.agent_thread_windows.lock().push(window);
+        Ok(())
+    }
+
+    fn open_pull_request(
+        &self,
+        location: crate::wasm_host::lathe::LathePullRequestLocation,
+        _window: Option<gpui::AnyWindowHandle>,
+        _cx: &mut gpui::AsyncApp,
+    ) -> anyhow::Result<()> {
+        self.opened_pull_requests.lock().push(location);
         Ok(())
     }
 
@@ -6923,6 +6934,20 @@ async fn test_lathe_extension_v0_2_diagnostics(cx: &mut TestAppContext) {
     assert!(format!("{error:#}").contains("needs a title"), "{error:#}");
     assert_eq!(ui.agent_threads.lock().len(), 1);
 
+    // A command may open a pull request in Lathe's pull request view.
+    run("open-pull-request", cx)
+        .await
+        .expect("opening a pull request");
+    assert_eq!(
+        ui.opened_pull_requests.lock().clone(),
+        vec![crate::wasm_host::lathe::LathePullRequestLocation {
+            folder: "/work/lathe".to_string(),
+            number: 67,
+            path: Some("crates/pr_ui/src/pr_ui.rs".to_string()),
+            line: Some(12),
+        }]
+    );
+
     // The thread starts in the window the command ran from, which the user
     // may have left by the time the extension asks.
     let window = cx
@@ -7590,8 +7615,21 @@ async fn test_lathe_extension_v0_2_views(cx: &mut TestAppContext) {
             agent_from_event.as_deref(),
             Some("agent_from_event=refused")
         );
+        let pull_request_from_event =
+            ui.views
+                .lock()
+                .get(&file_events_key)
+                .and_then(|view| match &view.node(3).kind {
+                    NodeKind::Text { text, .. } => Some(text.to_string()),
+                    _ => None,
+                });
+        assert_eq!(
+            pull_request_from_event.as_deref(),
+            Some("pull_request_from_event=refused")
+        );
     }
     assert!(ui.agent_threads.lock().is_empty());
+    assert!(ui.opened_pull_requests.lock().is_empty());
 
     run("hide-counter", cx)
         .await

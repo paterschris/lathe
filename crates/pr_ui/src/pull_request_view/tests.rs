@@ -402,3 +402,40 @@ fn hunkless_entries_take_their_paths_from_the_git_header() {
 }
 
 mod build_diff;
+
+#[test]
+fn reveals_the_line_or_the_nearest_one_the_diff_shows() {
+    use super::reveal_row;
+    use collections::HashMap;
+
+    let empty = HashMap::default();
+    assert_eq!(
+        reveal_row(true, &empty, Some(40)),
+        39,
+        "full files hold every line"
+    );
+    assert_eq!(reveal_row(true, &empty, None), 0);
+
+    // A patch-only file holds new-file lines 10-12 and 50-51 as rows 0-4.
+    let line_to_row: HashMap<u32, u32> = [(10, 0), (11, 1), (12, 2), (50, 3), (51, 4)]
+        .into_iter()
+        .collect();
+    assert_eq!(reveal_row(false, &line_to_row, Some(11)), 1, "a shown line");
+    assert_eq!(
+        reveal_row(false, &line_to_row, Some(1)),
+        0,
+        "before every hunk"
+    );
+    assert_eq!(
+        reveal_row(false, &line_to_row, Some(45)),
+        3,
+        "nearer the second hunk"
+    );
+    assert_eq!(
+        reveal_row(false, &line_to_row, Some(31)),
+        2,
+        "a tie goes to the earlier row"
+    );
+    assert_eq!(reveal_row(false, &line_to_row, None), 0);
+    assert_eq!(reveal_row(false, &empty, Some(7)), 0, "nothing shown");
+}

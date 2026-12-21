@@ -90,7 +90,7 @@ not declare, or the user did not allow, returns an error.
 
 ## Views (API 0.2, alpha)
 
-0.2 is an alpha: try it with `lathe_extension_api = "=0.2.0-alpha.6"`. It can
+0.2 is an alpha: try it with `lathe_extension_api = "=0.2.0-alpha.7"`. It can
 still change between alphas, and an extension built against one alpha may
 need rebuilding for the next. It needs Lathe 1.20 beta or newer; 0.1 stays
 the stable choice.
@@ -445,6 +445,30 @@ dismisses it. Like `open_location`, it only works while handling something the
 user did, and the picker opens in the window where they did it, even if they
 have switched windows since. Titles are up to 100 characters, prompts up to 100,000. Put
 everything the agent needs in the prompt: it starts with nothing else.
+
+## Pull requests (API 0.2, alpha)
+
+Open a pull request in Lathe's pull request view, scrolled to a changed file
+and line once its diff loads. Lathe finds the host from the remotes of the
+repository holding `folder`, an absolute path such as one of
+`window_folders()`. Needs no capability. New in 0.2.0-alpha.7; older Lathe
+builds won't load an extension that uses it.
+
+```rust
+// In a view event or command handler:
+lathe_extension_api::open_pull_request(
+    "/Users/me/code/app",
+    67,
+    Some("src/parser.rs"),
+    Some(120),
+)?;
+```
+
+`line` is 1-based, in the pull request's version of the file. The diff only
+holds the changed parts of most files, so a line outside them scrolls to the
+nearest line it shows. A file the pull request doesn't change gets a notice
+instead. Like `open_location`, it only works while handling something the user
+did, and opens in the window where they did it.
 
 ## Panels and windows (API 0.2, alpha)
 

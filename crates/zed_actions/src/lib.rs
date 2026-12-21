@@ -408,6 +408,24 @@ pub mod git {
             CreatePullRequest
         ]
     );
+
+    /// Opens a pull request of the repository in `folder` in Lathe's pull
+    /// request view, scrolled to `path` at `line` when given. Used by
+    /// extensions, which know a pull request by number but not its host.
+    #[derive(Clone, Debug, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action)]
+    #[action(namespace = git)]
+    #[serde(deny_unknown_fields)]
+    pub struct OpenPullRequestAt {
+        /// An absolute path in the repository's working directory.
+        pub folder: String,
+        pub number: u32,
+        /// The changed file to scroll to, relative to the repository root.
+        #[serde(default)]
+        pub path: Option<String>,
+        /// The line in the pull request's version of `path`, from 1.
+        #[serde(default)]
+        pub line: Option<u32>,
+    }
 }
 
 pub mod toast {
