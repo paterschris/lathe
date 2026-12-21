@@ -664,6 +664,7 @@ pub enum EditPredictionPromptFormat {
     Codestral,
     Glm,
     Sweep,
+    Structured,
 }
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -689,6 +690,7 @@ impl From<EditPredictionPromptFormatContent> for EditPredictionPromptFormat {
             EditPredictionPromptFormatContent::Codestral => Self::Codestral,
             EditPredictionPromptFormatContent::Glm => Self::Glm,
             EditPredictionPromptFormatContent::Sweep => Self::Sweep,
+            EditPredictionPromptFormatContent::Structured => Self::Structured,
         }
     }
 }

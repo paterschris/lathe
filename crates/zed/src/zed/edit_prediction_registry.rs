@@ -135,7 +135,19 @@ fn edit_prediction_provider_config_for_settings(cx: &App) -> Option<EditPredicti
                 }
             }
 
-            if matches!(format, EditPredictionPromptFormat::Zeta(_)) {
+            if format == EditPredictionPromptFormat::Structured
+                && provider != EditPredictionProvider::OpenAiCompatibleApi
+            {
+                log::error!(
+                    "the \"structured\" edit prediction prompt format is only supported by the open_ai_compatible_api provider"
+                );
+                return None;
+            }
+
+            if matches!(
+                format,
+                EditPredictionPromptFormat::Zeta(_) | EditPredictionPromptFormat::Structured
+            ) {
                 Some(EditPredictionProviderConfig::Zed(EditPredictionModel::Zeta))
             } else if format == EditPredictionPromptFormat::Sweep {
                 Some(EditPredictionProviderConfig::Zed(
@@ -483,5 +495,63 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_structured_prompt_format_is_refused_for_ollama(cx: &mut TestAppContext) {
+        let app_state = cx.update(|cx| {
+            let app_state = AppState::test(cx);
+            client::init(&app_state.client, cx);
+            language_model::init(cx);
+            app_state
+        });
+
+        let set_provider = |provider: EditPredictionProvider, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                cx.update_global::<SettingsStore, _>(|store: &mut SettingsStore, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.project.all_languages.edit_predictions =
+                            Some(settings::EditPredictionSettingsContent {
+                                provider: Some(provider),
+                                ollama: Some(settings::OllamaEditPredictionSettingsContent {
+                                    api_url: Some("http://localhost:11434".to_string()),
+                                    model: Some("my-adapter".to_string().into()),
+                                    prompt_format: Some(
+                                        EditPredictionPromptFormatContent::Structured,
+                                    ),
+                                    ..Default::default()
+                                }),
+                                open_ai_compatible_api: Some(
+                                    settings::CustomEditPredictionProviderSettingsContent {
+                                        api_url: Some("http://localhost:8080/predict".to_string()),
+                                        model: Some("my-adapter".to_string()),
+                                        prompt_format: Some(
+                                            EditPredictionPromptFormatContent::Structured,
+                                        ),
+                                        ..Default::default()
+                                    },
+                                ),
+                                ..Default::default()
+                            });
+                    });
+                });
+            });
+        };
+
+        set_provider(EditPredictionProvider::Ollama, cx);
+        let config = cx.update(|cx| edit_prediction_provider_config_for_settings(cx));
+        assert!(
+            config.is_none(),
+            "structured format must not be used with Ollama"
+        );
+
+        set_provider(EditPredictionProvider::OpenAiCompatibleApi, cx);
+        let config = cx.update(|cx| edit_prediction_provider_config_for_settings(cx));
+        assert!(matches!(
+            config,
+            Some(EditPredictionProviderConfig::Zed(EditPredictionModel::Zeta))
+        ));
+
+        drop(app_state);
     }
 }

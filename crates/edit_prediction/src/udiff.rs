@@ -49,6 +49,26 @@ pub async fn prediction_edits_for_single_file_diff(
         Option<PredictedCursorPosition>,
     )>,
 > {
+    prediction_edits_for_single_file_diff_with_locator(diff_str, project, &locate_hunk, cx).await
+}
+
+/// Finds the buffer offset where a hunk's context starts.
+pub(crate) type HunkLocator<'a> =
+    dyn Fn(&mut Hunk, &TextBufferSnapshot, &[Range<Anchor>], FileStatus) -> Result<usize> + 'a;
+
+pub(crate) async fn prediction_edits_for_single_file_diff_with_locator(
+    diff_str: &str,
+    project: &Entity<Project>,
+    locate_hunk: &HunkLocator<'_>,
+    cx: &mut AsyncApp,
+) -> Result<
+    Option<(
+        Entity<Buffer>,
+        BufferSnapshot,
+        Vec<(Range<Anchor>, Arc<str>)>,
+        Option<PredictedCursorPosition>,
+    )>,
+> {
     let mut diff = DiffParser::new(diff_str);
     let mut target_file = None;
     let mut edits = Vec::new();
@@ -101,6 +121,7 @@ pub async fn prediction_edits_for_single_file_diff(
                     snapshot,
                     &[Anchor::min_max_range_for_buffer(snapshot.remote_id())],
                     status,
+                    locate_hunk,
                 )? {
                     if let Some(marker_offset) = text.find(INLINE_CURSOR_SENTINEL) {
                         cursor_position.get_or_insert_with(|| {
@@ -219,6 +240,7 @@ pub async fn apply_diff(
                         buffer,
                         &[Anchor::min_max_range_for_buffer(buffer.remote_id())],
                         status,
+                        &locate_hunk,
                     )?);
                     anyhow::Ok(())
                 })?;
@@ -340,35 +362,45 @@ pub fn edits_for_diff(content: &str, diff_str: &str) -> Result<Vec<(Range<usize>
     Ok(result)
 }
 
+pub(crate) fn locate_hunk(
+    hunk: &mut Hunk,
+    buffer: &TextBufferSnapshot,
+    ranges: &[Range<Anchor>],
+    status: FileStatus,
+) -> Result<usize> {
+    if status == FileStatus::Created || hunk.context.is_empty() {
+        return Ok(0);
+    }
+
+    let mut candidates: Vec<usize> = Vec::new();
+    for range in ranges {
+        let range = range.to_offset(buffer);
+        let text = buffer.text_for_range(range.clone()).collect::<String>();
+        for ix in find_context_candidates(&text, hunk) {
+            candidates.push(range.start + ix);
+        }
+    }
+
+    disambiguate_by_line_number(&candidates, hunk.start_line, &|offset| {
+        buffer.offset_to_point(offset).row
+    })
+    .ok_or_else(|| {
+        if candidates.is_empty() {
+            anyhow!("Failed to match context:\n\n```\n{}```\n", hunk.context,)
+        } else {
+            anyhow!("Context is not unique enough:\n{}", hunk.context)
+        }
+    })
+}
+
 fn resolve_hunk_edits_in_buffer(
     mut hunk: Hunk,
     buffer: &TextBufferSnapshot,
     ranges: &[Range<Anchor>],
     status: FileStatus,
+    locate_hunk: &HunkLocator<'_>,
 ) -> Result<Vec<(Range<Anchor>, Arc<str>)>, anyhow::Error> {
-    let context_offset = if status == FileStatus::Created || hunk.context.is_empty() {
-        0
-    } else {
-        let mut candidates: Vec<usize> = Vec::new();
-        for range in ranges {
-            let range = range.to_offset(buffer);
-            let text = buffer.text_for_range(range.clone()).collect::<String>();
-            for ix in find_context_candidates(&text, &mut hunk) {
-                candidates.push(range.start + ix);
-            }
-        }
-
-        disambiguate_by_line_number(&candidates, hunk.start_line, &|offset| {
-            buffer.offset_to_point(offset).row
-        })
-        .ok_or_else(|| {
-            if candidates.is_empty() {
-                anyhow!("Failed to match context:\n\n```\n{}```\n", hunk.context,)
-            } else {
-                anyhow!("Context is not unique enough:\n{}", hunk.context)
-            }
-        })?
-    };
+    let context_offset = locate_hunk(&mut hunk, buffer, ranges, status)?;
 
     if let Some(edit) = hunk.edits.iter().find(|edit| edit.range.end > buffer.len()) {
         return Err(anyhow!("Edit range {:?} exceeds buffer length", edit.range));

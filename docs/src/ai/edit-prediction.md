@@ -369,6 +369,7 @@ The `prompt_format` setting controls how code context is formatted for the model
 - `code_gemma` - CodeGemma format: `<|fim_prefix|>prefix<|fim_suffix|>suffix<|fim_middle|>`
 - `codestral` - Codestral format: `[SUFFIX]suffix[PREFIX]prefix`
 - `glm` - GLM-4 format with code markers
+- `structured` - Structured JSON context with a unified diff reply that can edit other locations and files; see [Structured Edit Prediction Requests](./edit-prediction-structured.md). Only for `open_ai_compatible_api`.
 - `sweep` - [Sweep Next Edit](https://huggingface.co/sweepai/sweep-next-edit-1.5B/blob/main/run_model.py) rewrite-window format using `<|file_sep|>` file blocks for related files, `original/...`, `current/...`, and `updated/...`.
 - `infer` - Auto-detect from model name (default)
 
@@ -419,6 +420,10 @@ Your OpenAI-compatible server must implement the OpenAI `/v1/completions` endpoi
   "stop": ["<|endoftext|>", ...]
 }
 ```
+
+#### Structured requests
+
+With `"prompt_format": "structured"`, an `open_ai_compatible_api` server gets structured JSON context and replies with a unified diff that can edit other locations and files. See [Structured Edit Prediction Requests](./edit-prediction-structured.md) for the request and reply formats.
 
 ## See also
 

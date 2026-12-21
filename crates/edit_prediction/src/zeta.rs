@@ -6,7 +6,6 @@ use crate::{
     cursor_excerpt::{self, compute_cursor_excerpt, compute_syntax_ranges},
     data_collection::CapturedPredictionContext,
     prediction::EditPredictionResult,
-    udiff::prediction_edits_for_single_file_diff,
 };
 use anyhow::{Context as _, Result};
 use cloud_llm_client::{
@@ -34,6 +33,7 @@ use zeta_prompt::{
     zeta1::{self, EDITABLE_REGION_END_MARKER},
 };
 
+use crate::lathe_structured::{self, sends_v4_request};
 use crate::open_ai_compatible::{
     load_open_ai_compatible_api_key_if_needed, send_custom_server_request,
 };
@@ -71,6 +71,11 @@ pub(crate) fn request_prediction_with_zeta(
         }
         _ => None,
     };
+    let uses_structured_format =
+        match lathe_structured::uses_structured_format(provider, custom_server_settings.as_ref()) {
+            Ok(uses_structured_format) => uses_structured_format,
+            Err(error) => return Task::ready(Err(error)),
+        };
 
     let http_client = cx.http_client();
     let request_start = cx.background_executor().now();
@@ -147,7 +152,7 @@ pub(crate) fn request_prediction_with_zeta(
 
             let cursor_offset = position.to_offset(&snapshot);
             let request_input =
-                if allow_jump && custom_server_settings.is_none() && raw_config.is_none() {
+                if sends_v4_request(allow_jump, &custom_server_settings, &raw_config) {
                     let cursor_point = snapshot.offset_to_point(cursor_offset);
                     let editable_context = editable_context
                         .context("missing editable context task")?
@@ -224,17 +229,30 @@ pub(crate) fn request_prediction_with_zeta(
                 } => (full_context_offset_range, prompt_input, formatted_prompt),
                 RequestInput::V4(v4_prompt_input) => {
                     let inputs = EditPredictionInputs::V3(v4_prompt_input.clone());
-                    let (response, usage) = EditPredictionStore::send_v4_request(
-                        v4_prompt_input,
-                        preferred_experiment.clone(),
-                        client,
-                        llm_token,
-                        organization_id,
-                        app_version,
-                        trigger,
-                        mode,
-                    )
-                    .await?;
+                    let (response, usage) = if let Some(custom_settings) = &custom_server_settings {
+                        let response = lathe_structured::send_structured_custom_server_request(
+                            custom_settings,
+                            v4_prompt_input,
+                            trigger,
+                            mode,
+                            open_ai_compatible_api_key.clone(),
+                            &http_client,
+                        )
+                        .await?;
+                        (response, None)
+                    } else {
+                        EditPredictionStore::send_v4_request(
+                            v4_prompt_input,
+                            preferred_experiment.clone(),
+                            client,
+                            llm_token,
+                            organization_id,
+                            app_version,
+                            trigger,
+                            mode,
+                        )
+                        .await?
+                    };
 
                     let request_id = EditPredictionId(response.request_id.into());
                     let model_version = response.model_version;
@@ -519,7 +537,14 @@ pub(crate) fn request_prediction_with_zeta(
                 patch,
             } => {
                 let (buffer, snapshot, edits, cursor_position) =
-                    match prediction_edits_for_single_file_diff(&patch, &project, cx).await {
+                    match lathe_structured::prediction_edits_for_patch(
+                        &patch,
+                        &project,
+                        uses_structured_format,
+                        cx,
+                    )
+                    .await
+                    {
                         Ok(Some(edits)) => edits,
                         Ok(None) => {
                             return Ok(Some(

@@ -80,6 +80,7 @@ pub mod cursor_excerpt;
 pub mod data_collection;
 pub mod example_spec;
 pub mod fim;
+mod lathe_structured;
 mod license_detection;
 pub mod mercury;
 pub mod metrics;
@@ -2836,7 +2837,8 @@ impl EditPredictionStore {
             Point::new(diagnostic_search_start, 0)..Point::new(diagnostic_search_end, 0);
 
         let related_files = self.context_for_project(&project, cx);
-        let allow_jump = is_cloud_zeta && cx.has_flag::<EditPredictionJumpsFeatureFlag>();
+        let allow_jump = (is_cloud_zeta && cx.has_flag::<EditPredictionJumpsFeatureFlag>())
+            || lathe_structured::uses_structured_custom_server(self.edit_prediction_model, cx);
         let mode = match all_language_settings(snapshot.file(), cx).edit_predictions_mode() {
             EditPredictionsMode::Eager => PredictEditsMode::Eager,
             EditPredictionsMode::Subtle => PredictEditsMode::Subtle,

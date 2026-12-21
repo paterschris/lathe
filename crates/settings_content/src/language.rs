@@ -228,6 +228,11 @@ pub enum EditPredictionPromptFormatContent {
     Codestral,
     Glm,
     Sweep,
+    /// Sends the server structured JSON context (cursor position, recent edits,
+    /// editable excerpts and diagnostics) and expects a unified diff back, which
+    /// may edit a different location or file than the cursor's. Only supported
+    /// by the `open_ai_compatible_api` provider.
+    Structured,
 }
 
 #[with_fallible_options]

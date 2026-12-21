@@ -442,8 +442,11 @@ pub struct DiffParser<'a> {
     hunk: Hunk,
     diff: std::str::Lines<'a>,
     pending_start_line: Option<u32>,
-    processed_no_newline: bool,
+    old_side_missing_newline: bool,
+    new_side_missing_newline: bool,
     last_diff_op: LastDiffOp,
+    /// Old and new lines the current hunk's header says are still to come.
+    hunk_lines_left: Option<(u32, u32)>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -503,8 +506,45 @@ impl<'a> DiffParser<'a> {
             current_line,
             diff,
             pending_start_line: None,
-            processed_no_newline: false,
+            old_side_missing_newline: false,
+            new_side_missing_newline: false,
             last_diff_op: LastDiffOp::None,
+            hunk_lines_left: None,
+        }
+    }
+
+    /// Deleting a line that starts with "-- " (a SQL or Lua comment) or adding
+    /// one that starts with "++ " looks like a file header. Inside a hunk whose
+    /// header says lines of that side are still to come, such a line is hunk
+    /// content, unless it starts a real file header: a "---" line followed by a
+    /// "+++" line and a hunk header. Replacing a "-- " line with a "++ " line as
+    /// the last change before the next hunk header still reads as a file header.
+    fn parse_line(&self, line: &'a str) -> DiffLine<'a> {
+        let parsed = DiffLine::parse(line);
+        let Some((old_left, new_left)) = self.hunk_lines_left else {
+            return parsed;
+        };
+        match parsed {
+            DiffLine::OldPath { .. } if old_left > 0 && !self.file_header_follows() => {
+                line.strip_prefix('-').map_or(parsed, DiffLine::Deletion)
+            }
+            DiffLine::NewPath { .. } if new_left > 0 => {
+                line.strip_prefix('+').map_or(parsed, DiffLine::Addition)
+            }
+            parsed => parsed,
+        }
+    }
+
+    fn file_header_follows(&self) -> bool {
+        let mut rest = self.diff.clone().map(DiffLine::parse);
+        matches!(rest.next(), Some(DiffLine::NewPath { .. }))
+            && matches!(rest.next(), Some(DiffLine::HunkHeader(_)))
+    }
+
+    fn count_hunk_lines(&mut self, old: u32, new: u32) {
+        if let Some((old_left, new_left)) = &mut self.hunk_lines_left {
+            *old_left = old_left.saturating_sub(old);
+            *new_left = new_left.saturating_sub(new);
         }
     }
 
@@ -534,7 +574,8 @@ impl<'a> DiffParser<'a> {
                     };
                     let mut hunk = mem::take(&mut self.hunk);
                     hunk.start_line = self.pending_start_line.take();
-                    self.processed_no_newline = false;
+                    self.old_side_missing_newline = false;
+                    self.new_side_missing_newline = false;
                     self.last_diff_op = LastDiffOp::None;
                     return Ok(Some(DiffEvent::Hunk { path, hunk, status }));
                 }
@@ -559,6 +600,7 @@ impl<'a> DiffParser<'a> {
             (|| {
                 match parsed_line {
                     DiffLine::OldPath { path } => {
+                        self.hunk_lines_left = None;
                         self.current_file = Some(PatchFile {
                             old_path: path,
                             new_path: "".into(),
@@ -570,17 +612,21 @@ impl<'a> DiffParser<'a> {
                         }
                     }
                     DiffLine::HunkHeader(location) => {
+                        self.hunk_lines_left =
+                            location.as_ref().map(|loc| (loc.count_old, loc.count_new));
                         if let Some(loc) = location {
                             self.pending_start_line = Some(loc.start_line_old);
                         }
                     }
                     DiffLine::Context(ctx) => {
+                        self.count_hunk_lines(1, 1);
                         if self.current_file.is_some() {
                             writeln!(&mut self.hunk.context, "{ctx}")?;
                             self.last_diff_op = LastDiffOp::Context;
                         }
                     }
                     DiffLine::Deletion(del) => {
+                        self.count_hunk_lines(1, 0);
                         if self.current_file.is_some() {
                             let range = self.hunk.context.len()
                                 ..self.hunk.context.len() + del.len() + '\n'.len_utf8();
@@ -599,6 +645,7 @@ impl<'a> DiffParser<'a> {
                         }
                     }
                     DiffLine::Addition(add) => {
+                        self.count_hunk_lines(0, 1);
                         if self.current_file.is_some() {
                             let range = self.hunk.context.len()..self.hunk.context.len();
                             if let Some(last_edit) = self.hunk.edits.last_mut()
@@ -614,38 +661,46 @@ impl<'a> DiffParser<'a> {
                             self.last_diff_op = LastDiffOp::Addition;
                         }
                     }
-                    DiffLine::NoNewlineAtEOF => {
-                        if !self.processed_no_newline {
-                            self.processed_no_newline = true;
-                            match self.last_diff_op {
-                                LastDiffOp::Addition => {
-                                    // Remove trailing newline from the last addition
-                                    if let Some(last_edit) = self.hunk.edits.last_mut() {
-                                        last_edit.text.pop();
-                                    }
-                                }
-                                LastDiffOp::Deletion => {
-                                    // Remove trailing newline from context (which includes the deletion)
-                                    self.hunk.context.pop();
-                                    if let Some(last_edit) = self.hunk.edits.last_mut() {
-                                        last_edit.range.end -= 1;
-                                    }
-                                }
-                                LastDiffOp::Context | LastDiffOp::None => {
-                                    // Remove trailing newline from context
-                                    self.hunk.context.pop();
+                    // When a hunk changes the last line of a file that has no
+                    // trailing newline, both the old and the new side carry a
+                    // marker, so each side is tracked separately.
+                    DiffLine::NoNewlineAtEOF => match self.last_diff_op {
+                        LastDiffOp::Addition => {
+                            if !self.new_side_missing_newline {
+                                self.new_side_missing_newline = true;
+                                if let Some(last_edit) = self.hunk.edits.last_mut() {
+                                    last_edit.text.pop();
                                 }
                             }
                         }
+                        LastDiffOp::Deletion => {
+                            if !self.old_side_missing_newline {
+                                self.old_side_missing_newline = true;
+                                self.hunk.context.pop();
+                                if let Some(last_edit) = self.hunk.edits.last_mut() {
+                                    last_edit.range.end -= 1;
+                                }
+                            }
+                        }
+                        LastDiffOp::Context | LastDiffOp::None => {
+                            if !self.old_side_missing_newline && !self.new_side_missing_newline {
+                                self.old_side_missing_newline = true;
+                                self.new_side_missing_newline = true;
+                                self.hunk.context.pop();
+                            }
+                        }
+                    },
+                    DiffLine::Garbage(_) => {
+                        self.hunk_lines_left = None;
                     }
-                    DiffLine::Garbage(_) => {}
                 }
 
                 anyhow::Ok(())
             })()
             .with_context(|| format!("on line:\n\n```\n{}```", line))?;
 
-            self.current_line = self.diff.next().map(|line| (line, DiffLine::parse(line)));
+            let next_line = self.diff.next();
+            self.current_line = next_line.map(|line| (line, self.parse_line(line)));
         }
 
         anyhow::Ok(None)
@@ -1130,6 +1185,216 @@ mod tests {
                 },
                 DiffEvent::FileEnd { renamed_to: None }
             ],
+        );
+    }
+
+    #[test]
+    fn test_no_newline_at_eof_on_both_sides() {
+        let diff = indoc! {"
+            --- a/file.txt
+            +++ b/file.txt
+            @@ -1,2 +1,2 @@
+             line1
+            -old
+            \\ No newline at end of file
+            +new
+            \\ No newline at end of file
+        "};
+
+        let mut events = Vec::new();
+        let mut parser = DiffParser::new(diff);
+        while let Some(event) = parser.next().unwrap() {
+            events.push(event);
+        }
+
+        assert_eq!(
+            events,
+            &[
+                DiffEvent::Hunk {
+                    path: "file.txt".into(),
+                    hunk: Hunk {
+                        context: "line1\nold".into(),
+                        edits: vec![Edit {
+                            range: 6..9,
+                            text: "new".into()
+                        }],
+                        start_line: Some(0),
+                    },
+                    status: FileStatus::Modified,
+                },
+                DiffEvent::FileEnd { renamed_to: None }
+            ],
+        );
+        assert_eq!(
+            apply_diff_to_string(diff, "line1\nold").unwrap(),
+            "line1\nnew"
+        );
+    }
+
+    #[test]
+    fn test_hunk_lines_that_look_like_file_headers() {
+        let diff = indoc! {"
+            --- a/query.sql
+            +++ b/query.sql
+            @@ -1,4 +1,4 @@
+             SELECT 1;
+            --- old comment
+            +-- new comment
+            +++ added
+            -++ removed
+             SELECT 2;
+        "};
+        assert_eq!(
+            apply_diff_to_string(diff, "SELECT 1;\n-- old comment\n++ removed\nSELECT 2;\n")
+                .unwrap(),
+            "SELECT 1;\n-- new comment\n++ added\nSELECT 2;\n"
+        );
+
+        // A deleted "-- " line right before an added "++ " line is not a file
+        // header, since no hunk header follows them.
+        let diff = indoc! {"
+            --- a/query.sql
+            +++ b/query.sql
+            @@ -1,3 +1,3 @@
+             SELECT 1;
+            --- old comment
+            +++ new line
+             SELECT 2;
+        "};
+        assert_eq!(
+            apply_diff_to_string(diff, "SELECT 1;\n-- old comment\nSELECT 2;\n").unwrap(),
+            "SELECT 1;\n++ new line\nSELECT 2;\n"
+        );
+
+        // A hunk header that claims more lines than follow does not swallow the
+        // next file's headers.
+        let diff = indoc! {"
+            --- a/a.txt
+            +++ b/a.txt
+            @@ -1,5 +1,5 @@
+            -a
+            +b
+            --- a/c.txt
+            +++ b/c.txt
+            @@ -1 +1 @@
+            -c
+            +d
+        "};
+        let mut paths = Vec::new();
+        let mut parser = DiffParser::new(diff);
+        while let Some(event) = parser.next().unwrap() {
+            if let DiffEvent::Hunk { path, .. } = event {
+                paths.push(path.into_owned());
+            }
+        }
+        assert_eq!(paths, ["a.txt", "c.txt"]);
+
+        // Nor does it carry over a line that ends the file, such as a
+        // `diff --git` line before the next file's headers.
+        let diff = indoc! {"
+            --- a/a.txt
+            +++ b/a.txt
+            @@ -1,5 +1,5 @@
+            -a
+            +b
+            diff --git a/c.txt b/c.txt
+            --- a/c.txt
+            +++ b/c.txt
+            -c
+            +d
+        "};
+        let mut paths = Vec::new();
+        let mut parser = DiffParser::new(diff);
+        while let Some(event) = parser.next().unwrap() {
+            if let DiffEvent::Hunk { path, .. } = event {
+                paths.push(path.into_owned());
+            }
+        }
+        assert_eq!(paths, ["a.txt", "c.txt"]);
+    }
+
+    #[test]
+    fn test_hunks_without_no_newline_markers_are_unchanged() {
+        // Tracking the old and new sides' markers separately must not change how
+        // diffs without any `\\ No newline at end of file` marker parse.
+        fn parse(diff: &str) -> Vec<(String, Vec<(Range<usize>, String)>, Option<u32>)> {
+            let mut parser = DiffParser::new(diff);
+            let mut hunks = Vec::new();
+            while let Some(event) = parser.next().unwrap() {
+                if let DiffEvent::Hunk { hunk, .. } = event {
+                    hunks.push((
+                        hunk.context,
+                        hunk.edits
+                            .into_iter()
+                            .map(|edit| (edit.range, edit.text))
+                            .collect(),
+                        hunk.start_line,
+                    ));
+                }
+            }
+            hunks
+        }
+
+        let diff = indoc! {"
+            --- a/file.txt
+            +++ b/file.txt
+            @@ -1,3 +1,3 @@
+             line1
+            -old
+            +new
+             line3
+            @@ -8,2 +8,3 @@
+             line8
+            -last
+            +changed
+            +appended
+        "};
+        assert_eq!(
+            parse(diff),
+            vec![
+                (
+                    "line1\nold\nline3\n".to_string(),
+                    vec![(6..10, "new\n".to_string())],
+                    Some(0),
+                ),
+                (
+                    "line8\nlast\n".to_string(),
+                    vec![(6..11, "changed\nappended\n".to_string())],
+                    Some(7),
+                ),
+            ]
+        );
+
+        let diff = indoc! {"
+            --- a/file.txt
+            +++ b/file.txt
+            @@ -1,2 +1,1 @@
+             keep
+            -drop
+        "};
+        assert_eq!(
+            parse(diff),
+            vec![(
+                "keep\ndrop\n".to_string(),
+                vec![(5..10, String::new())],
+                Some(0),
+            )]
+        );
+
+        let diff = indoc! {"
+            --- a/file.txt
+            +++ b/file.txt
+            @@ -0,0 +1,2 @@
+            +first
+            +second
+        "};
+        assert_eq!(
+            parse(diff),
+            vec![(
+                String::new(),
+                vec![(0..0, "first\nsecond\n".to_string())],
+                Some(0),
+            )]
         );
     }
 
