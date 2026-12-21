@@ -174,11 +174,70 @@ impl PullRequestPanel {
             repository_name,
             host_name,
         };
+        // Reviewing it with an agent counts as reading it. By repository, not
+        // section index: sections can reorder while the picker is open.
+        let panel = cx.entity().downgrade();
+        let repository_id = section.id;
+        let number = summary.number;
+        let on_started: review_with_agent::OnThreadStarted = Box::new(move |_, cx| {
+            panel
+                .update(cx, |panel, cx| {
+                    panel.mark_read_in_repository(repository_id, number, cx);
+                })
+                .ok();
+        });
         self.workspace
             .update(cx, |workspace, cx| {
-                review_with_agent::open(workspace, pull_request, window, cx);
+                review_with_agent::open(workspace, pull_request, Some(on_started), window, cx);
             })
             .ok();
+    }
+
+    /// Clears a PR's updated indicator in the section for `repository_id`.
+    pub(super) fn mark_read_in_repository(
+        &mut self,
+        repository_id: RepositoryId,
+        number: u32,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(section_index) = self
+            .sections
+            .iter()
+            .position(|section| section.id == repository_id)
+        {
+            self.mark_pull_request_read(section_index, number, cx);
+        }
+    }
+
+    /// Clears a PR's updated indicator in every section whose repository is
+    /// `remote` on the host at `base_url`, such as after reviewing it from its
+    /// pull request view.
+    pub fn mark_read_for_remote(
+        &mut self,
+        base_url: &str,
+        remote: &ParsedGitRemote,
+        number: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let matching = self
+            .sections
+            .iter()
+            .enumerate()
+            .filter(|(_, section)| {
+                section
+                    .host_context
+                    .as_ref()
+                    .is_some_and(|(provider, section_remote)| {
+                        section_remote.owner == remote.owner
+                            && section_remote.repo == remote.repo
+                            && provider.base_url().as_str() == base_url
+                    })
+            })
+            .map(|(section_index, _)| section_index)
+            .collect::<Vec<_>>();
+        for section_index in matching {
+            self.mark_pull_request_read(section_index, number, cx);
+        }
     }
 
     /// Checks out the pull request's source branch in the repository the row

@@ -61,6 +61,10 @@ impl PullRequestToReview {
     }
 }
 
+/// Runs once the user picks an agent and the thread starts, not when the
+/// picker is dismissed.
+pub type OnThreadStarted = Box<dyn FnOnce(&mut Window, &mut App)>;
+
 /// What the thread is for, once an agent is picked.
 struct ThreadRequest {
     title: SharedString,
@@ -69,12 +73,15 @@ struct ThreadRequest {
     /// Who asked, shown with the title above the agents. Not set for pull
     /// request reviews, which the user starts themselves.
     requested_by: Option<SharedString>,
+    on_started: Option<OnThreadStarted>,
 }
 
-/// Opens the agent picker for reviewing `pull_request`.
+/// Opens the agent picker for reviewing `pull_request`. `on_started` runs
+/// if the user picks an agent, such as to mark the pull request read.
 pub fn open(
     workspace: &mut Workspace,
     pull_request: PullRequestToReview,
+    on_started: Option<OnThreadStarted>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
@@ -83,6 +90,7 @@ pub fn open(
         placeholder: format!("Review #{} with an agent…", pull_request.number).into(),
         prompt: pull_request.prompt(),
         requested_by: None,
+        on_started,
     };
     open_picker(workspace, request, window, cx);
 }
@@ -95,6 +103,7 @@ pub fn register(workspace: &mut Workspace) {
                 prompt: action.prompt.clone(),
                 placeholder: "Pick an agent…".into(),
                 requested_by: Some(action.requested_by.clone()),
+                on_started: None,
             };
             open_picker(workspace, request, window, cx);
         },
@@ -318,6 +327,9 @@ impl PickerDelegate for ReviewWithAgentDelegate {
         // Dispatched before the modal closes, while focus is still inside the
         // workspace that registers the handler.
         window.dispatch_action(Box::new(action), cx);
+        if let Some(on_started) = self.request.on_started.take() {
+            on_started(window, cx);
+        }
         self.modal.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
     }
 
@@ -382,14 +394,17 @@ mod tests {
             editor::init(cx);
         });
         let started = Rc::new(RefCell::new(Vec::new()));
+        let marked_read = Rc::new(RefCell::new(0));
         let (root, cx) = cx.add_window_view({
             let started = started.clone();
+            let marked_read = marked_read.clone();
             move |window, cx| {
                 let request = ThreadRequest {
                     title: "Fix 3 issues in panel.rs".into(),
                     prompt: "Fix them.".into(),
                     placeholder: "Pick an agent…".into(),
                     requested_by: Some("Codacy for Lathe".into()),
+                    on_started: Some(Box::new(move |_, _| *marked_read.borrow_mut() += 1)),
                 };
                 let agents = vec![
                     AgentChoice {
@@ -416,6 +431,7 @@ mod tests {
         cx.dispatch_action(menu::Confirm);
         cx.run_until_parked();
         assert_eq!(started.borrow().clone(), vec![None]);
+        assert_eq!(*marked_read.borrow(), 1, "picking an agent runs on_started");
 
         // Filtering for an external agent keeps who asked, and for what, in
         // view.
@@ -452,6 +468,7 @@ mod tests {
             started.borrow().clone(),
             vec![None, Some("claude-acp".to_string())]
         );
+        assert_eq!(*marked_read.borrow(), 1, "on_started runs once");
 
         // Dismissing starts nothing.
         cx.dispatch_action(menu::Cancel);

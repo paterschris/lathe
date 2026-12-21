@@ -132,9 +132,32 @@ impl PullRequestView {
             repository_name: self.remote.repo.as_ref().into(),
             host_name: self.provider.name().into(),
         };
+        // Reviewing it with an agent counts as reading it, in the panel too:
+        // a view opened from the picker didn't clear it there.
+        let workspace = self.workspace.clone();
+        let base_url = self.provider.base_url().to_string();
+        let remote = clone_remote(&self.remote);
+        let number = detail.number;
+        let on_started: crate::review_with_agent::OnThreadStarted = Box::new(move |_, cx| {
+            let Some(panel) = workspace
+                .upgrade()
+                .and_then(|workspace| workspace.read(cx).panel::<crate::PullRequestPanel>(cx))
+            else {
+                return;
+            };
+            panel.update(cx, |panel, cx| {
+                panel.mark_read_for_remote(&base_url, &remote, number, cx);
+            });
+        });
         self.workspace
             .update(cx, |workspace, cx| {
-                crate::review_with_agent::open(workspace, pull_request, window, cx);
+                crate::review_with_agent::open(
+                    workspace,
+                    pull_request,
+                    Some(on_started),
+                    window,
+                    cx,
+                );
             })
             .ok();
     }
