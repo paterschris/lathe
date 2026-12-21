@@ -44,10 +44,30 @@ pub(super) fn copy_database(
         let destination_database =
             sqlite::Database::open(&temporary, sqlite::OpenMode::ReadWriteCreate)?;
         source_database.backup_to(&destination_database)?;
+        forget_zed_identity(&destination_database)?;
     }
     fs::rename(&temporary, destination)
         .with_context(|| format!("moving {} into place", destination.display()))?;
     Ok(())
+}
+
+/// Key-value entries that identify stock Zed's installation (`installation_id`,
+/// and `device_id`, its older name) or the machine as Zed saw it (`system_id`).
+const ZED_IDENTITY_KEYS: &[&str] = &["installation_id", "device_id", "system_id"];
+
+/// Drops Zed's identifiers from Lathe's copy of a database, before the copy is
+/// moved into place, so Lathe makes its own on first launch. Kept, they would
+/// make Lathe and Zed share one ID and report a new Lathe install as returning.
+fn forget_zed_identity(database: &sqlite::Database) -> Result<()> {
+    if !database.has_table("kv_store")? {
+        return Ok(());
+    }
+    let keys = ZED_IDENTITY_KEYS
+        .iter()
+        .map(|key| format!("'{key}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    database.execute(&format!("DELETE FROM kv_store WHERE key IN ({keys})"))
 }
 
 /// Removes Lathe's migration rows from one of stock Zed's databases, so Zed

@@ -306,6 +306,73 @@ fn stable_catches_up_on_what_it_changed_after_betas_import() {
 }
 
 #[test]
+fn copied_databases_leave_zeds_identity_behind() {
+    let fixture = Fixture::new();
+    let kv_store = "CREATE TABLE kv_store (key TEXT PRIMARY KEY, value TEXT NOT NULL)";
+    let stable = fixture
+        .roots
+        .legacy_data
+        .join(database_relative_path("stable"));
+    create_database(
+        &stable,
+        &[
+            kv_store,
+            "INSERT INTO kv_store VALUES ('installation_id', 'zed-installation')",
+            "INSERT INTO kv_store VALUES ('device_id', 'zed-device')",
+            "INSERT INTO kv_store VALUES ('restore_window', 'kept')",
+        ],
+    );
+    let global = fixture
+        .roots
+        .legacy_data
+        .join(database_relative_path("global"));
+    create_database(
+        &global,
+        &[
+            kv_store,
+            "INSERT INTO kv_store VALUES ('system_id', 'zed-system')",
+            "INSERT INTO kv_store VALUES ('theme_installed', 'kept')",
+        ],
+    );
+    let threads = fixture.roots.legacy_data.join("threads/threads.db");
+    create_database(&threads, &["CREATE TABLE threads (id INTEGER)"]);
+    let before = legacy_snapshot(&fixture);
+
+    fixture.import();
+
+    let keys = |path: &Path| {
+        let database =
+            sqlite::Database::open(path, sqlite::OpenMode::ReadOnly).expect("open database");
+        let mut keys = Vec::new();
+        database
+            .query("SELECT key FROM kv_store ORDER BY key", |row| {
+                keys.push(row.text(0))
+            })
+            .expect("query");
+        keys
+    };
+    assert_eq!(
+        keys(&fixture.roots.data.join(database_relative_path("stable"))),
+        ["restore_window"]
+    );
+    assert_eq!(
+        keys(&fixture.roots.data.join(database_relative_path("global"))),
+        ["theme_installed"]
+    );
+    assert_eq!(
+        count_rows(&fixture.roots.data.join("threads/threads.db"), "threads"),
+        0
+    );
+    // Zed keeps its own identity.
+    assert_eq!(
+        keys(&stable),
+        ["device_id", "installation_id", "restore_window"]
+    );
+    assert_eq!(keys(&global), ["system_id", "theme_installed"]);
+    assert_eq!(legacy_snapshot(&fixture), before);
+}
+
+#[test]
 fn database_created_after_a_failed_copy_is_replaced_on_retry() {
     let fixture = Fixture::new();
     let relative = database_relative_path("global");
