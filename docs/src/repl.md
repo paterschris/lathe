@@ -51,7 +51,7 @@ You don't need a Quarto extension, but each cell's language needs a Jupyter kern
 
 If you run a cell whose extension is missing, you're offered the option to install it.
 
-If the file's front matter names a kernel with the `jupyter` key, cells in that kernel's language use it. The default name, `python3`, uses your project's Python environment.
+If the file's front matter names a kernel with the `jupyter` key, cells in that kernel's language use it. The default name, `python3`, uses your project's Python environment. A kernel you choose from the toolbar while the file is open takes priority until you quit.
 
 ### Multiple languages in one file
 

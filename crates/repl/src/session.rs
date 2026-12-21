@@ -638,6 +638,11 @@ impl Session {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn output_count(&self) -> usize {
+        self.blocks.len() + self.result_inlays.len()
+    }
+
     /// Removes output for code that is about to be replaced by a new run of `range`.
     pub fn clear_outputs_overlapping(&mut self, range: &Range<Anchor>, cx: &mut Context<Self>) {
         let Some(editor) = self.editor.upgrade() else {

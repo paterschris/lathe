@@ -30,6 +30,36 @@ pub(crate) fn is_executable_cell(buffer: &BufferSnapshot, content_row: u32) -> b
     })
 }
 
+/// Whether `target_row` is part of a fenced block, counting the fences themselves.
+pub(crate) fn is_in_fenced_block(buffer: &BufferSnapshot, target_row: u32) -> bool {
+    let mut open_fence: Option<(char, usize)> = None;
+    for row in 0..=target_row.min(buffer.max_point().row) {
+        let line = line(buffer, row);
+        let line = line.trim();
+        let fence = line.chars().next().filter(|c| matches!(c, '`' | '~'));
+        let Some(fence) = fence else {
+            continue;
+        };
+        let info = line.trim_start_matches(fence);
+        let length = line.len() - info.len();
+        match open_fence {
+            None if length >= 3 && !(fence == '`' && info.contains('`')) => {
+                open_fence = Some((fence, length));
+            }
+            Some((open, open_length))
+                if fence == open && length >= open_length && info.is_empty() =>
+            {
+                if row == target_row {
+                    return true;
+                }
+                open_fence = None;
+            }
+            _ => {}
+        }
+    }
+    open_fence.is_some()
+}
+
 /// The language written on the fence of the block whose content includes `content_row`,
 /// whether or not the editor knows that language.
 pub(crate) fn fence_language(buffer: &BufferSnapshot, content_row: u32) -> Option<String> {
@@ -150,6 +180,18 @@ mod tests {
             assert_eq!(fence_language(&snapshot, 1).as_deref(), expected, "{fence}");
             assert_eq!(fence_language(&snapshot, 3), None);
         }
+    }
+
+    #[gpui::test]
+    fn test_is_in_fenced_block(cx: &mut App) {
+        let snapshot = snapshot(
+            "prose\n````{python}\n```\n````\nprose ```inline```\n```inline``` prose\n~~~\ncode",
+            cx,
+        );
+        let rows = (0..=7)
+            .map(|row| is_in_fenced_block(&snapshot, row))
+            .collect::<Vec<_>>();
+        assert_eq!(rows, [false, true, true, true, false, false, true, true]);
     }
 
     #[gpui::test]

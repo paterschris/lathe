@@ -40,6 +40,9 @@ pub struct ReplStore {
     discovery_disabled: bool,
     /// Each worktree's chosen kernels with the language they were chosen for, oldest first.
     selected_kernels_for_worktree: HashMap<WorktreeId, Vec<(LanguageName, KernelSpecification)>>,
+    /// Kernels chosen while a particular file was open. Only these override a kernel the
+    /// file declares: a choice made in another file says nothing about this one.
+    selected_kernels_for_file: HashMap<(ProjectPath, LanguageName), KernelSpecification>,
     kernel_specifications_for_worktree: HashMap<WorktreeId, Vec<KernelSpecification>>,
     active_python_toolchain_for_worktree: HashMap<WorktreeId, SharedString>,
     remote_worktrees: HashSet<WorktreeId>,
@@ -79,6 +82,7 @@ impl ReplStore {
             _subscriptions: subscriptions,
             kernel_specifications_for_worktree: HashMap::default(),
             selected_kernels_for_worktree: HashMap::default(),
+            selected_kernels_for_file: HashMap::default(),
             active_python_toolchain_for_worktree: HashMap::default(),
             remote_worktrees: HashSet::default(),
             fetching_python_kernelspecs: HashMap::default(),
@@ -404,6 +408,24 @@ impl ReplStore {
                 })
             })
             .map(|(_, kernelspec)| kernelspec)
+    }
+
+    pub(crate) fn select_kernel_for_file(
+        &mut self,
+        path: ProjectPath,
+        language: LanguageName,
+        kernelspec: KernelSpecification,
+    ) {
+        self.selected_kernels_for_file
+            .insert((path, language), kernelspec);
+    }
+
+    pub(crate) fn selected_kernel_for_file(
+        &self,
+        path: ProjectPath,
+        language: LanguageName,
+    ) -> Option<&KernelSpecification> {
+        self.selected_kernels_for_file.get(&(path, language))
     }
 
     /// Finds a kernel by the name Jupyter knows it by, as written in document metadata.

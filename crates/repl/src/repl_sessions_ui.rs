@@ -374,10 +374,10 @@ mod tests {
         }
     }
 
-    #[gpui::test]
-    async fn test_refreshes_python_kernelspecs_when_buffer_language_changes(
+    async fn open_editor(
+        path: &str,
         cx: &mut TestAppContext,
-    ) {
+    ) -> (Entity<Buffer>, Arc<Language>, project::WorktreeId) {
         cx.update(|cx| {
             settings::init(cx);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
@@ -389,6 +389,7 @@ mod tests {
             path!("/project"),
             serde_json::json!({
                 "main.txt": "print('hi')",
+                "report.qmd": "```{python}\nprint('hi')\n```\n",
             }),
         )
         .await;
@@ -419,9 +420,7 @@ mod tests {
         cx.update(|cx| crate::init(fs, cx));
 
         let buffer = project
-            .update(cx, |project, cx| {
-                project.open_local_buffer(path!("/project/main.txt"), cx)
-            })
+            .update(cx, |project, cx| project.open_local_buffer(path, cx))
             .await
             .expect("failed to open buffer");
 
@@ -443,6 +442,21 @@ mod tests {
         });
         cx.run_until_parked();
 
+        (buffer, python, worktree_id)
+    }
+
+    #[gpui::test]
+    async fn test_refreshes_python_kernelspecs_for_quarto_files(cx: &mut TestAppContext) {
+        let (_buffer, _python, worktree_id) = open_editor(path!("/project/report.qmd"), cx).await;
+        let store = cx.update(|cx| ReplStore::global(cx));
+        assert!(cx.update(|cx| store.read(cx).has_python_kernelspecs(worktree_id)));
+    }
+
+    #[gpui::test]
+    async fn test_refreshes_python_kernelspecs_when_buffer_language_changes(
+        cx: &mut TestAppContext,
+    ) {
+        let (buffer, python, worktree_id) = open_editor(path!("/project/main.txt"), cx).await;
         let store = cx.update(|cx| ReplStore::global(cx));
         assert!(!cx.update(|cx| store.read(cx).has_python_kernelspecs(worktree_id)));
 
