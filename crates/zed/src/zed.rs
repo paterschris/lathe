@@ -6562,6 +6562,21 @@ mod tests {
         });
     }
 
+    /// The welcome page opens some features by action name, since their crates depend on
+    /// `workspace`. A renamed action would otherwise leave a card button that does nothing.
+    #[gpui::test]
+    async fn test_welcome_card_actions_exist(cx: &mut gpui::TestAppContext) {
+        init_keymap_test(cx);
+        cx.update(|cx| {
+            for name in workspace::welcome::lathe_card_action_names() {
+                assert!(
+                    cx.build_action(name, None).is_ok(),
+                    "welcome card action {name} isn't registered"
+                );
+            }
+        });
+    }
+
     /// Checks that action namespaces are the expected set. The purpose of this is to prevent typos
     /// and let you know when introducing a new namespace.
     #[gpui::test]

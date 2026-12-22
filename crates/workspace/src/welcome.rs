@@ -24,6 +24,9 @@ use zed_actions::{
     Extensions, OpenKeymap, OpenOnboarding, OpenSettings, assistant::ToggleFocus, command_palette,
 };
 
+mod lathe_features;
+pub use lathe_features::card_action_names as lathe_card_action_names;
+
 #[derive(PartialEq, Clone, Debug, Deserialize, Serialize, JsonSchema, Action)]
 #[action(namespace = welcome)]
 #[serde(transparent)]
@@ -42,7 +45,7 @@ pub struct OpenRecentFileEntry {
 actions!(
     zed,
     [
-        /// Show the Zed welcome screen
+        /// Show the Lathe welcome screen
         ShowWelcome
     ]
 );
@@ -257,6 +260,7 @@ pub struct WelcomePage {
     recent_workspaces: Option<Vec<RecentWorkspace>>,
     recent_files: Vec<PathBuf>,
     scroll_handle: ScrollHandle,
+    lathe_cards: lathe_features::LatheFeatureCards,
 }
 
 impl WelcomePage {
@@ -299,6 +303,7 @@ impl WelcomePage {
             .detach();
         }
 
+        let lathe_cards = lathe_features::LatheFeatureCards::new(&workspace, window, cx);
         WelcomePage {
             workspace,
             focus_handle,
@@ -306,6 +311,7 @@ impl WelcomePage {
             recent_workspaces: None,
             recent_files: Vec::new(),
             scroll_handle: ScrollHandle::new(),
+            lathe_cards,
         }
     }
 
@@ -484,6 +490,11 @@ impl Render for WelcomePage {
         let mut next_tab_index = first_section_entries + second_section.entries.len();
 
         let ai_enabled = AgentSettings::get_global(cx).enabled(cx);
+        // Built before the recent lists below, which borrow `self` until the page is drawn.
+        let lathe_cards = self.render_lathe_cards(next_tab_index, ai_enabled, cx);
+        if let Some((_, card_count)) = &lathe_cards {
+            next_tab_index += card_count;
+        }
 
         let recent_projects = self
             .recent_workspaces
@@ -571,6 +582,7 @@ impl Render for WelcomePage {
                                     ),
                             )
                             .child(first_section.render(Default::default(), &self.focus_handle))
+                            .when_some(lathe_cards, |this, (cards, _)| this.child(cards))
                             .child(second_section)
                             .when(showing_recent_files, |this| {
                                 this.child(self.render_recent_file_section(recent_files))
