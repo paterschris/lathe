@@ -2,9 +2,10 @@ use anyhow::{Context as _, Result};
 use buffer_diff::BufferDiff;
 use collections::{HashMap, HashSet};
 use editor::{
-    Anchor, Editor, EditorEvent, MultiBuffer,
+    Anchor, Editor, EditorEvent, MultiBuffer, SelectionEffects,
     display_map::{BlockContext, BlockPlacement, BlockProperties, BlockStyle, CustomBlockId},
     multibuffer_context_lines,
+    scroll::Autoscroll,
 };
 use git::{
     DiffCommentSide, GitHostAuth, GitHostingProvider, PATCH_OMITTED_MARKER, ParsedGitRemote,
@@ -51,8 +52,8 @@ use comment_rendering::{
     render_reviewer_chip,
 };
 use comment_threads::{
-    CommentThread, DiffFileMap, ThreadComment, base_from_patch, line_end_anchor, paths_match,
-    resolve_comment_threads,
+    CommentThread, DiffFileMap, ThreadComment, base_from_patch, find_reveal_file, line_end_anchor,
+    paths_match, resolve_comment_threads, reveal_row,
 };
 use diff_buffers::{PrDiffFile, build_buffer, build_buffer_diff};
 use diff_multibuffer::{
@@ -138,6 +139,15 @@ pub struct PullRequestView {
     /// Subscription to the current diff editor for its `AddPrCommentRequested`
     /// gutter events; re-created whenever the diff editor is (re)built.
     _diff_editor_subscription: Option<Subscription>,
+    /// Where to scroll the diff once it has loaded, from `reveal`.
+    pending_reveal: Option<RevealTarget>,
+}
+
+/// A changed file, and optionally a line in its new version, to scroll to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevealTarget {
+    pub path: String,
+    pub line: Option<u32>,
 }
 
 /// An open composer for a brand-new inline review comment anchored at a diff
@@ -198,9 +208,21 @@ impl PullRequestView {
             new_comment_in_flight: false,
             _new_comment_task: None,
             _diff_editor_subscription: None,
+            pending_reveal: None,
         };
         this.refresh(cx);
         this
+    }
+
+    /// Whether the last load failed outright, leaving nothing to show.
+    fn load_failed(&self) -> bool {
+        !self.loading && (self.error.is_some() || self.auth_error_host.is_some())
+    }
+
+    /// Scrolls the diff to `target`, once it has loaded if it hasn't yet.
+    pub fn reveal(&mut self, target: RevealTarget, cx: &mut Context<Self>) {
+        self.pending_reveal = Some(target);
+        cx.notify();
     }
 
     /// Opens a pull request in the active pane, or, when this workspace already
@@ -213,22 +235,33 @@ impl PullRequestView {
         number: u32,
         window: &mut Window,
         cx: &mut Context<Workspace>,
-    ) {
+    ) -> Entity<Self> {
+        if let Some(existing) = Self::find_open(workspace, provider.as_ref(), &remote, number, cx) {
+            workspace.activate_item(&existing, true, true, window, cx);
+            existing.update(cx, |view, cx| view.refresh(cx));
+            return existing;
+        }
+        let view = cx.new(|cx| Self::new(provider, remote, number, workspace.weak_handle(), cx));
+        workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+        view
+    }
+
+    /// This workspace's tab for pull request `number` of `remote`, if any.
+    fn find_open(
+        workspace: &Workspace,
+        provider: &(dyn GitHostingProvider + Send + Sync),
+        remote: &ParsedGitRemote,
+        number: u32,
+        cx: &App,
+    ) -> Option<Entity<Self>> {
         let base_url = provider.base_url();
-        let existing = workspace.items_of_type::<Self>(cx).find(|view| {
+        workspace.items_of_type::<Self>(cx).find(|view| {
             let view = view.read(cx);
             view.number == number
                 && view.remote.owner == remote.owner
                 && view.remote.repo == remote.repo
                 && view.provider.base_url() == base_url
-        });
-        if let Some(existing) = existing {
-            workspace.activate_item(&existing, true, true, window, cx);
-            existing.update(cx, |view, cx| view.refresh(cx));
-            return;
-        }
-        let view = cx.new(|cx| Self::new(provider, remote, number, workspace.weak_handle(), cx));
-        workspace.add_item_to_active_pane(Box::new(view), None, true, window, cx);
+        })
     }
 
     pub fn number(&self) -> u32 {
@@ -238,6 +271,77 @@ impl PullRequestView {
     pub fn remote(&self) -> &ParsedGitRemote {
         &self.remote
     }
+}
+
+/// The host and remote of the innermost repository open in `project` whose
+/// working directory holds `folder`, so a nested checkout gets its own
+/// remote rather than its parent's.
+pub fn pull_request_host(
+    project: &Project,
+    folder: &std::path::Path,
+    cx: &App,
+) -> Result<(Arc<dyn GitHostingProvider + Send + Sync>, ParsedGitRemote)> {
+    let repository = project
+        .git_store()
+        .read(cx)
+        .repositories()
+        .values()
+        .filter(|repository| {
+            folder.starts_with(&repository.read(cx).snapshot().work_directory_abs_path)
+        })
+        .max_by_key(|repository| {
+            repository
+                .read(cx)
+                .snapshot()
+                .work_directory_abs_path
+                .components()
+                .count()
+        })
+        .cloned()
+        .with_context(|| {
+            format!(
+                "{} isn't in a git repository open in this window",
+                folder.display()
+            )
+        })?;
+    let registry = git::GitHostingProviderRegistry::try_global(cx)
+        .context("no git hosting providers are available")?;
+    crate::pull_request_loader::remote_candidates(repository.read(cx))
+        .into_iter()
+        .find_map(|url| git::parse_git_remote_url(registry.clone(), &url))
+        .context("the repository's remotes aren't on a git host Lathe knows")
+}
+
+/// Opens pull request `number` of the repository holding `folder` and, when
+/// `target` is set, scrolls its diff there once it loads. Fails without
+/// opening anything when the repository or its host can't be found, so the
+/// caller (an extension) hears why.
+pub fn open_pull_request_at(
+    workspace: &mut Workspace,
+    folder: &std::path::Path,
+    number: u32,
+    target: Option<RevealTarget>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Result<()> {
+    let (provider, remote) = pull_request_host(workspace.project().read(cx), folder, cx)?;
+    // A tab that's already open (or still loading) is reused as it is, so
+    // stepping through a pull request's issues scrolls straight there instead
+    // of fetching the whole pull request again each time. One whose load
+    // failed is retried.
+    let reusable = PullRequestView::find_open(workspace, provider.as_ref(), &remote, number, cx)
+        .filter(|view| !view.read(cx).load_failed());
+    let view = match reusable {
+        Some(view) => {
+            workspace.activate_item(&view, true, true, window, cx);
+            view
+        }
+        None => PullRequestView::open_or_refresh(workspace, provider, remote, number, window, cx),
+    };
+    if let Some(target) = target {
+        view.update(cx, |view, cx| view.reveal(target, cx));
+    }
+    Ok(())
 }
 
 fn clone_remote(remote: &ParsedGitRemote) -> ParsedGitRemote {

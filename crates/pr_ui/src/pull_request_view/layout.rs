@@ -273,6 +273,64 @@ impl PullRequestView {
         self.diff_editor = Some(editor);
     }
 
+    /// Scrolls the diff to the target `reveal` asked for, once the diff has
+    /// loaded and its editor exists. When the load fails, the view already
+    /// says why, and the target is kept so a reload that works (such as after
+    /// reconnecting the account) still scrolls to it. A file a cleanly loaded
+    /// diff doesn't show gets a toast, so the request never silently does
+    /// nothing.
+    pub(super) fn apply_pending_reveal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.loading {
+            return;
+        }
+        let Some(target) = self.pending_reveal.as_ref() else {
+            return;
+        };
+        let file = find_reveal_file(
+            self.diff_file_maps.iter().map(|file| file.path.as_str()),
+            &target.path,
+        )
+        .and_then(|index| self.diff_file_maps.get(index));
+        let shown = file
+            .zip(self.diff_editor.clone())
+            .and_then(|(file, editor)| {
+                let multibuffer = self.diff_multibuffer.as_ref()?;
+                let row = reveal_row(file.full_content, &file.line_to_row, target.line);
+                let buffer = file.buffer.read(cx).snapshot();
+                let row = row.min(buffer.max_point().row);
+                let text_anchor = buffer.anchor_before(Point::new(row, 0));
+                let anchor = multibuffer
+                    .read(cx)
+                    .snapshot(cx)
+                    .anchor_in_buffer(text_anchor)?;
+                Some((editor, anchor))
+            });
+        let load_failed =
+            self.diff_error.is_some() || self.error.is_some() || self.auth_error_host.is_some();
+        let Some((editor, anchor)) = shown else {
+            if load_failed {
+                return;
+            }
+            let message: SharedString =
+                format!("{} isn't in the diff of PR #{}.", target.path, self.number).into();
+            self.pending_reveal = None;
+            // Deferred: this runs while the view renders.
+            let workspace = self.workspace.clone();
+            cx.defer(move |cx| surface_toast(&workspace, message, cx));
+            return;
+        };
+        self.pending_reveal = None;
+        editor.update(cx, |editor, cx| {
+            editor.change_selections(
+                SelectionEffects::scroll(Autoscroll::center()),
+                window,
+                cx,
+                |selections| selections.select_anchor_ranges([anchor..anchor]),
+            );
+        });
+        window.focus(&editor.focus_handle(cx), cx);
+    }
+
     /// Lists what the diff below leaves out, so a partial diff never reads as the
     /// whole pull request: a load error (when review comments still produced an
     /// editor), files the host didn't return, and files that couldn't be shown.
@@ -371,6 +429,7 @@ impl PullRequestView {
 impl Render for PullRequestView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_diff_editor(window, cx);
+        self.apply_pending_reveal(window, cx);
         if self.loading && self.detail.is_none() {
             return v_flex()
                 .size_full()

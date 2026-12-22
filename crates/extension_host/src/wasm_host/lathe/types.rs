@@ -289,6 +289,17 @@ pub trait LatheUiDelegate: Send + Sync + 'static {
     ) -> Result<()> {
         bail!("agent threads are not available here")
     }
+    /// Opens a pull request in Lathe's pull request view in `window`, the
+    /// window the user action came from, or the active window when that
+    /// isn't known.
+    fn open_pull_request(
+        &self,
+        _location: LathePullRequestLocation,
+        _window: Option<gpui::AnyWindowHandle>,
+        _cx: &mut AsyncApp,
+    ) -> Result<()> {
+        bail!("pull requests can't be opened here")
+    }
     /// Sends `workspace/executeCommand` to every running instance of the
     /// named language server that `extension_id` started, and resolves to
     /// how many accepted it.
@@ -545,6 +556,18 @@ pub struct LatheLocation {
     /// 0-based, converted from the API's 1-based numbers.
     pub row: Option<u32>,
     pub column: Option<u32>,
+}
+
+/// A pull request to open, as asked for by `pull-requests.open`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LathePullRequestLocation {
+    /// An absolute path in the repository's working directory.
+    pub folder: String,
+    pub number: u32,
+    /// A changed file, relative to the repository root.
+    pub path: Option<String>,
+    /// 1-based, in the pull request's version of `path`.
+    pub line: Option<u32>,
 }
 
 /// Changes to where an extension's UI appears, sent to the extension.

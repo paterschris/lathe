@@ -37,6 +37,7 @@ markdown.workspace = true
 menu.workspace = true
 parking_lot.workspace = true
 picker.workspace = true
+pr_ui.workspace = true
 postage.workspace = true
 project.workspace = true
 release_channel.workspace = true

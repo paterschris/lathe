@@ -304,6 +304,40 @@ pub(super) fn base_from_patch(head: &str, hunks: &[ParsedDiffHunk]) -> Option<Op
     Some(Some(text))
 }
 
+/// The buffer row to scroll to for new-file `line` of a diffed file. A
+/// patch-reconstructed file only holds its hunks, so a line outside them goes
+/// to the nearest line that is shown; scrolling near it beats the top of the
+/// file. No line, or no shown lines, means the top.
+pub(super) fn reveal_row(
+    full_content: bool,
+    line_to_row: &HashMap<u32, u32>,
+    line: Option<u32>,
+) -> u32 {
+    let Some(line) = line else {
+        return 0;
+    };
+    if full_content {
+        return line.saturating_sub(1);
+    }
+    line_to_row
+        .iter()
+        .min_by_key(|(shown, row)| (shown.abs_diff(line), **row))
+        .map_or(0, |(_, row)| *row)
+}
+
+/// The index of the diffed file `path` names. An exact match wins, so asking
+/// for `src/lib.rs` never lands on a root `lib.rs` listed earlier; only
+/// without one does the looser `paths_match` apply.
+pub(super) fn find_reveal_file<'a>(
+    mut paths: impl Iterator<Item = &'a str> + Clone,
+    path: &str,
+) -> Option<usize> {
+    paths
+        .clone()
+        .position(|candidate| candidate == path)
+        .or_else(|| paths.position(|candidate| paths_match(candidate, path)))
+}
+
 pub(super) fn paths_match(diff_path: &str, comment_path: &str) -> bool {
     if diff_path.is_empty() || comment_path.is_empty() {
         return false;

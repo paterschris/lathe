@@ -148,18 +148,7 @@ impl LatheUiDelegate for LatheUi {
         cx: &mut AsyncApp,
     ) -> Result<()> {
         cx.update(|cx| {
-            // The window the user acted in, not whichever is active now: the
-            // user may have switched windows while the extension worked.
-            let window = match window {
-                Some(window) => window
-                    .downcast::<MultiWorkspace>()
-                    .context("the window the request came from has no workspace")?,
-                None => {
-                    active_workspace(cx)
-                        .context("no open window to start the agent thread in")?
-                        .0
-                }
-            };
+            let window = action_window(window, "start the agent thread in", cx)?;
             let action = zed_actions::agent::StartThreadWithChosenAgent {
                 requested_by: extension_name.to_string().into(),
                 title: title.into(),
@@ -170,6 +159,43 @@ impl LatheUiDelegate for LatheUi {
                     window.dispatch_action(Box::new(action), cx);
                 })
                 .context("the window closed")
+        })
+    }
+
+    fn open_pull_request(
+        &self,
+        location: extension_host::wasm_host::lathe::LathePullRequestLocation,
+        window: Option<gpui::AnyWindowHandle>,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
+        cx.update(|cx| {
+            let window = action_window(window, "open the pull request in", cx)?;
+            let target = location
+                .path
+                .map(|path| pr_ui::pull_request_view::RevealTarget {
+                    path,
+                    line: location.line,
+                });
+            // Called directly, not through an action, so that a folder outside
+            // any repository or a host Lathe doesn't know reaches the extension
+            // as an error.
+            window
+                .update(cx, |multi_workspace, window, cx| {
+                    multi_workspace
+                        .workspace()
+                        .clone()
+                        .update(cx, |workspace, cx| {
+                            pr_ui::pull_request_view::open_pull_request_at(
+                                workspace,
+                                std::path::Path::new(&location.folder),
+                                location.number,
+                                target,
+                                window,
+                                cx,
+                            )
+                        })
+                })
+                .context("the window closed")?
         })
     }
 
@@ -397,5 +423,24 @@ pub(super) fn spawn_in_terminal(
         show_command: true,
         show_rerun: true,
         ..Default::default()
+    }
+}
+
+/// The window a user action came from, not whichever is active now: the user
+/// may have switched windows while the extension worked. The active window
+/// when the action's window isn't known. `purpose` finishes "no open window
+/// to …".
+fn action_window(
+    window: Option<gpui::AnyWindowHandle>,
+    purpose: &str,
+    cx: &mut App,
+) -> Result<gpui::WindowHandle<MultiWorkspace>> {
+    match window {
+        Some(window) => window
+            .downcast::<MultiWorkspace>()
+            .context("the window the request came from has no workspace"),
+        None => Ok(active_workspace(cx)
+            .with_context(|| format!("no open window to {purpose}"))?
+            .0),
     }
 }

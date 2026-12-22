@@ -460,6 +460,32 @@ interface agents {
     start-thread: func(title: string, prompt: string) -> result<_, string>;
 }
 
+/// Lathe's pull request view. Needs no capability, like opening a file.
+interface pull-requests {
+    record pull-request-location {
+        /// An absolute path in the working directory of the repository the
+        /// pull request belongs to, such as a folder open in the window.
+        /// Lathe finds the pull request's host from that repository's
+        /// remotes.
+        folder: string,
+        number: u32,
+        /// A file the pull request changes, relative to the repository root,
+        /// to scroll the diff to.
+        path: option<string>,
+        /// 1-based line in the pull request's version of `path`. A line the
+        /// diff doesn't show scrolls to the nearest one it does.
+        line: option<u32>,
+    }
+
+    /// Opens the pull request in Lathe's pull request view, in the window the
+    /// user acted in, scrolled to `path` and `line` once its diff loads.
+    /// Fails when `folder` isn't in a repository open in that window or the
+    /// repository's host isn't one Lathe knows. Only allowed while handling
+    /// something the user did: a command, a view event or a status item
+    /// click.
+    open: func(location: pull-request-location) -> result<_, string>;
+}
+
 /// Files in the folders open in Lathe on this machine, beyond the one file a
 /// command or event is about. Reading, finding, searching and watching need
 /// the `workspace:read` capability; editing needs `workspace:write`, and
@@ -748,6 +774,7 @@ world extension {
     import language-servers;
     import agents;
     import workspace;
+    import pull-requests;
     export view-handler;
     export file-handler;
 }

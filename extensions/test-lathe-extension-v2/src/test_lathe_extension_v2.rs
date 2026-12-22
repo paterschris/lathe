@@ -140,6 +140,11 @@ impl zed::Extension for TestLatheExtensionV2 {
                     Ok(()) => "allowed",
                     Err(_) => "refused",
                 };
+            let pull_request_from_event =
+                match lathe_extension_api::open_pull_request("/work/lathe", 1, None, None) {
+                    Ok(()) => "allowed",
+                    Err(_) => "refused",
+                };
             let mut view = ViewBuilder::column();
             view.text(
                 &format!(
@@ -151,6 +156,10 @@ impl zed::Extension for TestLatheExtensionV2 {
             )
             .text(
                 &format!("agent_from_event={agent_from_event}"),
+                TextStyle::Body,
+            )
+            .text(
+                &format!("pull_request_from_event={pull_request_from_event}"),
                 TextStyle::Body,
             );
             lathe_extension_api::update_view("file-events", &view.build())
@@ -381,6 +390,27 @@ impl zed::Extension for TestLatheExtensionV2 {
             lathe_extension_api::start_agent_thread("", "No title")
         })
         .expect("registering ask-agent-badly");
+
+        lathe_extension_api::register_command("open-pull-request", "Open Pull Request", || {
+            lathe_extension_api::open_pull_request(
+                "/work/lathe",
+                67,
+                Some("crates/pr_ui/src/pr_ui.rs"),
+                Some(12),
+            )
+        })
+        .expect("registering open-pull-request");
+
+        for (id, folder, line) in [
+            ("open-pull-request-relative", "work/lathe", Some(3)),
+            ("open-pull-request-line-zero", "/work/lathe", Some(0)),
+            ("open-pull-request-elsewhere", "/elsewhere", None),
+        ] {
+            lathe_extension_api::register_command(id, id, move || {
+                lathe_extension_api::open_pull_request(folder, 1, Some("a.rs"), line)
+            })
+            .expect("registering a bad open-pull-request");
+        }
 
         lathe_extension_api::register_command("command-own-server", "Command Own Server", || {
             let accepted = lathe_extension_api::execute_language_server_command(

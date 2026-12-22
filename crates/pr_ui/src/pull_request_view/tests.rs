@@ -402,3 +402,139 @@ fn hunkless_entries_take_their_paths_from_the_git_header() {
 }
 
 mod build_diff;
+
+#[test]
+fn reveals_the_line_or_the_nearest_one_the_diff_shows() {
+    use super::reveal_row;
+    use collections::HashMap;
+
+    let empty = HashMap::default();
+    assert_eq!(
+        reveal_row(true, &empty, Some(40)),
+        39,
+        "full files hold every line"
+    );
+    assert_eq!(reveal_row(true, &empty, None), 0);
+
+    // A patch-only file holds new-file lines 10-12 and 50-51 as rows 0-4.
+    let line_to_row: HashMap<u32, u32> = [(10, 0), (11, 1), (12, 2), (50, 3), (51, 4)]
+        .into_iter()
+        .collect();
+    assert_eq!(reveal_row(false, &line_to_row, Some(11)), 1, "a shown line");
+    assert_eq!(
+        reveal_row(false, &line_to_row, Some(1)),
+        0,
+        "before every hunk"
+    );
+    assert_eq!(
+        reveal_row(false, &line_to_row, Some(45)),
+        3,
+        "nearer the second hunk"
+    );
+    assert_eq!(
+        reveal_row(false, &line_to_row, Some(31)),
+        2,
+        "a tie goes to the earlier row"
+    );
+    assert_eq!(reveal_row(false, &line_to_row, None), 0);
+    assert_eq!(reveal_row(false, &empty, Some(7)), 0, "nothing shown");
+}
+
+#[test]
+fn reveals_the_exact_file_before_a_looser_match() {
+    use super::find_reveal_file;
+
+    let paths = ["lib.rs", "src/lib.rs", "crates/app/src/main.rs"];
+    assert_eq!(
+        find_reveal_file(paths.iter().copied(), "src/lib.rs"),
+        Some(1),
+        "the exact path, not the root lib.rs listed first"
+    );
+    assert_eq!(find_reveal_file(paths.iter().copied(), "lib.rs"), Some(0));
+    assert_eq!(
+        find_reveal_file(paths.iter().copied(), "app/src/main.rs"),
+        Some(2),
+        "a suffix still finds a file when nothing matches exactly"
+    );
+    assert_eq!(find_reveal_file(paths.iter().copied(), "b.rs"), None);
+}
+
+#[gpui::test]
+async fn finds_the_host_of_the_innermost_repository(cx: &mut gpui::TestAppContext) {
+    use super::pull_request_host;
+    use project::{FakeFs, Project};
+    use serde_json::json;
+    use std::path::Path;
+    use util::path;
+
+    cx.update(|cx| {
+        zlog::init_test();
+        let settings = settings::SettingsStore::test(cx);
+        cx.set_global(settings);
+        git::GitHostingProviderRegistry::default_global(cx);
+        git_hosting_providers::init(cx);
+    });
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "app": {
+                ".git": {},
+                "src": { "main.rs": "" },
+                "vendor": { "lib": { ".git": {}, "lib.rs": "" } },
+            },
+            "private": { ".git": {}, "notes.md": "" },
+            "loose": { "a.rs": "" },
+        }),
+    )
+    .await;
+    fs.set_remote_for_repo(
+        Path::new(path!("/root/app/.git")),
+        "origin",
+        "git@github.com:acme/app.git",
+    );
+    fs.set_remote_for_repo(
+        Path::new(path!("/root/app/vendor/lib/.git")),
+        "origin",
+        "https://github.com/acme/lib",
+    );
+    fs.set_remote_for_repo(
+        Path::new(path!("/root/private/.git")),
+        "origin",
+        "ssh://git@git.internal.example/acme/private.git",
+    );
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+
+    let host = |folder: &str, cx: &mut gpui::TestAppContext| {
+        project.read_with(cx, |project, cx| {
+            pull_request_host(project, Path::new(folder), cx)
+                .map(|(provider, remote)| {
+                    format!("{} {}/{}", provider.name(), remote.owner, remote.repo)
+                })
+                .map_err(|error| format!("{error:#}"))
+        })
+    };
+    assert_eq!(host(path!("/root/app"), cx), Ok("GitHub acme/app".into()));
+    assert_eq!(
+        host(path!("/root/app/src"), cx),
+        Ok("GitHub acme/app".into())
+    );
+    assert_eq!(
+        host(path!("/root/app/vendor/lib"), cx),
+        Ok("GitHub acme/lib".into()),
+        "a nested checkout uses its own remote"
+    );
+    let unknown_host = host(path!("/root/private"), cx).expect_err("an unknown host");
+    assert!(
+        unknown_host.contains("git host Lathe knows"),
+        "{unknown_host}"
+    );
+    let no_repository = host(path!("/root/loose"), cx).expect_err("no repository");
+    assert!(
+        no_repository.contains("isn't in a git repository"),
+        "{no_repository}"
+    );
+}
