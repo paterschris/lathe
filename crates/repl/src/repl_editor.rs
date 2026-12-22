@@ -4,8 +4,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
-use editor::{Editor, MultiBufferOffset};
-use gpui::{App, Entity, WeakEntity, Window, prelude::*};
+use editor::{AnchorRangeExt as _, Editor, MultiBufferOffset};
+use gpui::{App, Entity, Task, TaskExt as _, WeakEntity, Window, prelude::*};
 use language::{BufferSnapshot, Language, LanguageName, Point, ToOffset as _};
 use project::{ProjectItem as _, ProjectPath, WorktreeId};
 use workspace::{Workspace, notifications::NotificationId};
@@ -295,6 +295,84 @@ pub fn run(
                 .newest_adjusted(&editor.display_snapshot(cx))
         })
         .range();
+
+    if let Some(rescan) = rescan_for_missing_kernels(&editor, selected_range.clone(), cx) {
+        // The file can be edited and the cursor moved before the scan finishes.
+        let snapshot = editor.read(cx).buffer().read(cx).snapshot(cx);
+        let selected_range =
+            snapshot.anchor_before(selected_range.start)..snapshot.anchor_after(selected_range.end);
+        let editor = editor.downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                rescan.await;
+                cx.update(|window, cx| {
+                    let Some(editor) = editor.upgrade() else {
+                        return Ok(());
+                    };
+                    let snapshot = editor.read(cx).buffer().read(cx).snapshot(cx);
+                    let selected_range = selected_range.to_point(&snapshot);
+                    run_range(editor, selected_range, move_down, window, cx)
+                })?
+            })
+            .detach_and_log_err(cx);
+        return Ok(());
+    }
+
+    run_range(editor, selected_range, move_down, window, cx)
+}
+
+/// Starts looking for kernels again if code in `range` has none to run on.
+fn rescan_for_missing_kernels(
+    editor: &Entity<Editor>,
+    range: Range<Point>,
+    cx: &mut App,
+) -> Option<Task<()>> {
+    let snapshot = buffer_snapshot(editor, cx)?;
+    let worktree_id = snapshot.file()?.worktree_id(cx);
+
+    let mut needs_kernel = false;
+    let mut needs_python = false;
+    for cell in unrunnable_cells(&snapshot, range.clone(), cx) {
+        if let UnrunnableCell::NeedsKernel { language } = cell {
+            needs_kernel = true;
+            needs_python |= language == "Python";
+        }
+    }
+    for runnable_range in runnable_ranges(&snapshot, range, cx).0 {
+        let Some(language) = kernel_language_at(&snapshot, runnable_range.start, cx)
+            .or_else(|| snapshot.language_at(runnable_range.start).cloned())
+        else {
+            continue;
+        };
+        let has_session = ReplStore::global(cx)
+            .read(cx)
+            .session_for_language(editor.entity_id(), &language, cx)
+            .is_some();
+        if !has_session && resolve_kernelspec(&snapshot, worktree_id, &language, cx).is_err() {
+            needs_kernel = true;
+            needs_python |= language.name() == "Python";
+        }
+    }
+    if !needs_kernel {
+        return None;
+    }
+
+    let python_project = needs_python
+        .then(|| editor.read(cx).project().cloned())
+        .flatten();
+    ReplStore::global(cx).update(cx, |store, cx| {
+        store.rescan_kernels(worktree_id, python_project, cx)
+    })
+}
+
+fn run_range(
+    editor: Entity<Editor>,
+    selected_range: Range<Point>,
+    move_down: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<()> {
+    let store = ReplStore::global(cx);
     let multibuffer = editor.read(cx).buffer().clone();
     let Some(buffer) = multibuffer.read(cx).as_singleton() else {
         return Ok(());
@@ -305,7 +383,10 @@ pub fn run(
     };
 
     let buffer_snapshot = buffer.read(cx).snapshot();
-    if let Some(cell) = unrunnable_cell(&buffer_snapshot, selected_range.clone(), cx) {
+    let unrunnable_cell = unrunnable_cells(&buffer_snapshot, selected_range.clone(), cx)
+        .into_iter()
+        .next();
+    if let Some(cell) = unrunnable_cell {
         explain_unrunnable_cell(&editor, project_path.worktree_id, cell, cx);
     }
     let (runnable_ranges, next_cell_point) = runnable_ranges(&buffer_snapshot, selected_range, cx);
@@ -435,15 +516,16 @@ enum UnrunnableCell {
     },
 }
 
-/// The first cell in `range` that the user could run after installing something.
-fn unrunnable_cell(
+/// The cells in `range` that the user could run after installing something.
+fn unrunnable_cells(
     buffer: &BufferSnapshot,
     range: Range<Point>,
     cx: &mut App,
-) -> Option<UnrunnableCell> {
+) -> Vec<UnrunnableCell> {
     if !is_document(buffer) {
-        return None;
+        return Vec::new();
     }
+    let mut cells = Vec::new();
     let is_quarto = is_quarto(buffer.language(), buffer.file());
     for content_range in injected_ranges(buffer, range) {
         let start = buffer.offset_to_point(content_range.start);
@@ -466,7 +548,7 @@ fn unrunnable_cell(
         let is_loaded = languages_at(buffer, content_range.start)
             .iter()
             .any(|loaded| loaded.name().as_ref() == language);
-        return Some(match cell_language.extension_id {
+        cells.push(match cell_language.extension_id {
             Some(extension_id) if !is_loaded => UnrunnableCell::NeedsExtension {
                 language,
                 extension_id,
@@ -474,7 +556,7 @@ fn unrunnable_cell(
             _ => UnrunnableCell::NeedsKernel { language },
         });
     }
-    None
+    cells
 }
 
 fn explain_unrunnable_cell(
@@ -2047,7 +2129,7 @@ mod tests {
         cx.update(|_, cx| {
             let snapshot = buffer_snapshot(editor, cx).unwrap();
             let range = Point::new(rows.start, 0)..Point::new(rows.end, 0);
-            unrunnable_cell(&snapshot, range, cx)
+            unrunnable_cells(&snapshot, range, cx).into_iter().next()
         })
     }
 
@@ -2220,5 +2302,62 @@ mod tests {
             cx.new(|cx| Editor::for_buffer(buffer, project, window, cx))
         });
         assert_eq!(toolbar(&reopened, 7, cx), "inactive py");
+    }
+
+    fn notification_count(editor: &Entity<Editor>, cx: &mut gpui::VisualTestContext) -> usize {
+        cx.update(|_, cx| {
+            let workspace = editor.read(cx).workspace().unwrap();
+            workspace.read(cx).notification_ids().len()
+        })
+    }
+
+    fn install_before_next_scan(
+        kernels: Vec<KernelSpecification>,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        cx.update(|_, cx| {
+            ReplStore::global(cx).update(cx, |store, _| {
+                store.set_kernelspecs_for_next_rescan(kernels);
+            });
+        });
+    }
+
+    #[gpui::test]
+    async fn test_finds_kernels_installed_while_open(cx: &mut gpui::TestAppContext) {
+        let python = kernelspec("py", "python");
+        let kernels = vec![python.clone()];
+        let (editor, cx) = open_document("report.qmd", MIXED_DOCUMENT, kernels, cx).await;
+
+        // Still nothing for R: the scan happens, then the user is told.
+        install_before_next_scan(vec![python.clone()], cx);
+        run_at(&editor, Point::new(9, 0)..Point::new(9, 0), cx).unwrap();
+        assert_eq!(notification_count(&editor, cx), 0);
+        cx.run_until_parked();
+        assert_eq!(notification_count(&editor, cx), 1);
+        assert!(session_names(&editor, cx).is_empty());
+
+        // The cell that was run is the one that runs, wherever the cursor goes meanwhile.
+        install_before_next_scan(vec![python, kernelspec("ir", "R")], cx);
+        run_at(&editor, Point::new(9, 0)..Point::new(9, 0), cx).unwrap();
+        select(&editor, Point::new(4, 0)..Point::new(4, 0), cx);
+        cx.run_until_parked();
+        assert_eq!(session_names(&editor, cx), ["ir"]);
+
+        // Code that has a kernel doesn't wait for a scan.
+        install_before_next_scan(Vec::new(), cx);
+        run_at(&editor, Point::new(4, 0)..Point::new(4, 0), cx).unwrap();
+        assert_eq!(session_names(&editor, cx), ["ir", "py"]);
+    }
+
+    #[gpui::test]
+    async fn test_finds_a_declared_kernel_installed_while_open(cx: &mut gpui::TestAppContext) {
+        let text = format!("---\njupyter: analysis\n---\n{MIXED_DOCUMENT}");
+        let python = kernelspec("py", "python");
+        let (editor, cx) = open_document("report.qmd", &text, vec![python.clone()], cx).await;
+        install_before_next_scan(vec![python, kernelspec("analysis", "python")], cx);
+        run_at(&editor, Point::new(7, 0)..Point::new(7, 0), cx).unwrap();
+        cx.run_until_parked();
+        assert_eq!(session_names(&editor, cx), ["analysis"]);
+        assert_eq!(notification_count(&editor, cx), 0);
     }
 }

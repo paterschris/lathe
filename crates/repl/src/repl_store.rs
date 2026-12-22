@@ -15,7 +15,7 @@ use language::{Language, LanguageName};
 use project::{Fs, Project, ProjectPath, WorktreeId};
 use remote::RemoteConnectionOptions;
 use settings::{Settings, SettingsStore};
-use util::rel_path::RelPath;
+use util::{ResultExt as _, rel_path::RelPath};
 
 use crate::kernels::{
     Kernel, PythonEnvKernelSpecification, list_remote_kernelspecs, local_kernel_specifications,
@@ -38,6 +38,8 @@ pub struct ReplStore {
     /// Suppresses kernel discovery. Discovery shells out to probe interpreters, which
     /// makes any test that renders a kernel selector non-deterministic.
     discovery_disabled: bool,
+    #[cfg(test)]
+    kernelspecs_for_next_rescan: Option<Vec<KernelSpecification>>,
     /// Each worktree's chosen kernels with the language they were chosen for, oldest first.
     selected_kernels_for_worktree: HashMap<WorktreeId, Vec<(LanguageName, KernelSpecification)>>,
     /// Kernels chosen while a particular file was open. Only these override a kernel the
@@ -79,6 +81,8 @@ impl ReplStore {
             kernelspecs_initialized: false,
             kernelspecs_loaded: false,
             discovery_disabled: false,
+            #[cfg(test)]
+            kernelspecs_for_next_rescan: None,
             _subscriptions: subscriptions,
             kernel_specifications_for_worktree: HashMap::default(),
             selected_kernels_for_worktree: HashMap::default(),
@@ -311,6 +315,41 @@ impl ReplStore {
         }
         self.kernelspecs_initialized = true;
         self.refresh_kernelspecs(cx).detach_and_log_err(cx);
+    }
+
+    /// Looks for kernels again, including Python environments in `python_project`.
+    ///
+    /// Nothing watches for kernels being installed, so this is how one that was added
+    /// while the app is open gets noticed. Returns `None` when discovery is off.
+    pub(crate) fn rescan_kernels(
+        &mut self,
+        worktree_id: WorktreeId,
+        python_project: Option<Entity<Project>>,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<()>> {
+        #[cfg(test)]
+        if let Some(kernelspecs) = self.kernelspecs_for_next_rescan.take() {
+            return Some(cx.spawn(async move |this, cx| {
+                this.update(cx, |this, cx| {
+                    this.set_kernel_specs_for_testing(kernelspecs, cx);
+                })
+                .ok();
+            }));
+        }
+        if self.discovery_disabled {
+            return None;
+        }
+
+        self.kernelspecs_initialized = true;
+        let kernels = self.refresh_kernelspecs(cx);
+        let python_environments = python_project
+            .map(|project| self.refresh_python_kernelspecs(worktree_id, &project, cx));
+        Some(cx.background_spawn(async move {
+            kernels.await.log_err();
+            if let Some(python_environments) = python_environments {
+                python_environments.await.log_err();
+            }
+        }))
     }
 
     pub fn refresh_kernelspecs(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
@@ -664,6 +703,11 @@ impl ReplStore {
         self.sessions.clear();
         futures::future::ready(())
     }
+    #[cfg(test)]
+    pub fn set_kernelspecs_for_next_rescan(&mut self, specs: Vec<KernelSpecification>) {
+        self.kernelspecs_for_next_rescan = Some(specs);
+    }
+
     #[cfg(test)]
     pub fn set_kernel_specs_for_testing(
         &mut self,
