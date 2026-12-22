@@ -11,7 +11,7 @@ engines:
     # function signatures come from upstream; restructuring them here would
     # conflict with every upstream merge. Lathe-owned code stays analyzed.
     exclude_paths:
-      - "gpui/**"
+      - "crates/agent_ui/src/completion_provider.rs"
       - "crates/hang_telemetry/src/hang_telemetry.rs"
       - "crates/http_proxy/src/proxy/connection.rs"
       - "crates/image_viewer/src/image_viewer.rs"
@@ -176,7 +176,6 @@ engines:
       - "crates/sandbox_linux/src/policy.rs"
       - "crates/sandbox_linux/src/sandbox_linux.rs"
       - "crates/sandbox_linux/src/supervisor.rs"
-      - "gpui/**"
       - "crates/search/src/search_bar.rs"
       - "crates/search/src/text_finder.rs"
       - "crates/search/src/text_finder/delegate.rs"
@@ -202,7 +201,6 @@ engines:
       - "crates/settings_ui/src/pages/tool_permissions_setup.rs"
       - "crates/shell_command_parser/src/shell_command_parser.rs"
       - "crates/streaming_diff/src/streaming_diff.rs"
-      - "gpui/**"
       - "crates/tab_switcher/src/tab_switcher.rs"
       - "crates/tab_switcher/src/tab_switcher_tests.rs"
       - "crates/tabular_data_preview/src/parser.rs"
@@ -257,3 +255,4 @@ engines:
       - "crates/vim/src/normal.rs"
       - "crates/vim/src/normal/change.rs"
       - "crates/vim/src/normal/delete.rs"
+      - "gpui/**"
