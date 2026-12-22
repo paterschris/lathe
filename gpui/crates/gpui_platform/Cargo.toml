@@ -1,0 +1,106 @@
+[package]
+name = "gpui_platform"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "Apache-2.0"
+description = "Selects the GPUI platform backend for the current target"
+repository.workspace = true
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/gpui_platform.rs"
+test = false
+doctest = false
+
+[features]
+default = ["multithreaded", "image"]
+image = ["gpui/image"]
+# Threads in the browser: needs a nightly toolchain and a cross-origin-isolated
+# page. Off, gpui_platform_web builds on stable.
+multithreaded = ["gpui_platform_web/multithreaded"]
+bench-support = ["gpui/bench-support", "gpui_platform_macos/bench-support", "gpui_platform_windows/bench-support", "gpui_renderer_wgpu/bench-support", "headless-renderer", "text-system"]
+font-kit = ["gpui_platform_macos/font-kit"]
+# `current_headless_renderer`: the platform's renderer, drawing into an offscreen texture.
+headless-renderer = ["gpui/headless-renderer", "gpui_platform_macos/headless-renderer", "gpui_platform_windows/headless-renderer", "gpui_renderer_wgpu/headless-renderer"]
+inspector = ["gpui/inspector"]
+# `current_text_system`: the platform's real text system, built without a `Platform`.
+text-system = ["font-kit", "gpui_renderer_wgpu"]
+test-support = ["gpui/test-support", "gpui_platform_macos/test-support", "gpui_platform_windows/test-support", "gpui_renderer_wgpu/test-support", "headless-renderer", "text-system"]
+runtime_shaders = ["gpui_platform_macos/runtime_shaders", "gpui_platform_ios/runtime_shaders"]
+wayland = ["gpui_platform_linux/wayland"]
+x11 = ["gpui_platform_linux/x11"]
+
+[[bench]]
+name = "atlas_upload"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
+name = "focus_cleanup"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
+name = "inspector_render"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
+name = "randomized_element_tree"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
+name = "primitives"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
+name = "dashboard_table"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
+name = "line_layout"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
+name = "realistic_ui"
+harness = false
+required-features = ["bench-support"]
+
+[dependencies]
+anyhow.workspace = true
+gpui.workspace = true
+
+[dev-dependencies]
+bench_metrics.workspace = true
+criterion.workspace = true
+# The integration tests use `current_text_system` and `current_headless_renderer`, and
+# `cargo test --workspace` doesn't enable features on its own. Not `test-support`: benchmarks
+# share dev-dependencies and must not build with it.
+gpui_platform = { workspace = true, features = ["headless-renderer", "text-system"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform_macos.workspace = true
+
+[target.'cfg(target_os = "ios")'.dependencies]
+gpui_platform_ios.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+gpui_platform_windows = { workspace = true, features = ["d3d11", "windows-manifest"] }
+
+[target.'cfg(all(any(target_os = "linux", target_os = "freebsd"), not(target_env = "ohos")))'.dependencies]
+gpui_platform_linux.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_renderer_wgpu = { workspace = true, optional = true }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+gpui_platform_web.workspace = true
+console_error_panic_hook.workspace = true

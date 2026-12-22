@@ -644,9 +644,10 @@ impl PickerDelegate for CommandPaletteDelegate {
                     .enumerate()
                     .map(|(ix, command)| StringMatchCandidate::new(ix, &command.name))
                     .collect::<Vec<_>>();
+                let candidates = Arc::new(candidates);
 
                 let mut matches = fuzzy_nucleo::match_strings_async(
-                    &candidates,
+                    candidates.clone(),
                     &query,
                     fuzzy_nucleo::StringMatchOptions {
                         max_results: fuzzy_nucleo::MaxResults::limit::<10_000>(),
@@ -659,7 +660,7 @@ impl PickerDelegate for CommandPaletteDelegate {
                 // coming from Zed type "zed: ...", so search with both.
                 if let Some(lathe_query) = lathe_namespace_query(&query) {
                     let lathe_matches = fuzzy_nucleo::match_strings_async(
-                        &candidates,
+                        candidates.clone(),
                         &lathe_query,
                         fuzzy_nucleo::StringMatchOptions {
                             max_results: fuzzy_nucleo::MaxResults::limit::<10_000>(),

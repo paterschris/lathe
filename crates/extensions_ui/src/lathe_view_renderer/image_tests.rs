@@ -7,7 +7,7 @@ use gpui::{ImageFormat, TestAppContext, VisualTestContext};
 fn svg(width: u32, height: u32) -> NodeKind {
     NodeKind::Image {
         image: ViewImage::new(
-            ImageFormat::Svg,
+            ImageFormat::SVG,
             format!(
                 r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}"/>"#
             )
@@ -139,7 +139,7 @@ async fn test_changed_image_replaces_old_once_decoded(cx: &mut TestAppContext) {
 async fn test_undecodable_image_shows_nothing_drawn(cx: &mut TestAppContext) {
     init_test(cx);
     let broken = NodeKind::Image {
-        image: ViewImage::new(ImageFormat::Png, b"not a png".to_vec()),
+        image: ViewImage::new(ImageFormat::PNG, b"not a png".to_vec()),
         alt: Some("A diagram".into()),
     };
     let (host, _views, _recorded, cx) = open(
@@ -206,7 +206,7 @@ async fn test_images_too_big_to_draw_are_refused_before_decoding(cx: &mut TestAp
     let svg_renderer = cx.update(|cx| cx.svg_renderer());
 
     let error = decode(
-        &ViewImage::new(ImageFormat::Png, HUGE_PNG.to_vec()),
+        &ViewImage::new(ImageFormat::PNG, HUGE_PNG.to_vec()),
         svg_renderer.clone(),
     )
     .err()
@@ -216,7 +216,7 @@ async fn test_images_too_big_to_draw_are_refused_before_decoding(cx: &mut TestAp
     let huge_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20000" height="20000"/>"#;
     assert!(
         decode(
-            &ViewImage::new(ImageFormat::Svg, huge_svg.to_vec()),
+            &ViewImage::new(ImageFormat::SVG, huge_svg.to_vec()),
             svg_renderer.clone()
         )
         .is_err(),
@@ -226,7 +226,7 @@ async fn test_images_too_big_to_draw_are_refused_before_decoding(cx: &mut TestAp
     // A big diagram is drawn at fewer pixels per point, but keeps its size.
     let big_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="6000" height="6000"/>"#;
     let decoded = decode(
-        &ViewImage::new(ImageFormat::Svg, big_svg.to_vec()),
+        &ViewImage::new(ImageFormat::SVG, big_svg.to_vec()),
         svg_renderer,
     )
     .expect("a big SVG is drawn");

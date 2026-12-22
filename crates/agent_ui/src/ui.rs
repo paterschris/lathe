@@ -1,6 +1,7 @@
 mod end_trial_upsell;
 mod hold_for_default;
 mod mention_crease;
+pub(crate) mod registry;
 #[allow(dead_code, unused_imports)]
 mod rules_to_skills_modal;
 mod sandbox_status_tooltip;

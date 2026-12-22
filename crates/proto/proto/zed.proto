@@ -529,11 +529,14 @@ message Envelope {
     ApplyGlobalSkillFileOperation apply_global_skill_file_operation = 504;
     ResourceApprovalRequest resource_approval_request = 505;
     ResourceApprovalResponse resource_approval_response = 506;
+    StageRemoteCommand stage_remote_command = 507;
+    StageRemoteCommandResponse stage_remote_command_response = 508;
+    ReleaseStagedCommand release_staged_command = 509;
     // Lathe-only messages, renumbered past upstream's range on each sync.
-    GitFileHistory git_file_history = 507;
-    GitFileHistoryResponse git_file_history_response = 508;
-    GitChangeToCommit git_change_to_commit = 509;
-    LoadRangeDiff load_range_diff = 510; // current max
+    GitFileHistory git_file_history = 510;
+    GitFileHistoryResponse git_file_history_response = 511;
+    GitChangeToCommit git_change_to_commit = 512;
+    LoadRangeDiff load_range_diff = 513; // current max
   }
 
   reserved 87 to 88;

@@ -109,6 +109,7 @@ async fn test_move_terminal_to_new_window_transfers_the_same_terminal(cx: &mut T
             )
         })
         .unwrap()
+        .await
         .unwrap();
     cx.run_until_parked();
 
@@ -172,6 +173,7 @@ async fn test_returning_a_floating_terminal_to_its_workspace(cx: &mut TestAppCon
             )
         })
         .unwrap()
+        .await
         .unwrap();
     cx.run_until_parked();
 
@@ -226,6 +228,7 @@ async fn test_a_floating_terminal_closes_when_its_source_is_gone(cx: &mut TestAp
             )
         })
         .unwrap()
+        .await
         .unwrap();
     cx.run_until_parked();
 
@@ -312,6 +315,7 @@ async fn test_a_move_and_return_preserves_terminal_state(cx: &mut TestAppContext
             )
         })
         .unwrap()
+        .await
         .unwrap();
     cx.run_until_parked();
 
@@ -415,6 +419,7 @@ async fn open_floating_window(
                 cx.new(|cx| MultiWorkspace::new(workspace, window, cx))
             })
         })
+        .await
         .unwrap();
     let floating_workspace = window
         .update(cx, |multi_workspace, _, _| {

@@ -257,7 +257,7 @@ fn test_depth_and_size_limits() {
 
 fn image(bytes: usize, alt: Option<&str>) -> NodeKind {
     NodeKind::Image {
-        image: ViewImage::new(gpui::ImageFormat::Png, vec![1; bytes]),
+        image: ViewImage::new(gpui::ImageFormat::PNG, vec![1; bytes]),
         alt: alt.map(Into::into),
     }
 }
@@ -304,9 +304,9 @@ fn test_images() {
 
 #[test]
 fn test_image_equality_and_debug() {
-    let first = ViewImage::new(gpui::ImageFormat::Svg, b"<svg/>".to_vec());
-    let same_bytes = ViewImage::new(gpui::ImageFormat::Svg, b"<svg/>".to_vec());
-    let other = ViewImage::new(gpui::ImageFormat::Svg, b"<svg></svg>".to_vec());
+    let first = ViewImage::new(gpui::ImageFormat::SVG, b"<svg/>".to_vec());
+    let same_bytes = ViewImage::new(gpui::ImageFormat::SVG, b"<svg/>".to_vec());
+    let other = ViewImage::new(gpui::ImageFormat::SVG, b"<svg></svg>".to_vec());
     assert_eq!(first, same_bytes);
     assert_eq!(first.id(), same_bytes.id());
     assert_ne!(first, other);

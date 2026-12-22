@@ -2970,10 +2970,14 @@ mod tests {
 
         // Each step alone fits the timeout, but not both together.
         let (first, second) = action_log.update(cx, |log, cx| {
-            let first =
-                log.run_in_order(move |_, cx| cx.background_executor().timer(step_time), cx);
-            let second =
-                log.run_in_order(move |_, cx| cx.background_executor().timer(step_time), cx);
+            let first = log.run_in_order(
+                move |_, cx| cx.background_spawn(cx.background_executor().timer(step_time)),
+                cx,
+            );
+            let second = log.run_in_order(
+                move |_, cx| cx.background_spawn(cx.background_executor().timer(step_time)),
+                cx,
+            );
             (first, second)
         });
         cx.executor().advance_clock(step_time);

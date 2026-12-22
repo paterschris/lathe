@@ -164,12 +164,12 @@ impl PickerDelegate for NotebookOutlineDelegate {
         let executor = cx.background_executor().clone();
         cx.spawn(async move |picker, cx| {
             let matches = fuzzy::match_strings(
-                &candidates,
+                Arc::new(candidates),
                 &query,
                 true,
                 true,
                 100,
-                &Default::default(),
+                Default::default(),
                 executor,
             )
             .await;

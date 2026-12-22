@@ -1,0 +1,30 @@
+[package]
+name = "gpui-macros"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "Apache-2.0"
+repository.workspace = true
+readme = "README.md"
+description = "Macros used by gpui"
+
+[lints]
+workspace = true
+
+[features]
+inspector = []
+
+[lib]
+path = "src/gpui_macros.rs"
+proc-macro = true
+doctest = true
+test = false
+
+[dependencies]
+heck.workspace = true
+proc-macro2.workspace = true
+quote.workspace = true
+syn = { workspace = true, default-features = true, features = ["full", "extra-traits", "visit-mut"] }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["inspector", "test-support"] }

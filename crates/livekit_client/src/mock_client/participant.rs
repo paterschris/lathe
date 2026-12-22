@@ -5,9 +5,8 @@ use crate::{
 };
 use anyhow::Result;
 use collections::HashMap;
-use gpui::{
-    AsyncApp, DevicePixels, ScreenCaptureSource, ScreenCaptureStream, SourceMetadata, size,
-};
+use gpui::{AsyncApp, DevicePixels, size};
+use screen_capture::{ScreenCaptureSource, ScreenCaptureStream, SourceMetadata};
 use std::sync::{Arc, atomic::AtomicU64};
 
 #[derive(Clone, Debug)]
@@ -188,7 +187,7 @@ impl ScreenCaptureStream for TestScreenCaptureStream {
             is_main: None,
             label: None,
             resolution: size(DevicePixels(1), DevicePixels(1)),
-            kind: gpui::SourceKind::Display,
+            kind: screen_capture::SourceKind::Display,
         })
     }
 }
@@ -218,6 +217,7 @@ impl ScreenCaptureStream for TestWaylandScreenCaptureStream {
             is_main: None,
             label: None,
             resolution: size(DevicePixels(1), DevicePixels(1)),
+            kind: screen_capture::SourceKind::Display,
         })
     }
 }

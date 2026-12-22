@@ -1,0 +1,20 @@
+[package]
+name = "gpui_refineable"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "Apache-2.0"
+repository.workspace = true
+readme = "README.md"
+description = "A macro for creating 'refinement' types that can be used to partially initialize or mutate a complex struct"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/refineable.rs"
+doctest = false
+test = false
+
+[dependencies]
+derive_refineable.workspace = true

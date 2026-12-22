@@ -23,6 +23,7 @@ async-tungstenite.workspace = true
 base64.workspace = true
 collections.workspace = true
 futures.workspace = true
+getrandom = { version = "0.4", features = ["sys_rng"] }
 gpui = { workspace = true, optional = true }
 gpui_util.workspace = true
 parking_lot.workspace = true
@@ -37,6 +38,7 @@ zstd.workspace = true
 
 [dev-dependencies]
 collections = { workspace = true, features = ["test-support"] }
+ctor.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 proto = { workspace = true, features = ["test-support"] }
 rsa = { workspace = true, features = ["pkcs1v15"] }

@@ -330,10 +330,10 @@ pub(super) fn to_lathe_view(
                 wit_views::NodeKind::Image(image) => NodeKind::Image {
                     image: ViewImage::new(
                         match image.format {
-                            wit_views::ImageFormat::Svg => gpui::ImageFormat::Svg,
-                            wit_views::ImageFormat::Png => gpui::ImageFormat::Png,
-                            wit_views::ImageFormat::Jpeg => gpui::ImageFormat::Jpeg,
-                            wit_views::ImageFormat::Webp => gpui::ImageFormat::Webp,
+                            wit_views::ImageFormat::Svg => gpui::ImageFormat::SVG,
+                            wit_views::ImageFormat::Png => gpui::ImageFormat::PNG,
+                            wit_views::ImageFormat::Jpeg => gpui::ImageFormat::JPEG,
+                            wit_views::ImageFormat::Webp => gpui::ImageFormat::WEBP,
                         },
                         image.data,
                     ),

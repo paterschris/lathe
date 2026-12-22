@@ -732,9 +732,7 @@ pub mod agent {
 }
 
 pub mod assistant {
-    use gpui::{Action, actions};
-    use schemars::JsonSchema;
-    use serde::Deserialize;
+    use gpui::actions;
 
     actions!(
         agent,
@@ -759,14 +757,6 @@ pub mod assistant {
             ManageSkills,
         ]
     );
-
-    /// Deploys the assistant interface with the specified configuration.
-    #[derive(Clone, Default, Deserialize, PartialEq, JsonSchema, Action)]
-    #[action(namespace = assistant)]
-    #[serde(deny_unknown_fields)]
-    pub struct InlineAssist {
-        pub prompt: Option<String>,
-    }
 }
 
 /// Opens the recent projects interface.
