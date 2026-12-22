@@ -596,34 +596,12 @@ impl GitHostingProvider for Github {
             .map(|user| SharedString::from(user.login.clone()))
             .collect();
         let mut detail = pr.into_detail()?;
-        // Resolved once and used for both "is this my PR" and "which reviewer is
-        // me". Best-effort: an unauthenticated or restricted token leaves it
-        // `None` and the header falls back to its author-agnostic layout.
-        let viewer_login = self
-            .fetch_authenticated_login(&auth, &http_client)
-            .await
-            .log_err()
-            .flatten();
-        detail.viewer_is_author = viewer_login
-            .as_deref()
-            .map(|login| login.eq_ignore_ascii_case(&detail.author_login));
-        // Reviews are best-effort: on failure the detail still renders, just
-        // without verdict/reviewers. One reviews fetch feeds both.
-        if let Some(reviews) = self
-            .fetch_reviews(remote, number, &auth, &http_client)
-            .await
-            .log_err()
-        {
-            let reviewers = build_github_reviewers(&reviews, &requested, viewer_login.as_deref());
-            detail.viewer_review = reviewers
-                .iter()
-                .find(|reviewer| reviewer.is_me)
-                .and_then(|reviewer| reviewer.verdict);
-            detail.reviewers = reviewers;
-        }
-        // Best-effort: how many commits the PR is behind its base branch. GitHub's
-        // compare endpoint reports `behind_by` = commits on base not reachable
-        // from head. A failure just leaves the indicator unset.
+        // The rest is best-effort and independent, so it's fetched at once:
+        // one after another, these requests kept the diff waiting seconds.
+        // Who the viewer is serves both "is this my PR" and "which reviewer
+        // is me"; failures leave the header in its author-agnostic layout,
+        // without reviewers, without a behind-by count, or saying checks are
+        // unknown rather than showing a false failure.
         let compare_url = format!(
             "{api}/repos/{owner}/{repo}/compare/{base}...{head}",
             owner = remote.owner,
@@ -631,7 +609,9 @@ impl GitHostingProvider for Github {
             base = detail.target_branch,
             head = detail.source_branch,
         );
-        detail.behind_by = async {
+        // GitHub's compare endpoint reports `behind_by`: commits on the base
+        // branch that the head can't reach.
+        let behind_by = async {
             let request = github_request(
                 GithubMethod::Get,
                 &compare_url,
@@ -643,17 +623,28 @@ impl GitHostingProvider for Github {
             let comparison: GithubComparison =
                 serde_json::from_slice(&bytes).context("parsing GitHub comparison")?;
             anyhow::Ok(comparison.behind_by)
+        };
+        let head_sha = detail.head_sha.clone();
+        let (viewer_login, reviews, behind_by, checks) = futures::join!(
+            self.fetch_authenticated_login(&auth, &http_client),
+            self.fetch_reviews(remote, number, &auth, &http_client),
+            behind_by,
+            self.fetch_checks(remote, &head_sha, &auth, &http_client),
+        );
+        let viewer_login = viewer_login.log_err().flatten();
+        detail.viewer_is_author = viewer_login
+            .as_deref()
+            .map(|login| login.eq_ignore_ascii_case(&detail.author_login));
+        if let Some(reviews) = reviews.log_err() {
+            let reviewers = build_github_reviewers(&reviews, &requested, viewer_login.as_deref());
+            detail.viewer_review = reviewers
+                .iter()
+                .find(|reviewer| reviewer.is_me)
+                .and_then(|reviewer| reviewer.verdict);
+            detail.reviewers = reviewers;
         }
-        .await
-        .log_err();
-        // Best-effort: a repository with no CI, or a token that cannot read
-        // checks, leaves this unset and the header says so rather than showing
-        // a false failure.
-        detail.checks = self
-            .fetch_checks(remote, &detail.head_sha.clone(), &auth, &http_client)
-            .await
-            .log_err()
-            .flatten();
+        detail.behind_by = behind_by.log_err();
+        detail.checks = checks.log_err().flatten();
         Ok(detail)
     }
 
