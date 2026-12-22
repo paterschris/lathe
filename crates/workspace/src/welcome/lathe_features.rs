@@ -1,13 +1,9 @@
 use std::sync::Mutex;
 
-use collections::HashSet;
-use db::kvp::KeyValueStore;
 use gpui::{
-    Action, App, Context, Entity, FocusHandle, Task, WeakEntity, Window, linear_color_stop,
-    linear_gradient,
+    Action, App, Context, Entity, Task, WeakEntity, Window, linear_color_stop, linear_gradient,
 };
 use project::Project;
-use telemetry::LatheFeature;
 use ui::{KeyBinding, prelude::*};
 use util::ResultExt;
 
@@ -15,9 +11,6 @@ use crate::{Open, Workspace, theme_customizer::OpenThemeCustomizer};
 
 use super::WelcomePage;
 
-/// Key-value store entry holding the cards whose feature has been used, as a JSON list of
-/// card labels. Used cards leave the page so the next feature can take their place.
-const USED_CARDS_KEY: &str = "welcome_lathe_cards_used";
 const MAX_CARDS: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,8 +56,7 @@ impl CardAction {
     }
 }
 
-/// In the order cards are offered. The first `MAX_CARDS` that apply and haven't been used
-/// are shown; using one lets the next take its place.
+/// In the order cards are offered. The first `MAX_CARDS` that apply are shown.
 const CARDS: &[CardSpec] = &[
     CardSpec {
         card: Card::AiAccounts,
@@ -143,7 +135,7 @@ pub fn card_action_names() -> Vec<&'static str> {
 }
 
 impl Card {
-    /// Fixed label for the usage event and the used-cards list.
+    /// Fixed label for the usage events.
     fn label(self) -> &'static str {
         match self {
             Card::AiAccounts => "ai_accounts",
@@ -155,23 +147,10 @@ impl Card {
             Card::MobileDevices => "mobile_devices",
         }
     }
-
-    fn feature(self) -> Option<LatheFeature> {
-        match self {
-            Card::AiAccounts => None,
-            Card::GitGraph => Some(LatheFeature::GitGraph),
-            Card::PullRequests => Some(LatheFeature::PullRequestReview),
-            Card::SearchEverywhere => Some(LatheFeature::SearchEverywhere),
-            Card::ThemeCustomizer => Some(LatheFeature::ThemeCustomizer),
-            Card::GitExplorer => Some(LatheFeature::GitExplorer),
-            Card::MobileDevices => Some(LatheFeature::MobileDevices),
-        }
-    }
 }
 
 /// Which "What Lathe adds" cards to show on the welcome page.
 pub(super) struct LatheFeatureCards {
-    used: HashSet<&'static str>,
     /// Filled in after construction: the page is often built while its workspace is
     /// being updated (Help > Show Welcome), when reading the workspace would panic.
     project: Option<Entity<Project>>,
@@ -185,70 +164,16 @@ impl LatheFeatureCards {
         window: &mut Window,
         cx: &mut Context<WelcomePage>,
     ) -> Self {
-        let used = KeyValueStore::global(cx)
-            .read_kvp(USED_CARDS_KEY)
-            .log_err()
-            .flatten()
-            .and_then(|json| serde_json::from_str::<Vec<String>>(&json).log_err())
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|label| {
-                CARDS
-                    .iter()
-                    .map(|spec| spec.card.label())
-                    .find(|known| *known == label)
-            })
-            .collect();
         Self {
-            used,
             project: None,
             is_mobile_project: false,
             _load_project: load_project(workspace.clone(), window, cx),
         }
     }
 
-    /// Adds features used anywhere this session, so their cards go even when the feature
-    /// wasn't opened from here, and saves the list when it grew.
-    fn sync_used_this_session(&mut self, cx: &App) {
-        let mut changed = false;
-        for feature in telemetry::lathe_features_used_this_session() {
-            if let Some(spec) = CARDS
-                .iter()
-                .find(|spec| spec.card.feature() == Some(feature))
-            {
-                changed |= self.used.insert(spec.card.label());
-            }
-        }
-        if changed {
-            self.save(cx);
-        }
-    }
-
-    fn mark_used(&mut self, card: Card, cx: &App) {
-        if self.used.insert(card.label()) {
-            self.save(cx);
-        }
-    }
-
-    fn save(&self, cx: &App) {
-        let mut labels: Vec<&str> = self.used.iter().copied().collect();
-        labels.sort_unstable();
-        let Some(json) = serde_json::to_string(&labels).log_err() else {
-            return;
-        };
-        let kvp = KeyValueStore::global(cx);
-        cx.background_spawn(async move {
-            kvp.write_kvp(USED_CARDS_KEY.to_string(), json)
-                .await
-                .log_err();
-        })
-        .detach();
-    }
-
     fn visible_cards(&self, ai_enabled: bool) -> Vec<&'static CardSpec> {
         let mut cards: Vec<&'static CardSpec> = CARDS
             .iter()
-            .filter(|spec| !self.used.contains(spec.card.label()))
             .filter(|spec| spec.card != Card::AiAccounts || ai_enabled)
             .filter(|spec| spec.card != Card::MobileDevices || self.is_mobile_project)
             .collect();
@@ -324,6 +249,25 @@ fn report_shown(card: Card) {
     telemetry::event!("Welcome Card Shown", card = card.label());
 }
 
+/// Runs a card's button. It must not run inside an update of the welcome page: opening a
+/// tab or a panel makes the pane deactivate the page, which panics while it's being
+/// updated. So it takes only the `App`, and the action is dispatched after this event.
+fn open_card(spec: &'static CardSpec, ready: bool, window: &mut Window, cx: &mut App) {
+    telemetry::event!(
+        "Welcome Card Clicked",
+        card = spec.card.label(),
+        ready = ready
+    );
+    let action = if ready {
+        spec.action.build(cx)
+    } else {
+        Some(Open::DEFAULT.boxed_clone())
+    };
+    if let Some(action) = action {
+        window.dispatch_action(action, cx);
+    }
+}
+
 impl WelcomePage {
     /// Whether the cards have the project and spotted the mobile project, for tests.
     #[cfg(test)]
@@ -337,7 +281,6 @@ impl WelcomePage {
         ai_enabled: bool,
         cx: &mut Context<Self>,
     ) -> Option<(AnyElement, usize)> {
-        self.lathe_cards.sync_used_this_session(cx);
         let has_repository = self
             .lathe_cards
             .project
@@ -370,8 +313,7 @@ impl WelcomePage {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = cx.theme().colors();
-        let action = spec.action.build(cx);
-        let key_binding = action.as_ref().filter(|_| ready).map(|action| {
+        let key_binding = spec.action.build(cx).filter(|_| ready).map(|action| {
             KeyBinding::for_action_in(action.as_ref(), &self.focus_handle, cx)
                 .size(rems_from_px(12_f32))
         });
@@ -380,7 +322,6 @@ impl WelcomePage {
         } else {
             "Open a Git Repository"
         };
-        let focus_handle: FocusHandle = self.focus_handle.clone();
 
         v_flex()
             .w_full()
@@ -417,38 +358,29 @@ impl WelcomePage {
                     .when_some(key_binding, |button, key_binding| {
                         button.key_binding(key_binding)
                     })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        telemetry::event!(
-                            "Welcome Card Clicked",
-                            card = spec.card.label(),
-                            ready = ready
-                        );
-                        if !ready {
-                            focus_handle.dispatch_action(&Open::DEFAULT, window, cx);
-                            return;
-                        }
-                        let Some(action) = spec.action.build(cx) else {
-                            return;
-                        };
-                        this.lathe_cards.mark_used(spec.card, cx);
-                        cx.notify();
-                        focus_handle.dispatch_action(action.as_ref(), window, cx);
-                    })),
+                    .on_click(move |_, window, cx| open_card(spec, ready, window, cx)),
             )
             .into_any_element()
     }
 }
 
+/// Runs a card's button the way a click does, for tests.
+#[cfg(test)]
+pub(crate) fn open_card_for_test(label: &str, window: &mut Window, cx: &mut App) {
+    let spec = CARDS
+        .iter()
+        .find(|spec| spec.card.label() == label)
+        .expect("card exists");
+    open_card(spec, true, window, cx);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use collections::HashSet;
 
-    fn cards_without_detection(
-        used: &[&'static str],
-        is_mobile_project: bool,
-    ) -> LatheFeatureCards {
+    fn cards_without_detection(is_mobile_project: bool) -> LatheFeatureCards {
         LatheFeatureCards {
-            used: used.iter().copied().collect(),
             project: None,
             is_mobile_project,
             _load_project: Task::ready(()),
@@ -464,10 +396,9 @@ mod tests {
     }
 
     #[test]
-    fn shows_the_first_five_unused_cards() {
-        let cards = cards_without_detection(&[], false);
+    fn shows_the_first_five_cards() {
         assert_eq!(
-            shown(&cards, true),
+            shown(&cards_without_detection(false), true),
             [
                 "ai_accounts",
                 "git_graph",
@@ -479,31 +410,19 @@ mod tests {
     }
 
     #[test]
-    fn used_cards_make_room_for_the_next_feature() {
-        let cards = cards_without_detection(&["git_graph", "search_everywhere"], false);
-        assert_eq!(
-            shown(&cards, true),
-            [
-                "ai_accounts",
-                "pr_review",
-                "theme_customizer",
-                "git_explorer"
-            ]
-        );
-    }
-
-    #[test]
     fn mobile_card_only_in_mobile_projects_and_first() {
-        assert!(!shown(&cards_without_detection(&[], false), true).contains(&"mobile_devices"));
+        assert!(!shown(&cards_without_detection(false), true).contains(&"mobile_devices"));
         assert_eq!(
-            shown(&cards_without_detection(&[], true), true)[0],
+            shown(&cards_without_detection(true), true)[0],
             "mobile_devices"
         );
     }
 
     #[test]
     fn ai_card_hidden_when_ai_is_off() {
-        assert!(!shown(&cards_without_detection(&[], false), false).contains(&"ai_accounts"));
+        let cards = shown(&cards_without_detection(false), false);
+        assert!(!cards.contains(&"ai_accounts"));
+        assert!(cards.contains(&"git_explorer"));
     }
 
     #[test]

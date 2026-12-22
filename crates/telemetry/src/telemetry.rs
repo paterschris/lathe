@@ -100,13 +100,12 @@ impl LatheFeature {
     }
 }
 
-static LATHE_FEATURES_USED: Mutex<Vec<LatheFeature>> = Mutex::new(Vec::new());
-
 /// Records that a Lathe feature was used. Only the first use of each feature in an app
 /// session is sent, so the event says which features a person uses, not how often, and
 /// call sites in hot paths stay cheap.
 pub fn lathe_feature_used(feature: LatheFeature) {
-    let Ok(mut reported) = LATHE_FEATURES_USED.lock() else {
+    static REPORTED: Mutex<Vec<LatheFeature>> = Mutex::new(Vec::new());
+    let Ok(mut reported) = REPORTED.lock() else {
         return;
     };
     if reported.contains(&feature) {
@@ -115,12 +114,4 @@ pub fn lathe_feature_used(feature: LatheFeature) {
     reported.push(feature);
     drop(reported);
     event!("Lathe Feature Used", feature = feature.label());
-}
-
-/// The Lathe features used so far in this app session, whether or not telemetry is on.
-pub fn lathe_features_used_this_session() -> Vec<LatheFeature> {
-    LATHE_FEATURES_USED
-        .lock()
-        .map(|used| used.clone())
-        .unwrap_or_default()
 }

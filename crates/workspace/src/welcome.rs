@@ -26,6 +26,8 @@ use zed_actions::{
 
 mod lathe_features;
 pub use lathe_features::card_action_names as lathe_card_action_names;
+#[cfg(test)]
+pub(crate) use lathe_features::open_card_for_test;
 
 #[derive(PartialEq, Clone, Debug, Deserialize, Serialize, JsonSchema, Action)]
 #[action(namespace = welcome)]
