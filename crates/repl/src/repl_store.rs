@@ -15,7 +15,7 @@ use language::{Language, LanguageName};
 use project::{Fs, Project, ProjectPath, WorktreeId};
 use remote::RemoteConnectionOptions;
 use settings::{Settings, SettingsStore};
-use util::rel_path::RelPath;
+use util::{ResultExt as _, rel_path::RelPath};
 
 use crate::kernels::{
     Kernel, PythonEnvKernelSpecification, list_remote_kernelspecs, local_kernel_specifications,
@@ -30,13 +30,21 @@ impl Global for GlobalReplStore {}
 pub struct ReplStore {
     fs: Arc<dyn Fs>,
     enabled: bool,
-    sessions: HashMap<EntityId, Entity<Session>>,
+    /// Each editor's sessions with the language they run, least recently used first.
+    sessions: HashMap<EntityId, Vec<(LanguageName, Entity<Session>)>>,
     kernel_specifications: Vec<KernelSpecification>,
     kernelspecs_initialized: bool,
+    kernelspecs_loaded: bool,
     /// Suppresses kernel discovery. Discovery shells out to probe interpreters, which
     /// makes any test that renders a kernel selector non-deterministic.
     discovery_disabled: bool,
-    selected_kernel_for_worktree: HashMap<WorktreeId, KernelSpecification>,
+    #[cfg(test)]
+    kernelspecs_for_next_rescan: Option<Vec<KernelSpecification>>,
+    /// Each worktree's chosen kernels with the language they were chosen for, oldest first.
+    selected_kernels_for_worktree: HashMap<WorktreeId, Vec<(LanguageName, KernelSpecification)>>,
+    /// Kernels chosen while a particular file was open. Only these override a kernel the
+    /// file declares: a choice made in another file says nothing about this one.
+    selected_kernels_for_file: HashMap<(ProjectPath, LanguageName), KernelSpecification>,
     kernel_specifications_for_worktree: HashMap<WorktreeId, Vec<KernelSpecification>>,
     active_python_toolchain_for_worktree: HashMap<WorktreeId, SharedString>,
     remote_worktrees: HashSet<WorktreeId>,
@@ -71,10 +79,14 @@ impl ReplStore {
             sessions: HashMap::default(),
             kernel_specifications: Vec::new(),
             kernelspecs_initialized: false,
+            kernelspecs_loaded: false,
             discovery_disabled: false,
+            #[cfg(test)]
+            kernelspecs_for_next_rescan: None,
             _subscriptions: subscriptions,
             kernel_specifications_for_worktree: HashMap::default(),
-            selected_kernel_for_worktree: HashMap::default(),
+            selected_kernels_for_worktree: HashMap::default(),
+            selected_kernels_for_file: HashMap::default(),
             active_python_toolchain_for_worktree: HashMap::default(),
             remote_worktrees: HashSet::default(),
             fetching_python_kernelspecs: HashMap::default(),
@@ -119,7 +131,7 @@ impl ReplStore {
     }
 
     pub fn sessions(&self) -> impl Iterator<Item = &Entity<Session>> {
-        self.sessions.values()
+        self.sessions.values().flatten().map(|(_, session)| session)
     }
 
     fn set_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -305,6 +317,41 @@ impl ReplStore {
         self.refresh_kernelspecs(cx).detach_and_log_err(cx);
     }
 
+    /// Looks for kernels again, including Python environments in `python_project`.
+    ///
+    /// Nothing watches for kernels being installed, so this is how one that was added
+    /// while the app is open gets noticed. Returns `None` when discovery is off.
+    pub(crate) fn rescan_kernels(
+        &mut self,
+        worktree_id: WorktreeId,
+        python_project: Option<Entity<Project>>,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<()>> {
+        #[cfg(test)]
+        if let Some(kernelspecs) = self.kernelspecs_for_next_rescan.take() {
+            return Some(cx.spawn(async move |this, cx| {
+                this.update(cx, |this, cx| {
+                    this.set_kernel_specs_for_testing(kernelspecs, cx);
+                })
+                .ok();
+            }));
+        }
+        if self.discovery_disabled {
+            return None;
+        }
+
+        self.kernelspecs_initialized = true;
+        let kernels = self.refresh_kernelspecs(cx);
+        let python_environments = python_project
+            .map(|project| self.refresh_python_kernelspecs(worktree_id, &project, cx));
+        Some(cx.background_spawn(async move {
+            kernels.await.log_err();
+            if let Some(python_environments) = python_environments {
+                python_environments.await.log_err();
+            }
+        }))
+    }
+
     pub fn refresh_kernelspecs(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
         let local_kernel_specifications = local_kernel_specifications(self.fs.clone());
         let wsl_kernel_specifications = wsl_kernel_specifications(cx.background_executor().clone());
@@ -336,6 +383,7 @@ impl ReplStore {
             if let Ok(specs) = all_specs {
                 this.update(cx, |this, cx| {
                     this.kernel_specifications = specs;
+                    this.kernelspecs_loaded = true;
                     cx.notify();
                 })
                 .ok();
@@ -348,6 +396,7 @@ impl ReplStore {
     pub fn set_active_kernelspec(
         &mut self,
         worktree_id: WorktreeId,
+        language: LanguageName,
         kernelspec: KernelSpecification,
         cx: &mut Context<Self>,
     ) {
@@ -355,7 +404,7 @@ impl ReplStore {
         // die with the process and the next launch fell back to auto-detection. Persist
         // by path rather than name: several environments share the name
         // "Python 3.12.13 (venv)", and only the path tells them apart.
-        let language = kernelspec.language().to_lowercase();
+        let kernel_language = kernelspec.language().to_lowercase();
         let path = kernelspec.path().to_string();
         settings::update_settings_file(self.fs.clone(), cx, move |settings, _| {
             settings
@@ -364,19 +413,85 @@ impl ReplStore {
                 .get_or_insert_default()
                 .kernel_selections
                 .get_or_insert_default()
-                .insert(language, path);
+                .insert(kernel_language, path);
         });
 
-        self.selected_kernel_for_worktree
-            .insert(worktree_id, kernelspec);
+        let selected_kernels = self
+            .selected_kernels_for_worktree
+            .entry(worktree_id)
+            .or_default();
+        selected_kernels.retain(|(selected_for, _)| *selected_for != language);
+        selected_kernels.push((language, kernelspec));
     }
 
     pub fn active_python_toolchain_path(&self, worktree_id: WorktreeId) -> Option<&SharedString> {
         self.active_python_toolchain_for_worktree.get(&worktree_id)
     }
 
-    pub fn selected_kernel(&self, worktree_id: WorktreeId) -> Option<&KernelSpecification> {
-        self.selected_kernel_for_worktree.get(&worktree_id)
+    /// The kernel chosen for `language`, or the latest choice when there is no language.
+    pub fn selected_kernel(
+        &self,
+        worktree_id: WorktreeId,
+        language: Option<&Language>,
+    ) -> Option<&KernelSpecification> {
+        let selected_kernels = self.selected_kernels_for_worktree.get(&worktree_id)?;
+        let Some(language) = language else {
+            return selected_kernels.last().map(|(_, kernelspec)| kernelspec);
+        };
+        selected_kernels
+            .iter()
+            .find(|(selected_for, _)| *selected_for == language.name())
+            .or_else(|| {
+                selected_kernels.iter().rev().find(|(_, kernelspec)| {
+                    language.matches_kernel_language(kernelspec.language().as_ref())
+                })
+            })
+            .map(|(_, kernelspec)| kernelspec)
+    }
+
+    pub(crate) fn select_kernel_for_file(
+        &mut self,
+        path: ProjectPath,
+        language: LanguageName,
+        kernelspec: KernelSpecification,
+    ) {
+        self.selected_kernels_for_file
+            .insert((path, language), kernelspec);
+    }
+
+    pub(crate) fn selected_kernel_for_file(
+        &self,
+        path: ProjectPath,
+        language: LanguageName,
+    ) -> Option<&KernelSpecification> {
+        self.selected_kernels_for_file.get(&(path, language))
+    }
+
+    /// Finds a kernel by the name Jupyter knows it by, as written in document metadata.
+    pub(crate) fn kernelspec_named(
+        &self,
+        worktree_id: WorktreeId,
+        name: &str,
+    ) -> Option<&KernelSpecification> {
+        self.kernel_specifications_for_worktree(worktree_id)
+            .find(|kernelspec| {
+                let kernel_name = match kernelspec {
+                    KernelSpecification::Jupyter(spec) => &spec.name,
+                    KernelSpecification::JupyterServer(spec) => &spec.name,
+                    KernelSpecification::SshRemote(spec) => &spec.name,
+                    KernelSpecification::WslRemote(spec) => &spec.name,
+                    KernelSpecification::PythonEnv(_) => return false,
+                };
+                kernel_name.eq_ignore_ascii_case(name)
+            })
+    }
+
+    pub(crate) fn is_discovering_kernels(&self, worktree_id: WorktreeId) -> bool {
+        !self.kernelspecs_loaded || self.fetching_python_kernelspecs.contains_key(&worktree_id)
+    }
+
+    pub(crate) fn kernelspecs_loaded(&self) -> bool {
+        self.kernelspecs_loaded
     }
 
     fn is_inside_worktree(&self, worktree_id: WorktreeId, spec: &KernelSpecification) -> bool {
@@ -425,8 +540,8 @@ impl ReplStore {
         language_at_cursor: Option<Arc<Language>>,
         cx: &App,
     ) -> Option<KernelSpecification> {
-        if let Some(selected) = self.selected_kernel_for_worktree.get(&worktree_id).cloned() {
-            return Some(selected);
+        if let Some(selected) = self.selected_kernel(worktree_id, language_at_cursor.as_deref()) {
+            return Some(selected.clone());
         }
 
         let language_at_cursor = language_at_cursor?;
@@ -507,23 +622,76 @@ impl ReplStore {
             .cloned()
     }
 
-    pub fn get_session(&self, entity_id: EntityId) -> Option<&Entity<Session>> {
-        self.sessions.get(&entity_id)
+    /// The session that runs `language` in an editor.
+    ///
+    /// Languages that share a kernel share a session, so TypeScript and JavaScript blocks
+    /// see each other's variables under Deno.
+    pub fn session_for_language(
+        &self,
+        editor_id: EntityId,
+        language: &Language,
+        cx: &App,
+    ) -> Option<&Entity<Session>> {
+        let sessions = self.sessions.get(&editor_id)?;
+        sessions
+            .iter()
+            .find(|(session_language, _)| *session_language == language.name())
+            .or_else(|| {
+                sessions.iter().rev().find(|(_, session)| {
+                    let kernel_language = session.read(cx).kernel_specification.language();
+                    language.matches_kernel_language(kernel_language.as_ref())
+                })
+            })
+            .map(|(_, session)| session)
     }
 
-    pub fn insert_session(&mut self, entity_id: EntityId, session: Entity<Session>) {
-        self.sessions.insert(entity_id, session);
+    pub fn latest_session(&self, editor_id: EntityId) -> Option<&Entity<Session>> {
+        let (_, session) = self.sessions.get(&editor_id)?.last()?;
+        Some(session)
     }
 
-    pub fn remove_session(&mut self, entity_id: EntityId) {
-        self.sessions.remove(&entity_id);
+    pub fn editor_sessions(&self, editor_id: EntityId) -> impl Iterator<Item = &Entity<Session>> {
+        self.sessions
+            .get(&editor_id)
+            .into_iter()
+            .flatten()
+            .map(|(_, session)| session)
+    }
+
+    pub fn insert_session(
+        &mut self,
+        editor_id: EntityId,
+        language: LanguageName,
+        session: Entity<Session>,
+    ) {
+        let sessions = self.sessions.entry(editor_id).or_default();
+        sessions.retain(|(session_language, _)| *session_language != language);
+        sessions.push((language, session));
+    }
+
+    pub fn mark_session_used(&mut self, editor_id: EntityId, session_id: EntityId) {
+        if let Some(sessions) = self.sessions.get_mut(&editor_id)
+            && let Some(index) = sessions
+                .iter()
+                .position(|(_, session)| session.entity_id() == session_id)
+        {
+            let session = sessions.remove(index);
+            sessions.push(session);
+        }
+    }
+
+    pub fn remove_session(&mut self, session_id: EntityId) {
+        self.sessions.retain(|_, sessions| {
+            sessions.retain(|(_, session)| session.entity_id() != session_id);
+            !sessions.is_empty()
+        });
     }
 
     fn shutdown_all_sessions(
         &mut self,
         cx: &mut Context<Self>,
     ) -> impl Future<Output = ()> + use<> {
-        for session in self.sessions.values() {
+        for (_, session) in self.sessions.values().flatten() {
             session.update(cx, |session, _cx| {
                 if let Kernel::RunningKernel(mut kernel) =
                     std::mem::replace(&mut session.kernel, Kernel::Shutdown)
@@ -535,6 +703,10 @@ impl ReplStore {
         self.sessions.clear();
         futures::future::ready(())
     }
+    #[cfg(test)]
+    pub fn set_kernelspecs_for_next_rescan(&mut self, specs: Vec<KernelSpecification>) {
+        self.kernelspecs_for_next_rescan = Some(specs);
+    }
 
     #[cfg(test)]
     pub fn set_kernel_specs_for_testing(
@@ -543,6 +715,7 @@ impl ReplStore {
         cx: &mut Context<Self>,
     ) {
         self.kernel_specifications = specs;
+        self.kernelspecs_loaded = true;
         cx.notify();
     }
 }

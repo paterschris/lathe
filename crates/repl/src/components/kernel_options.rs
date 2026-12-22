@@ -25,11 +25,14 @@ pub enum KernelPickerEntry {
     },
 }
 
-fn build_grouped_entries(store: &ReplStore, worktree_id: WorktreeId) -> Vec<KernelPickerEntry> {
+fn build_grouped_entries(
+    store: &ReplStore,
+    worktree_id: WorktreeId,
+    selected_kernel: Option<&KernelSpecification>,
+) -> Vec<KernelPickerEntry> {
     let mut entries = Vec::new();
     let mut recommended_entry: Option<KernelPickerEntry> = None;
     let mut found_selected = false;
-    let selected_kernel = store.selected_kernel(worktree_id);
 
     let mut python_envs = Vec::new();
     let mut jupyter_kernels = Vec::new();
@@ -180,6 +183,7 @@ where
     trigger: T,
     tooltip: TT,
     worktree_id: WorktreeId,
+    selected_kernelspec: Option<KernelSpecification>,
 }
 
 pub struct KernelPickerDelegate {
@@ -202,7 +206,13 @@ where
             trigger,
             tooltip,
             worktree_id,
+            selected_kernelspec: None,
         }
+    }
+
+    pub fn selected_kernelspec(mut self, kernelspec: Option<KernelSpecification>) -> Self {
+        self.selected_kernelspec = kernelspec;
+        self
     }
 
     pub fn with_handle(mut self, handle: PopoverMenuHandle<KernelPicker>) -> Self {
@@ -502,6 +512,7 @@ where
         let on_select: Rc<dyn Fn(KernelSpecification, &mut Window, &mut App)> =
             self.on_select.into();
         let worktree_id = self.worktree_id;
+        let selected_kernelspec = self.selected_kernelspec;
 
         // The picker is built when the menu opens, not here. Creating a `Picker` entity
         // spawns work to compute its matches, so doing it during render allocated an
@@ -511,8 +522,9 @@ where
                 let store = ReplStore::global(cx);
                 let store = store.read(cx);
 
-                let all_entries = build_grouped_entries(store, worktree_id);
-                let selected_kernelspec = store.active_kernelspec(worktree_id, None, cx);
+                let selected_kernelspec = selected_kernelspec.clone();
+                let all_entries =
+                    build_grouped_entries(store, worktree_id, selected_kernelspec.as_ref());
                 let selected_index = all_entries
                     .iter()
                     .position(|entry| {

@@ -2529,6 +2529,7 @@ impl NotebookEditor {
                         kernel_status.to_string()
                     )),
                 )
+                .selected_kernelspec(self.kernel_specification.clone())
                 .with_handle(kernel_picker_handle),
             )
             .child(
@@ -4167,7 +4168,7 @@ mod tests {
         });
         cx.update(|cx| {
             ReplStore::global(cx).update(cx, |store, cx| {
-                store.set_active_kernelspec(worktree_id, broken_spec, cx);
+                store.set_active_kernelspec(worktree_id, "Python".into(), broken_spec, cx);
             })
         });
 

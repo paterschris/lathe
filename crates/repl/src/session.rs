@@ -25,6 +25,9 @@ use editor::{
 };
 use project::InlayId;
 
+/// Shared by all sessions because one editor can show inlays from several of them.
+static NEXT_INLAY_ID: AtomicUsize = AtomicUsize::new(0);
+
 /// Marker types
 enum ReplExecutedRange {}
 
@@ -39,7 +42,15 @@ use jupyter_protocol::{
 use language::Point;
 use project::Fs;
 use settings::Settings as _;
-use std::{env::temp_dir, ops::Range, sync::Arc, time::Duration};
+use std::{
+    env::temp_dir,
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+    time::Duration,
+};
 use theme::ActiveTheme;
 use ui::{IconButtonShape, Tooltip, prelude::*};
 use util::ResultExt as _;
@@ -52,7 +63,6 @@ pub struct Session {
 
     blocks: HashMap<String, EditorBlock>,
     result_inlays: HashMap<String, (InlayId, Range<Anchor>, usize)>,
-    next_inlay_id: usize,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -256,7 +266,6 @@ impl Session {
             kernel: Kernel::StartingKernel(Task::ready(()).shared()),
             blocks: HashMap::default(),
             result_inlays: HashMap::default(),
-            next_inlay_id: 0,
             kernel_specification,
             _subscriptions: vec![subscription],
         };
@@ -267,7 +276,9 @@ impl Session {
 
     fn start_kernel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let kernel_language = self.kernel_specification.language();
-        let entity_id = self.editor.entity_id();
+        // Names the kernel's connection file. An editor can have several sessions, so its own
+        // id would make their kernels overwrite each other's file.
+        let entity_id = cx.entity_id();
 
         // For WSL Remote kernels, use project root instead of potentially temporary working directory
         // which causes .venv/bin/python checks to fail
@@ -527,8 +538,7 @@ impl Session {
             let end_point = code_range.end.to_point(&buffer);
             let inlay_position = buffer.anchor_after(end_point);
 
-            let inlay_id = self.next_inlay_id;
-            self.next_inlay_id += 1;
+            let inlay_id = NEXT_INLAY_ID.fetch_add(1, SeqCst);
 
             let inlay = Inlay::repl_result(inlay_id, inlay_position, format!("    {}", text));
 
@@ -559,11 +569,23 @@ impl Session {
         let inlays_to_remove: Vec<InlayId> =
             self.result_inlays.values().map(|(id, _, _)| *id).collect();
 
+        // Only this session's highlights: the editor may show other sessions' output too.
+        let gutter_ranges_to_remove: Vec<Range<Anchor>> = self
+            .blocks
+            .values()
+            .map(|block| block.code_range.clone())
+            .chain(
+                self.result_inlays
+                    .values()
+                    .map(|(_, code_range, _)| code_range.clone()),
+            )
+            .collect();
+
         self.editor
             .update(cx, |editor, cx| {
                 editor.remove_blocks(blocks_to_remove, None, cx);
                 editor.splice_inlays(&inlays_to_remove, vec![], cx);
-                editor.clear_gutter_highlights::<ReplExecutedRange>(cx);
+                remove_executed_ranges(editor, gutter_ranges_to_remove, cx);
             })
             .ok();
 
@@ -616,6 +638,53 @@ impl Session {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn output_count(&self) -> usize {
+        self.blocks.len() + self.result_inlays.len()
+    }
+
+    /// Removes output for code that is about to be replaced by a new run of `range`.
+    pub fn clear_outputs_overlapping(&mut self, range: &Range<Anchor>, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.upgrade() else {
+            return;
+        };
+
+        let mut blocks_to_remove: HashSet<CustomBlockId> = HashSet::default();
+        let mut inlays_to_remove: Vec<InlayId> = Vec::new();
+        let mut gutter_ranges_to_remove: Vec<Range<Anchor>> = Vec::new();
+
+        let buffer = editor.read(cx).buffer().read(cx).snapshot(cx);
+
+        self.blocks.retain(|_key, block| {
+            if range.overlaps(&block.code_range, &buffer) {
+                blocks_to_remove.insert(block.block_id);
+                gutter_ranges_to_remove.push(block.code_range.clone());
+                false
+            } else {
+                true
+            }
+        });
+
+        self.result_inlays
+            .retain(|_key, (inlay_id, inlay_range, _)| {
+                if range.overlaps(inlay_range, &buffer) {
+                    inlays_to_remove.push(*inlay_id);
+                    gutter_ranges_to_remove.push(inlay_range.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+
+        editor.update(cx, |editor, cx| {
+            editor.remove_blocks(blocks_to_remove, None, cx);
+            if !inlays_to_remove.is_empty() {
+                editor.splice_inlays(&inlays_to_remove, vec![], cx);
+            }
+            remove_executed_ranges(editor, gutter_ranges_to_remove, cx);
+        });
+    }
+
     pub fn execute(
         &mut self,
         code: String,
@@ -641,44 +710,7 @@ impl Session {
 
         let message: JupyterMessage = execute_request.into();
 
-        let mut blocks_to_remove: HashSet<CustomBlockId> = HashSet::default();
-        let mut inlays_to_remove: Vec<InlayId> = Vec::new();
-        let mut gutter_ranges_to_remove: Vec<Range<Anchor>> = Vec::new();
-
-        let buffer = editor.read(cx).buffer().read(cx).snapshot(cx);
-
-        self.blocks.retain(|_key, block| {
-            if anchor_range.overlaps(&block.code_range, &buffer) {
-                blocks_to_remove.insert(block.block_id);
-                false
-            } else {
-                true
-            }
-        });
-
-        self.result_inlays
-            .retain(|_key, (inlay_id, inlay_range, _)| {
-                if anchor_range.overlaps(inlay_range, &buffer) {
-                    inlays_to_remove.push(*inlay_id);
-                    gutter_ranges_to_remove.push(inlay_range.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-
-        self.editor
-            .update(cx, |editor, cx| {
-                editor.remove_blocks(blocks_to_remove, None, cx);
-                if !inlays_to_remove.is_empty() {
-                    editor.splice_inlays(&inlays_to_remove, vec![], cx);
-                }
-                if !gutter_ranges_to_remove.is_empty() {
-                    editor
-                        .remove_gutter_highlights::<ReplExecutedRange>(gutter_ranges_to_remove, cx);
-                }
-            })
-            .ok();
+        self.clear_outputs_overlapping(&anchor_range, cx);
 
         let status = match &self.kernel {
             Kernel::Restarting => ExecutionStatus::Restarting,
@@ -820,7 +852,7 @@ impl Session {
 
     pub fn kernel(&mut self, kernel: Kernel, cx: &mut Context<Self>) {
         if let Kernel::Shutdown = kernel {
-            cx.emit(SessionEvent::Shutdown(self.editor.clone()));
+            cx.emit(SessionEvent::Shutdown);
         }
 
         let kernel_status = KernelStatus::from(&kernel).to_string();
@@ -913,8 +945,22 @@ impl Session {
     }
 }
 
+fn remove_executed_ranges(
+    editor: &mut Editor,
+    mut ranges: Vec<Range<Anchor>>,
+    cx: &mut Context<Editor>,
+) {
+    if ranges.is_empty() {
+        return;
+    }
+    // `remove_gutter_highlights` walks both lists in order.
+    let snapshot = editor.buffer().read(cx).snapshot(cx);
+    ranges.sort_by(|a, b| a.start.cmp(&b.start, &snapshot));
+    editor.remove_gutter_highlights::<ReplExecutedRange>(ranges, cx);
+}
+
 pub enum SessionEvent {
-    Shutdown(WeakEntity<Editor>),
+    Shutdown,
 }
 
 impl EventEmitter<SessionEvent> for Session {}

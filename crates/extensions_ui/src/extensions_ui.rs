@@ -12,6 +12,7 @@ pub(crate) mod lathe_view_renderer;
 mod lathe_workspace;
 mod recommended_extensions;
 
+pub use extension_suggestions::suggest_extension;
 pub use lathe_preview::{AvailablePreview, OpenPreview as OpenExtensionPreview, matching_previews};
 
 use std::sync::OnceLock;

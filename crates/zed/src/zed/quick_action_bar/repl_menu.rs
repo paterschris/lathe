@@ -319,6 +319,8 @@ impl QuickActionBar {
         // is guarded and runs at most once.
         repl::ReplStore::global(cx).update(cx, |store, cx| store.ensure_kernelspecs(cx));
 
+        let selected_kernelspec = repl::selected_kernelspec(editor.downgrade(), cx);
+
         let menu_handle: PopoverMenuHandle<KernelPicker> = PopoverMenuHandle::default();
         KernelSelector::new(
             {
@@ -372,6 +374,7 @@ impl QuickActionBar {
                 ),
             Tooltip::text("Select Kernel"),
         )
+        .selected_kernelspec(selected_kernelspec)
         .with_handle(menu_handle)
         .into_any_element()
     }
