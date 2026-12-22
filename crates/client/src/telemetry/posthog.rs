@@ -83,6 +83,8 @@ fn exported_event(upstream_name: &str) -> Option<(&'static str, &'static [&'stat
         "Companion Pairing Started" => ("desktop_companion_pairing_started", &[]),
         "Companion Pairing Completed" => ("desktop_companion_pairing_completed", &["accepted"]),
         "Lathe Feature Used" => ("desktop_feature_used", &["feature"]),
+        "Welcome Card Shown" => ("desktop_welcome_card_shown", &["card"]),
+        "Welcome Card Clicked" => ("desktop_welcome_card_clicked", &["card", "ready"]),
         _ => return None,
     })
 }
@@ -462,5 +464,25 @@ mod tests {
         assert_eq!(events[0]["event"], "desktop_feature_used");
         assert_eq!(events[0]["properties"]["feature"], "git_graph");
         assert!(events[0]["properties"].get("path").is_none());
+    }
+
+    #[test]
+    fn exports_welcome_cards_with_their_label_and_readiness_only() {
+        let events = exported(&body(vec![
+            (
+                "Welcome Card Shown",
+                json!({ "card": "git_graph", "project": "/private/repo" }),
+            ),
+            (
+                "Welcome Card Clicked",
+                json!({ "card": "git_graph", "ready": false, "project": "/private/repo" }),
+            ),
+        ]));
+        assert_eq!(events[0]["event"], "desktop_welcome_card_shown");
+        assert_eq!(events[0]["properties"]["card"], "git_graph");
+        assert_eq!(events[1]["event"], "desktop_welcome_card_clicked");
+        assert_eq!(events[1]["properties"]["card"], "git_graph");
+        assert_eq!(events[1]["properties"]["ready"], false);
+        assert!(!Value::Array(events).to_string().contains("private"));
     }
 }

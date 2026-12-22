@@ -609,6 +609,15 @@ pub fn register(workspace: &mut Workspace) {
             panel.update(cx, |panel, cx| panel.focus_editor(&FocusEditor, window, cx));
         }
     });
+    // The panel handles this itself while focused; this covers dispatches from
+    // elsewhere, such as the welcome page.
+    workspace.register_action(|workspace, _: &ActivateExplorerTab, window, cx| {
+        if let Some(panel) = workspace.focus_panel::<GitPanel>(window, cx) {
+            panel.update(cx, |panel, cx| {
+                panel.set_active_tab(GitPanelTab::Explorer, window, cx)
+            });
+        }
+    });
     workspace.register_action(|workspace, _: &Toggle, window, cx| {
         if !workspace.toggle_panel_focus::<GitPanel>(window, cx) {
             workspace.close_panel::<GitPanel>(window, cx);
