@@ -214,6 +214,11 @@ impl PullRequestView {
         this
     }
 
+    /// Whether the last load failed outright, leaving nothing to show.
+    fn load_failed(&self) -> bool {
+        !self.loading && (self.error.is_some() || self.auth_error_host.is_some())
+    }
+
     /// Scrolls the diff to `target`, once it has loaded if it hasn't yet.
     pub fn reveal(&mut self, target: RevealTarget, cx: &mut Context<Self>) {
         self.pending_reveal = Some(target);
@@ -231,15 +236,7 @@ impl PullRequestView {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Entity<Self> {
-        let base_url = provider.base_url();
-        let existing = workspace.items_of_type::<Self>(cx).find(|view| {
-            let view = view.read(cx);
-            view.number == number
-                && view.remote.owner == remote.owner
-                && view.remote.repo == remote.repo
-                && view.provider.base_url() == base_url
-        });
-        if let Some(existing) = existing {
+        if let Some(existing) = Self::find_open(workspace, provider.as_ref(), &remote, number, cx) {
             workspace.activate_item(&existing, true, true, window, cx);
             existing.update(cx, |view, cx| view.refresh(cx));
             return existing;
@@ -247,6 +244,24 @@ impl PullRequestView {
         let view = cx.new(|cx| Self::new(provider, remote, number, workspace.weak_handle(), cx));
         workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
         view
+    }
+
+    /// This workspace's tab for pull request `number` of `remote`, if any.
+    fn find_open(
+        workspace: &Workspace,
+        provider: &(dyn GitHostingProvider + Send + Sync),
+        remote: &ParsedGitRemote,
+        number: u32,
+        cx: &App,
+    ) -> Option<Entity<Self>> {
+        let base_url = provider.base_url();
+        workspace.items_of_type::<Self>(cx).find(|view| {
+            let view = view.read(cx);
+            view.number == number
+                && view.remote.owner == remote.owner
+                && view.remote.repo == remote.repo
+                && view.provider.base_url() == base_url
+        })
     }
 
     pub fn number(&self) -> u32 {
@@ -310,7 +325,19 @@ pub fn open_pull_request_at(
     cx: &mut Context<Workspace>,
 ) -> Result<()> {
     let (provider, remote) = pull_request_host(workspace.project().read(cx), folder, cx)?;
-    let view = PullRequestView::open_or_refresh(workspace, provider, remote, number, window, cx);
+    // A tab that's already open (or still loading) is reused as it is, so
+    // stepping through a pull request's issues scrolls straight there instead
+    // of fetching the whole pull request again each time. One whose load
+    // failed is retried.
+    let reusable = PullRequestView::find_open(workspace, provider.as_ref(), &remote, number, cx)
+        .filter(|view| !view.read(cx).load_failed());
+    let view = match reusable {
+        Some(view) => {
+            workspace.activate_item(&view, true, true, window, cx);
+            view
+        }
+        None => PullRequestView::open_or_refresh(workspace, provider, remote, number, window, cx),
+    };
     if let Some(target) = target {
         view.update(cx, |view, cx| view.reveal(target, cx));
     }
