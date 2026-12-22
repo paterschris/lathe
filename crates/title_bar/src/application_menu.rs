@@ -1,4 +1,4 @@
-use gpui::{Action, Entity, OwnedMenu, OwnedMenuItem, Subscription, actions};
+use gpui::{Action, Entity, Menu, MenuItem, Subscription, actions};
 use project::DisableAiSettings;
 use settings::{Settings, SettingsStore};
 use workspace::AccessibleMode;
@@ -40,7 +40,7 @@ pub enum ActivateDirection {
 
 #[derive(Clone)]
 struct MenuEntry {
-    menu: OwnedMenu,
+    menu: Menu,
     handle: PopoverMenuHandle<ContextMenu>,
 }
 
@@ -79,7 +79,7 @@ impl ApplicationMenu {
         }
     }
 
-    fn build_entries(menus: Vec<OwnedMenu>) -> SmallVec<[MenuEntry; 8]> {
+    fn build_entries(menus: Vec<Menu>) -> SmallVec<[MenuEntry; 8]> {
         menus
             .into_iter()
             .map(|menu| MenuEntry {
@@ -89,22 +89,22 @@ impl ApplicationMenu {
             .collect()
     }
 
-    fn sanitize_menu_items(items: Vec<OwnedMenuItem>) -> Vec<OwnedMenuItem> {
+    fn sanitize_menu_items(items: Vec<MenuItem>) -> Vec<MenuItem> {
         let mut cleaned = Vec::new();
         let mut last_was_separator = false;
 
         for item in items {
             match item {
-                OwnedMenuItem::Separator => {
+                MenuItem::Separator => {
                     if !last_was_separator {
                         cleaned.push(item);
                         last_was_separator = true;
                     }
                 }
-                OwnedMenuItem::Submenu(submenu) => {
+                MenuItem::Submenu(submenu) => {
                     // Skip empty submenus
                     if !submenu.items.is_empty() {
-                        cleaned.push(OwnedMenuItem::Submenu(submenu));
+                        cleaned.push(MenuItem::Submenu(submenu));
                         last_was_separator = false;
                     }
                 }
@@ -116,32 +116,32 @@ impl ApplicationMenu {
         }
 
         // Remove trailing separator
-        if let Some(OwnedMenuItem::Separator) = cleaned.last() {
+        if let Some(MenuItem::Separator) = cleaned.last() {
             cleaned.pop();
         }
 
         cleaned
     }
 
-    fn add_menu_items(menu: ContextMenu, items: Vec<OwnedMenuItem>) -> ContextMenu {
+    fn add_menu_items(menu: ContextMenu, items: Vec<MenuItem>) -> ContextMenu {
         Self::sanitize_menu_items(items)
             .into_iter()
             .fold(menu, |menu, item| match item {
-                OwnedMenuItem::Separator => menu.separator(),
-                OwnedMenuItem::Action {
+                MenuItem::Separator => menu.separator(),
+                MenuItem::Action {
                     name,
                     action,
                     checked,
                     disabled,
                     ..
                 } => menu.action_checked_with_disabled(name, action, checked, disabled),
-                OwnedMenuItem::Submenu(submenu) => {
+                MenuItem::Submenu(submenu) => {
                     let items = submenu.items;
                     menu.submenu(submenu.name, move |menu, _window, _cx| {
                         Self::add_menu_items(menu, items.clone())
                     })
                 }
-                OwnedMenuItem::SystemMenu(_) => {
+                MenuItem::SystemMenu(_) => {
                     // A system menu doesn't make sense in this context, so ignore it
                     menu
                 }
@@ -363,7 +363,7 @@ impl Render for ApplicationMenu {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Action, Menu, MenuItem, OwnedMenu, OwnedMenuItem, TestAppContext, UpdateGlobal};
+    use gpui::{Action, Menu, MenuItem, TestAppContext, UpdateGlobal};
     use project::DisableAiSettings;
     use settings::{Settings, SettingsStore};
 
@@ -378,12 +378,12 @@ mod tests {
         });
     }
 
-    fn owned_menu(name: &str, item_name: &str) -> OwnedMenu {
-        OwnedMenu {
-            name: name.into(),
+    fn owned_menu(name: &str, item_name: &str) -> Menu {
+        Menu {
+            name: name.to_string().into(),
             disabled: false,
-            items: vec![OwnedMenuItem::Action {
-                name: item_name.to_string(),
+            items: vec![MenuItem::Action {
+                name: item_name.to_string().into(),
                 action: OpenApplicationMenu(String::new()).boxed_clone(),
                 os_action: None,
                 checked: false,
@@ -395,9 +395,11 @@ mod tests {
     fn has_item(entries: &[MenuEntry], menu_name: &str, item_name: &str) -> bool {
         entries.iter().any(|entry| {
             entry.menu.name == menu_name
-                && entry.menu.items.iter().any(
-                    |item| matches!(item, OwnedMenuItem::Action { name, .. } if name == item_name),
-                )
+                && entry
+                    .menu
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, MenuItem::Action { name, .. } if name == item_name))
         })
     }
 

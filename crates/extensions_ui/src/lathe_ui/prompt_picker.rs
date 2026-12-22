@@ -132,12 +132,12 @@ impl PickerDelegate for ExtensionPromptDelegate {
                     .collect()
             } else {
                 match_strings(
-                    &candidates,
+                    Arc::new(candidates),
                     &query,
                     false,
                     true,
                     100,
-                    &Default::default(),
+                    Default::default(),
                     background,
                 )
                 .await

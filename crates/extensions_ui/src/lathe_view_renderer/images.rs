@@ -26,9 +26,11 @@ pub(super) const MAX_IMAGE_PIXELS: u64 = 32 * 1024 * 1024;
 const MIN_SVG_SCALE: f32 = 0.5;
 
 pub(super) fn decode(image: &ViewImage, svg_renderer: SvgRenderer) -> anyhow::Result<DecodedImage> {
-    match image.format() {
-        ImageFormat::Svg => decode_svg(image.bytes(), &svg_renderer),
-        format => decode_raster(image, format, svg_renderer),
+    let format = image.format();
+    if format == ImageFormat::SVG {
+        decode_svg(image.bytes(), &svg_renderer)
+    } else {
+        decode_raster(image, format, svg_renderer)
     }
 }
 
@@ -39,11 +41,14 @@ fn decode_raster(
     format: ImageFormat,
     svg_renderer: SvgRenderer,
 ) -> anyhow::Result<DecodedImage> {
-    let header_format = match format {
-        ImageFormat::Png => image::ImageFormat::Png,
-        ImageFormat::Jpeg => image::ImageFormat::Jpeg,
-        ImageFormat::Webp => image::ImageFormat::WebP,
-        other => anyhow::bail!("{other:?} images aren't supported"),
+    let header_format = if format == ImageFormat::PNG {
+        image::ImageFormat::Png
+    } else if format == ImageFormat::JPEG {
+        image::ImageFormat::Jpeg
+    } else if format == ImageFormat::WEBP {
+        image::ImageFormat::WebP
+    } else {
+        anyhow::bail!("{format:?} images aren't supported")
     };
     let (width, height) =
         image::ImageReader::with_format(std::io::Cursor::new(image.bytes()), header_format)

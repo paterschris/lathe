@@ -1,0 +1,71 @@
+[package]
+name = "gpui_renderer_metal"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "Apache-2.0"
+description = "A Metal renderer for GPUI"
+repository.workspace = true
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/gpui_renderer_metal.rs"
+doctest = false
+
+[features]
+bench-support = ["gpui/bench-support", "headless-renderer"]
+test-support = ["gpui/test-support", "headless-renderer"]
+headless-renderer = ["gpui/headless-renderer"]
+runtime_shaders = []
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+anyhow.workspace = true
+block2.workspace = true
+dispatch2 = { workspace = true, features = ["block2"] }
+etagere.workspace = true
+gpui.workspace = true
+log.workspace = true
+objc2.workspace = true
+objc2-core-foundation = { workspace = true, features = ["std", "CFCGTypes"] }
+objc2-core-graphics = { workspace = true, features = ["CGColorSpace"] }
+objc2-core-video = { workspace = true, features = ["CVPixelBuffer", "CVMetalTexture", "CVMetalTextureCache", "CVReturn", "objc2", "objc2-metal"] }
+objc2-foundation.workspace = true
+objc2-metal = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "dispatch2",
+    "objc2-core-foundation",
+    "MTLAllocation",
+    "MTLBlitCommandEncoder",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLDepthStencil",
+    "MTLDevice",
+    "MTLDrawable",
+    "MTLLibrary",
+    "MTLPixelFormat",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
+    "MTLRenderPipeline",
+    "MTLResource",
+    "MTLTexture",
+    "MTLTypes",
+] }
+objc2-quartz-core = { workspace = true, features = ["CAMetalLayer", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal"] }
+parking_lot.workspace = true
+
+[build-dependencies]
+cbindgen.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+objc2-core-foundation = { workspace = true, features = ["CFDictionary"] }
+objc2-core-video = { workspace = true, features = ["CVBase"] }
+
+[package.metadata.docs.rs]
+targets = ["aarch64-apple-darwin", "aarch64-apple-ios"]

@@ -22,6 +22,7 @@ parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 smol.workspace = true
+serde_urlencoded.workspace = true
 thiserror.workspace = true
 yawc.workspace = true
 

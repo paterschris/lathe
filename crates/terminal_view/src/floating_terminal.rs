@@ -13,11 +13,11 @@
 //! killing it. This module only supplies the return handler and remembers which
 //! terminal belongs to which window.
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, anyhow};
 use collections::HashMap;
 use gpui::{
-    Action as _, App, AppContext as _, Entity, EntityId, Global, WeakEntity, Window, WindowHandle,
-    WindowId,
+    Action as _, App, AppContext as _, Entity, EntityId, Global, Task, WeakEntity, Window,
+    WindowHandle, WindowId,
 };
 use util::ResultExt as _;
 use workspace::{CloseWindow, FloatingWindowManager, MultiWorkspace, Pane, Workspace};
@@ -91,15 +91,13 @@ pub(crate) fn move_terminal_to_window(
     target: MoveTarget,
     window: &mut Window,
     cx: &mut App,
-) -> Result<()> {
-    let source_window = window
-        .window_handle()
-        .downcast::<MultiWorkspace>()
-        .context("terminal's window is not a workspace window")?;
-    let source_pane = source_workspace
-        .read(cx)
-        .pane_for(&terminal_view)
-        .context("terminal is not in a pane")?;
+) -> Task<Result<()>> {
+    let Some(source_window) = window.window_handle().downcast::<MultiWorkspace>() else {
+        return Task::ready(Err(anyhow!("terminal's window is not a workspace window")));
+    };
+    let Some(source_pane) = source_workspace.read(cx).pane_for(&terminal_view) else {
+        return Task::ready(Err(anyhow!("terminal is not in a pane")));
+    };
     let from_terminal_panel = source_workspace
         .read(cx)
         .panel::<TerminalPanel>(cx)
@@ -120,18 +118,49 @@ pub(crate) fn move_terminal_to_window(
                 let workspace =
                     cx.new(|cx| Workspace::new_floating(project, app_state, window, cx));
                 cx.new(|cx| MultiWorkspace::new(workspace, window, cx))
-            })?
+            })
         }
-        MoveTarget::ExistingWindow(window_id) => workspace::floating_windows(cx)
-            .into_iter()
-            .find(|(candidate, _)| candidate.window_id() == window_id)
-            .map(|(candidate, _)| candidate)
-            .context("the window to move the terminal to is no longer open")?,
+        MoveTarget::ExistingWindow(window_id) => Task::ready(
+            workspace::floating_windows(cx)
+                .into_iter()
+                .find(|(candidate, _)| candidate.window_id() == window_id)
+                .map(|(candidate, _)| candidate)
+                .context("the window to move the terminal to is no longer open"),
+        ),
     };
 
-    source_pane.update(cx, |pane, cx| {
-        pane.remove_item(terminal_view.entity_id(), false, true, window, cx);
-    });
+    // Opening a window is asynchronous, so the terminal only leaves its pane
+    // once the target window exists.
+    cx.spawn(async move |cx| {
+        let floating_window = floating_window.await?;
+        cx.update(|cx| {
+            finish_move(
+                terminal_view,
+                source_workspace,
+                source_window,
+                source_pane,
+                from_terminal_panel,
+                floating_window,
+                cx,
+            )
+        })
+    })
+}
+
+fn finish_move(
+    terminal_view: Entity<TerminalView>,
+    source_workspace: Entity<Workspace>,
+    source_window: WindowHandle<MultiWorkspace>,
+    source_pane: Entity<Pane>,
+    from_terminal_panel: bool,
+    floating_window: WindowHandle<MultiWorkspace>,
+    cx: &mut App,
+) -> Result<()> {
+    source_window.update(cx, |_, window, cx| {
+        source_pane.update(cx, |pane, cx| {
+            pane.remove_item(terminal_view.entity_id(), false, true, window, cx);
+        });
+    })?;
 
     floating_window.update(cx, |multi_workspace, window, cx| {
         multi_workspace.workspace().update(cx, |workspace, cx| {

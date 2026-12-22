@@ -1,0 +1,52 @@
+[package]
+name = "gpui_visual_tests"
+version.workspace = true
+edition.workspace = true
+publish = false
+license = "Apache-2.0"
+description = "A catalog of scenes that GPUI renders to images, for comparing rendering across commits and platforms"
+repository.workspace = true
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/gpui_visual_tests.rs"
+test = false
+doctest = false
+
+[features]
+# Scenes render through `gpui::HeadlessAppContext`, which needs `gpui/test-support`. Without this
+# feature the crate only compares images, so that `cargo check --workspace` checks the other
+# crates without `test-support`, and `compare_scenes` builds without GPUI. Tests turn it on
+# through the dev-dependency below.
+test-support = ["dep:gpui", "dep:gpui_platform", "gpui/test-support"]
+
+[[bin]]
+name = "render_scenes"
+path = "src/bin/render_scenes.rs"
+required-features = ["test-support"]
+
+[[bin]]
+name = "compare_scenes"
+path = "src/bin/compare_scenes.rs"
+
+[[test]]
+name = "fonts"
+required-features = ["test-support"]
+
+[[test]]
+name = "invariants"
+required-features = ["test-support"]
+
+[dependencies]
+anyhow.workspace = true
+gpui = { workspace = true, optional = true }
+gpui_platform = { workspace = true, optional = true, features = ["headless-renderer", "text-system"] }
+image = { workspace = true, features = ["png"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+gpui_visual_tests = { path = ".", features = ["test-support"] }

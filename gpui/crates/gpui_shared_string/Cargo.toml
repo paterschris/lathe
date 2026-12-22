@@ -1,0 +1,22 @@
+[package]
+name = "gpui_shared_string"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+description = "An immutable, cheaply cloneable string type used by GPUI"
+repository.workspace = true
+readme = "README.md"
+
+[lib]
+path = "gpui_shared_string.rs"
+test = false
+doctest = false
+
+[dependencies]
+schemars.workspace = true
+serde.workspace = true
+smol_str = { version = "0.3.6", default-features = false, features = ["serde"] }
+
+[lints]
+workspace = true

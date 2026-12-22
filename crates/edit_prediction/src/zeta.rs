@@ -8,6 +8,7 @@ use crate::{
     prediction::EditPredictionResult,
 };
 use anyhow::{Context as _, Result};
+use cloud_api_client::CloudUrlExt as _;
 use cloud_llm_client::{
     AcceptEditPredictionBody, EditPredictionRejectReason, predict_edits_v3::RawCompletionRequest,
 };
@@ -893,7 +894,7 @@ pub(crate) fn edit_prediction_accepted(
 
         let url = client
             .http_client()
-            .build_zed_llm_url("/predict_edits/accept", &[])?;
+            .build_llm_url("/predict_edits/accept", &[])?;
         EditPredictionStore::send_api_request::<()>(
             move |builder| Ok(builder.uri(url.as_ref()).body(body.clone().into())?),
             client,

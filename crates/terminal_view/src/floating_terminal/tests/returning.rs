@@ -79,6 +79,7 @@ async fn test_returning_a_terminal_whose_split_pane_closed(cx: &mut TestAppConte
             )
         })
         .unwrap()
+        .await
         .unwrap();
     cx.run_until_parked();
     assert_eq!(
@@ -188,6 +189,7 @@ async fn test_a_window_keeps_its_own_items_when_a_moved_terminal_returns(cx: &mu
             )
         })
         .unwrap()
+        .await
         .unwrap();
     cx.run_until_parked();
     other_workspace.read_with(cx, |other_workspace, cx| {
@@ -238,6 +240,7 @@ async fn test_only_a_transferred_terminal_offers_to_return(cx: &mut TestAppConte
             )
         })
         .unwrap()
+        .await
         .unwrap();
     cx.run_until_parked();
 
@@ -263,6 +266,7 @@ async fn test_only_a_transferred_terminal_offers_to_return(cx: &mut TestAppConte
                 cx.new(|cx| MultiWorkspace::new(workspace, window, cx))
             })
         })
+        .await
         .unwrap();
     let other_workspace = other_window
         .update(cx, |multi_workspace, _, _| {

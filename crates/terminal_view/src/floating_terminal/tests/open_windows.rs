@@ -23,6 +23,7 @@ async fn test_moving_a_terminal_into_an_already_open_window(cx: &mut TestAppCont
             )
         })
         .unwrap()
+        .await
         .unwrap();
     cx.run_until_parked();
 
@@ -141,6 +142,7 @@ async fn test_returning_a_center_terminal_leaves_the_panel_alone(cx: &mut TestAp
             )
         })
         .unwrap()
+        .await
         .unwrap();
     cx.run_until_parked();
 
@@ -204,6 +206,7 @@ async fn test_returning_a_terminal_does_not_leave_an_empty_pane_behind(cx: &mut 
             )
         })
         .unwrap()
+        .await
         .unwrap();
     cx.run_until_parked();
 
@@ -277,6 +280,7 @@ async fn test_panel_state_across_a_move_and_return(cx: &mut TestAppContext) {
             )
         })
         .unwrap()
+        .await
         .unwrap();
     cx.run_until_parked();
 

@@ -17,8 +17,7 @@ use extension::{
     BuildTaskTemplate, CodeLabel, Command, Completion, ContextServerConfiguration,
     DebugAdapterBinary, DebugRequest, DebugScenario, DebugTaskDefinition, Extension,
     ExtensionHostProxy, ExtensionLanguageServerProxy as _, KeyValueStoreDelegate, LibManifestEntry,
-    ProjectDelegate, SlashCommand, SlashCommandArgumentCompletion, SlashCommandOutput,
-    StartDebuggingRequestArgumentsRequest, Symbol, WorktreeDelegate,
+    ProjectDelegate, StartDebuggingRequestArgumentsRequest, Symbol, WorktreeDelegate,
 };
 use fs::{FakeFs, Fs, RealFs, RemoveOptions};
 use futures::{AsyncReadExt, FutureExt, StreamExt, io::BufReader};
@@ -4415,23 +4414,6 @@ impl Extension for FakeExtension {
         anyhow::bail!("not supported by FakeExtension")
     }
 
-    async fn complete_slash_command_argument(
-        &self,
-        _command: SlashCommand,
-        _arguments: Vec<String>,
-    ) -> anyhow::Result<Vec<SlashCommandArgumentCompletion>> {
-        anyhow::bail!("not supported by FakeExtension")
-    }
-
-    async fn run_slash_command(
-        &self,
-        _command: SlashCommand,
-        _arguments: Vec<String>,
-        _worktree: Option<Arc<dyn WorktreeDelegate>>,
-    ) -> anyhow::Result<SlashCommandOutput> {
-        anyhow::bail!("not supported by FakeExtension")
-    }
-
     async fn context_server_command(
         &self,
         _context_server_id: Arc<str>,
@@ -7329,7 +7311,7 @@ async fn test_lathe_extension_v0_2_views(cx: &mut TestAppContext) {
         assert!(kinds.iter().any(|kind| matches!(
             kind,
             NodeKind::Image { image, alt: Some(alt) }
-                if image.format() == gpui::ImageFormat::Svg && alt.as_ref() == "A box"
+                if image.format() == gpui::ImageFormat::SVG && alt.as_ref() == "A box"
         )));
         assert!(
             kinds

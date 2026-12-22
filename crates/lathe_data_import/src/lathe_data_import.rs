@@ -105,7 +105,7 @@ const CLONE_ONLY_ENTRIES: &[&str] = &[
 
 #[cfg(target_os = "windows")]
 const LEGACY_WINDOWS_CREDENTIAL_PREFIX: &str = "zed:url=";
-/// Must match `windows_credentials_target_name` in `crates/gpui_windows/src/util.rs`.
+/// Must match `windows_credentials_target_name` in `gpui/crates/gpui_platform_windows/src/util.rs`.
 #[cfg(target_os = "windows")]
 const WINDOWS_CREDENTIAL_PREFIX: &str = "lathe:url=";
 

@@ -75,6 +75,7 @@ zed_actions.workspace = true
 
 [dev-dependencies]
 client = { workspace = true, features = ["test-support"] }
+ctor.workspace = true
 db = { workspace = true, features = ["test-support"] }
 fs = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
@@ -86,5 +87,7 @@ settings = { workspace = true, features = ["test-support"] }
 http_client = { workspace = true, features = ["test-support"] }
 paths.workspace = true
 pretty_assertions.workspace = true
+proptest.workspace = true
+proptest-derive.workspace = true
 tempfile.workspace = true
 zlog.workspace = true

@@ -202,12 +202,12 @@ impl PickerDelegate for CompareFilePickerDelegate {
         let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |picker, cx| {
             let matches = fuzzy::match_path_sets(
-                candidate_sets.as_slice(),
+                candidate_sets,
                 query.as_str(),
                 &relative_to,
                 false,
                 100,
-                &cancel_flag,
+                cancel_flag.clone(),
                 executor,
             )
             .await;

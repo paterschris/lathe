@@ -428,4 +428,3 @@ With `"prompt_format": "structured"`, an `open_ai_compatible_api` server gets st
 ## See also
 
 - [Agent Panel](./agent-panel.md): Agentic editing with file read/write and terminal access
-- [Inline Assistant](./inline-assistant.md): Prompt-driven transformations on selected code

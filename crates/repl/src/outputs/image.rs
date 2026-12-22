@@ -47,13 +47,13 @@ impl ImageView {
         let gpui_image_data = RenderImage::new(vec![image::Frame::new(data)]);
 
         let format = match format {
-            image::ImageFormat::Png => ImageFormat::Png,
-            image::ImageFormat::Jpeg => ImageFormat::Jpeg,
-            image::ImageFormat::Gif => ImageFormat::Gif,
-            image::ImageFormat::WebP => ImageFormat::Webp,
-            image::ImageFormat::Tiff => ImageFormat::Tiff,
-            image::ImageFormat::Bmp => ImageFormat::Bmp,
-            image::ImageFormat::Ico => ImageFormat::Ico,
+            image::ImageFormat::Png => ImageFormat::PNG,
+            image::ImageFormat::Jpeg => ImageFormat::JPEG,
+            image::ImageFormat::Gif => ImageFormat::GIF,
+            image::ImageFormat::WebP => ImageFormat::WEBP,
+            image::ImageFormat::Tiff => ImageFormat::TIFF,
+            image::ImageFormat::Bmp => ImageFormat::BMP,
+            image::ImageFormat::Ico => ImageFormat::ICO,
             format => {
                 anyhow::bail!("unsupported image format {format:?}");
             }
@@ -84,7 +84,7 @@ impl ImageView {
         let height = u32::try_from(size.height.0).unwrap_or_default();
 
         Ok(ImageView {
-            clipboard_image: Arc::new(Image::from_bytes(ImageFormat::Svg, bytes)),
+            clipboard_image: Arc::new(Image::from_bytes(ImageFormat::SVG, bytes)),
             height,
             width,
             image,

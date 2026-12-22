@@ -23,8 +23,8 @@ pub use settings::DirenvSettings;
 pub use settings::LspSettings;
 use settings::{
     DapSettingsContent, EditorconfigEvent, InvalidSettingsError, LocalSettingsKind,
-    LocalSettingsPath, RegisterSetting, SemanticTokenRules, Settings, SettingsLocation,
-    SettingsStore, parse_json_with_comments, watch_config_file,
+    LocalSettingsPath, ProjectSettingsContent, RegisterSetting, SemanticTokenRules, Settings,
+    SettingsLocation, SettingsStore, parse_json_with_comments, watch_config_file,
 };
 use std::{cell::OnceCell, collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 use task::{DebugTaskFile, TaskTemplates, VsCodeDebugTaskFile, VsCodeTaskFile};
@@ -1499,6 +1499,7 @@ impl SettingsObserver {
                         LocalSettingsPath::InWorktree(directory.clone()),
                         kind,
                         &file_content,
+                        is_via_collab,
                         cx,
                     )
                 }
@@ -1563,7 +1564,14 @@ impl SettingsObserver {
                     }
                 }
                 (directory, LocalSettingsKind::Editorconfig) => {
-                    apply_local_settings(worktree_id, directory.clone(), kind, &file_content, cx);
+                    apply_local_settings(
+                        worktree_id,
+                        directory.clone(),
+                        kind,
+                        &file_content,
+                        is_via_collab,
+                        cx,
+                    );
                 }
                 (LocalSettingsPath::OutsideWorktree(path), kind) => {
                     log::error!(
@@ -1678,11 +1686,28 @@ fn apply_local_settings(
     path: LocalSettingsPath,
     kind: LocalSettingsKind,
     file_content: &Option<String>,
+    is_via_collab: bool,
     cx: &mut Context<'_, SettingsObserver>,
 ) {
     cx.update_global::<SettingsStore, _>(|store, cx| {
-        let result =
-            store.set_local_settings(worktree_id, path.clone(), kind, file_content.as_deref(), cx);
+        // Since MCP servers run on the guest's machine, neither Zed nor
+        // extensions should see host-provided server definitions or user
+        // overrides.
+        let filter = |settings: &mut ProjectSettingsContent| {
+            if is_via_collab {
+                settings.context_servers.clear();
+                settings.context_server_timeout = None;
+            }
+        };
+
+        let result = store.set_local_settings_with_filter(
+            worktree_id,
+            path.clone(),
+            kind,
+            file_content.as_deref(),
+            filter,
+            cx,
+        );
 
         match result {
             Err(InvalidSettingsError::LocalSettings { path, message }) => {

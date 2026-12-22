@@ -555,6 +555,7 @@ mod tests {
 
     fn python_env(name: &str, path: &str, has_ipykernel: bool) -> KernelSpecification {
         KernelSpecification::PythonEnv(PythonEnvKernelSpecification {
+            venv_path: None,
             name: name.to_string(),
             path: PathBuf::from(path),
             kernelspec: jupyter_protocol::JupyterKernelspec {

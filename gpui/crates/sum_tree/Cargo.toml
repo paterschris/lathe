@@ -1,0 +1,30 @@
+[package]
+name = "gpui_sum_tree"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "Apache-2.0"
+repository.workspace = true
+readme = "README.md"
+description = "A sum tree data structure, a concurrency-friendly B-tree"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/sum_tree.rs"
+doctest = false
+
+[dependencies]
+heapless.workspace = true
+rayon.workspace = true
+proptest = { workspace = true, optional = true }
+
+[dev-dependencies]
+log.workspace = true
+env_logger.workspace = true
+rand.workspace = true
+proptest.workspace = true
+
+[features]
+test-support = ["proptest"]
