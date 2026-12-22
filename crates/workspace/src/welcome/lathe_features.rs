@@ -3,8 +3,10 @@ use std::sync::Mutex;
 use collections::HashSet;
 use db::kvp::KeyValueStore;
 use gpui::{
-    Action, App, Context, FocusHandle, Task, WeakEntity, Window, linear_color_stop, linear_gradient,
+    Action, App, Context, Entity, FocusHandle, Task, WeakEntity, Window, linear_color_stop,
+    linear_gradient,
 };
+use project::Project;
 use telemetry::LatheFeature;
 use ui::{KeyBinding, prelude::*};
 use util::ResultExt;
@@ -170,8 +172,11 @@ impl Card {
 /// Which "What Lathe adds" cards to show on the welcome page.
 pub(super) struct LatheFeatureCards {
     used: HashSet<&'static str>,
+    /// Filled in after construction: the page is often built while its workspace is
+    /// being updated (Help > Show Welcome), when reading the workspace would panic.
+    project: Option<Entity<Project>>,
     is_mobile_project: bool,
-    _detect_mobile_project: Task<()>,
+    _load_project: Task<()>,
 }
 
 impl LatheFeatureCards {
@@ -196,8 +201,9 @@ impl LatheFeatureCards {
             .collect();
         Self {
             used,
+            project: None,
             is_mobile_project: false,
-            _detect_mobile_project: detect_mobile_project(workspace, window, cx),
+            _load_project: load_project(workspace.clone(), window, cx),
         }
     }
 
@@ -259,44 +265,46 @@ impl LatheFeatureCards {
     }
 }
 
-/// Looks for `react-native` or `expo` in the `package.json` at the root of each folder in
-/// the window's project.
-fn detect_mobile_project(
-    workspace: &WeakEntity<Workspace>,
+/// Reads the workspace's project once the caller is done updating the workspace, then
+/// looks for `react-native` or `expo` in the `package.json` at the root of each folder.
+fn load_project(
+    workspace: WeakEntity<Workspace>,
     window: &mut Window,
     cx: &mut Context<WelcomePage>,
 ) -> Task<()> {
-    let Some(workspace) = workspace.upgrade() else {
-        return Task::ready(());
-    };
-    let workspace = workspace.read(cx);
-    let fs = workspace.app_state().fs.clone();
-    let roots: Vec<_> = workspace
-        .project()
-        .read(cx)
-        .visible_worktrees(cx)
-        .map(|worktree| worktree.read(cx).abs_path())
-        .collect();
-    if roots.is_empty() {
-        return Task::ready(());
-    }
     cx.spawn_in(window, async move |this, cx| {
-        let mut is_mobile_project = false;
+        let Some((project, fs, roots)) = workspace
+            .read_with(cx, |workspace, cx| {
+                let project = workspace.project().clone();
+                let roots: Vec<_> = project
+                    .read(cx)
+                    .visible_worktrees(cx)
+                    .map(|worktree| worktree.read(cx).abs_path())
+                    .collect();
+                (project, workspace.app_state().fs.clone(), roots)
+            })
+            .log_err()
+        else {
+            return;
+        };
+        this.update(cx, |this, cx| {
+            this.lathe_cards.project = Some(project);
+            cx.notify();
+        })
+        .log_err();
+
         for root in roots {
             let Ok(manifest) = fs.load(&root.join("package.json")).await else {
                 continue;
             };
             if manifest.contains("\"react-native\"") || manifest.contains("\"expo\"") {
-                is_mobile_project = true;
-                break;
+                this.update(cx, |this, cx| {
+                    this.lathe_cards.is_mobile_project = true;
+                    cx.notify();
+                })
+                .log_err();
+                return;
             }
-        }
-        if is_mobile_project {
-            this.update(cx, |this, cx| {
-                this.lathe_cards.is_mobile_project = true;
-                cx.notify();
-            })
-            .log_err();
         }
     })
 }
@@ -317,6 +325,12 @@ fn report_shown(card: Card) {
 }
 
 impl WelcomePage {
+    /// Whether the cards have the project and spotted the mobile project, for tests.
+    #[cfg(test)]
+    pub(crate) fn lathe_cards_loaded_for_test(&self) -> bool {
+        self.lathe_cards.project.is_some() && self.lathe_cards.is_mobile_project
+    }
+
     pub(super) fn render_lathe_cards(
         &mut self,
         first_tab_index: usize,
@@ -324,14 +338,11 @@ impl WelcomePage {
         cx: &mut Context<Self>,
     ) -> Option<(AnyElement, usize)> {
         self.lathe_cards.sync_used_this_session(cx);
-        let has_repository = self.workspace.upgrade().is_some_and(|workspace| {
-            !workspace
-                .read(cx)
-                .project()
-                .read(cx)
-                .repositories(cx)
-                .is_empty()
-        });
+        let has_repository = self
+            .lathe_cards
+            .project
+            .as_ref()
+            .is_some_and(|project| !project.read(cx).repositories(cx).is_empty());
         let cards = self.lathe_cards.visible_cards(ai_enabled);
         if cards.is_empty() {
             return None;
@@ -438,8 +449,9 @@ mod tests {
     ) -> LatheFeatureCards {
         LatheFeatureCards {
             used: used.iter().copied().collect(),
+            project: None,
             is_mobile_project,
-            _detect_mobile_project: Task::ready(()),
+            _load_project: Task::ready(()),
         }
     }
 

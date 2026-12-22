@@ -22238,6 +22238,37 @@ mod tests {
         });
     }
 
+    /// Help > Show Welcome builds the page inside a workspace update, so building it must
+    /// not read the workspace.
+    #[gpui::test]
+    async fn test_welcome_page_can_be_built_while_its_workspace_updates(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/app",
+            json!({ "package.json": r#"{ "dependencies": { "expo": "52.0.0" } }"# }),
+        )
+        .await;
+        let project = Project::test(fs, [Path::new("/app")], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+
+        let welcome = workspace.update_in(cx, |workspace, window, cx| {
+            let welcome = cx.new(|cx| {
+                crate::welcome::WelcomePage::new(workspace.weak_handle(), false, window, cx)
+            });
+            workspace.add_item_to_active_pane(Box::new(welcome.clone()), None, true, window, cx);
+            welcome
+        });
+        cx.run_until_parked();
+
+        welcome.read_with(cx, |welcome, _| {
+            assert!(welcome.lathe_cards_loaded_for_test());
+        });
+    }
+
     #[gpui::test]
     async fn test_toggle_theme_mode_persists_and_updates_active_theme(cx: &mut TestAppContext) {
         use settings::{ThemeName, ThemeSelection};
