@@ -1702,9 +1702,11 @@ impl GitPanel {
 
             let scroll_handle = UniformListScrollHandle::new();
 
-            let mut was_ai_enabled = AgentSettings::get_global(cx).enabled(cx);
-            let _settings_subscription = cx.observe_global::<SettingsStore>(move |_, cx| {
-                let is_ai_enabled = AgentSettings::get_global(cx).enabled(cx);
+            let mut was_ai_enabled =
+                AgentSettings::get_global(cx).enabled_for_project(project.read(cx), cx);
+            let _settings_subscription = cx.observe_global::<SettingsStore>(move |this, cx| {
+                let is_ai_enabled =
+                    AgentSettings::get_global(cx).enabled_for_project(this.project.read(cx), cx);
                 if was_ai_enabled != is_ai_enabled {
                     was_ai_enabled = is_ai_enabled;
                     cx.notify();
@@ -4810,7 +4812,9 @@ impl GitPanel {
 
     /// Generates a commit message using an LLM.
     pub fn generate_commit_message(&mut self, cx: &mut Context<Self>) {
-        if !self.can_commit() || !AgentSettings::get_global(cx).enabled(cx) {
+        if !self.can_commit()
+            || !AgentSettings::get_global(cx).enabled_for_project(self.project.read(cx), cx)
+        {
             return;
         }
 
@@ -7011,7 +7015,9 @@ impl GitPanel {
         model_selector_enabled: bool,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        if !agent_settings::AgentSettings::get_global(cx).enabled(cx) {
+        if !agent_settings::AgentSettings::get_global(cx)
+            .enabled_for_project(self.project.read(cx), cx)
+        {
             return None;
         }
 

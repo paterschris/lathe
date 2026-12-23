@@ -557,6 +557,10 @@ impl CommitModal {
 impl Render for CommitModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let properties = self.properties;
+        let ai_disabled = DisableAiSettings::is_ai_disabled_for_project(
+            self.git_panel.read(cx).project.read(cx),
+            cx,
+        );
         let width = px(properties.modal_width);
         let container_padding = px(properties.container_padding);
         let border_radius = properties.modal_border_radius;
@@ -581,7 +585,7 @@ impl Render for CommitModal {
             .on_action(cx.listener(Self::on_commit))
             .on_action(cx.listener(Self::on_toggle_skip_hooks))
             .on_action(cx.listener(Self::on_amend))
-            .when(!DisableAiSettings::get_global(cx).disable_ai, |this| {
+            .when(!ai_disabled, |this| {
                 this.on_action(cx.listener(|this, _: &GenerateCommitMessage, _, cx| {
                     this.git_panel.update(cx, |panel, cx| {
                         panel.generate_commit_message(cx);

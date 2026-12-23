@@ -905,6 +905,25 @@ fn update_command_palette_filter(cx: &mut App) {
             TypeId::of::<zed_actions::assistant::CreateSkillFromUrl>(),
         ];
 
+        // Lathe: the same commands the `disable_ai` branch below hides, plus the sidebar's.
+        // The palette leaves these out in a window whose project turned AI off.
+        filter.set_ai_actions(
+            &[
+                "agent",
+                "agents",
+                "assistant",
+                "copilot",
+                "zed_predict_onboarding",
+                "edit_prediction",
+            ],
+            edit_prediction_actions.iter().copied().chain([
+                TypeId::of::<zed_actions::OpenZedPredictOnboarding>(),
+                TypeId::of::<workspace::ToggleWorkspaceSidebar>(),
+                TypeId::of::<workspace::CloseWorkspaceSidebar>(),
+                TypeId::of::<workspace::FocusWorkspaceSidebar>(),
+            ]),
+        );
+
         if disable_ai {
             filter.hide_namespace("agent");
             filter.hide_namespace("agents");

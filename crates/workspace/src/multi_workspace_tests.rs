@@ -1923,3 +1923,97 @@ async fn test_nearest_retained_workspace_skips_disconnected_workspace(cx: &mut T
         );
     });
 }
+
+#[gpui::test]
+async fn test_sidebar_hides_while_active_project_disables_ai(cx: &mut TestAppContext) {
+    use gpui::UpdateGlobal as _;
+
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/ai"), json!({ "a.txt": "" })).await;
+    fs.insert_tree(path!("/no_ai"), json!({ "b.txt": "" }))
+        .await;
+    let ai_project = Project::test(fs.clone(), [path!("/ai").as_ref()], cx).await;
+    let no_ai_project = Project::test(fs.clone(), [path!("/no_ai").as_ref()], cx).await;
+
+    let (multi_workspace, cx) =
+        setup_multi_workspace(&[ai_project.clone(), no_ai_project.clone()], cx);
+
+    let workspace_for = |project: &Entity<Project>, cx: &mut VisualTestContext| {
+        multi_workspace.read_with(cx, |multi_workspace, cx| {
+            multi_workspace
+                .workspaces()
+                .find(|workspace| workspace.read(cx).project() == project)
+                .cloned()
+                .unwrap()
+        })
+    };
+    let ai_workspace = workspace_for(&ai_project, cx);
+    let no_ai_workspace = workspace_for(&no_ai_project, cx);
+
+    let no_ai_worktree_id = no_ai_project.read_with(cx, |project, cx| {
+        project.worktrees(cx).next().unwrap().read(cx).id()
+    });
+    cx.update(|_window, cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store
+                .set_local_settings(
+                    no_ai_worktree_id,
+                    settings::LocalSettingsPath::InWorktree(std::sync::Arc::from(
+                        util::rel_path::RelPath::empty(),
+                    )),
+                    settings::LocalSettingsKind::Settings,
+                    Some(r#"{ "disable_ai": true }"#),
+                    cx,
+                )
+                .unwrap();
+        });
+    });
+
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.activate(ai_workspace.clone(), None, window, cx);
+    });
+    cx.run_until_parked();
+    multi_workspace.read_with(cx, |multi_workspace, cx| {
+        assert!(!DisableAiSettings::get_global(cx).disable_ai);
+        assert!(multi_workspace.sidebar_available(cx));
+        assert!(multi_workspace.sidebar_render_state(cx).open);
+    });
+
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.activate(no_ai_workspace.clone(), None, window, cx);
+    });
+    cx.run_until_parked();
+    multi_workspace.read_with(cx, |multi_workspace, cx| {
+        assert!(
+            !multi_workspace.sidebar_available(cx),
+            "Sidebar should hide while the active project has AI off"
+        );
+        assert!(!multi_workspace.sidebar_render_state(cx).open);
+        assert!(
+            multi_workspace.sidebar_open(),
+            "Hiding should leave the open state alone"
+        );
+    });
+
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.toggle_sidebar(window, cx);
+    });
+    multi_workspace.read_with(cx, |multi_workspace, _cx| {
+        assert!(
+            multi_workspace.sidebar_open(),
+            "Toggling in a project with AI off should not change the open state"
+        );
+    });
+
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.activate(ai_workspace.clone(), None, window, cx);
+    });
+    cx.run_until_parked();
+    multi_workspace.read_with(cx, |multi_workspace, cx| {
+        assert!(
+            multi_workspace.sidebar_render_state(cx).open,
+            "Sidebar should be back after switching to a project that uses AI"
+        );
+    });
+}

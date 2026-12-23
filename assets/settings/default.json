@@ -1782,7 +1782,8 @@
     // Zero Data Retention
     "anthropic_retention": false,
   },
-  // Whether to disable all AI features in Zed.
+  // Whether to disable all AI features in Lathe.
+  // In a project's settings, this applies to that project only.
   //
   // Default: false
   "disable_ai": false,

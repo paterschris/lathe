@@ -168,6 +168,7 @@ impl SearchEverywhere {
         let actions = CommandPaletteDelegate::for_focused(
             workspace.clone(),
             previous_focus_handle,
+            project::DisableAiSettings::is_ai_disabled_for_project(project.read(cx), cx),
             window,
             cx,
         );

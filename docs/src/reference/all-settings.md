@@ -1005,7 +1005,7 @@ See [Word Diff Highlighting](../git.md#word-diff-highlighting).
 
 ## Disable AI
 
-- Description: Whether to disable all AI features in Zed
+- Description: Whether to disable all AI features in Lathe. In a project's settings, this applies to that project only.
 - Setting: `disable_ai`
 - Default: `false`
 

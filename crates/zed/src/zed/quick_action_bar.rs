@@ -229,6 +229,12 @@ impl Render for QuickActionBar {
             });
 
             let focus = editor.focus_handle(cx);
+            let disable_ai = match editor.read(cx).project() {
+                Some(project) => {
+                    DisableAiSettings::is_ai_disabled_for_project(project.read(cx), cx)
+                }
+                None => DisableAiSettings::get_global(cx).disable_ai,
+            };
 
             PopoverMenu::new("editor-selections-dropdown")
                 .trigger_with_tooltip(
@@ -242,7 +248,6 @@ impl Render for QuickActionBar {
                 .anchor(Anchor::TopRight)
                 .menu(move |window, cx| {
                     let focus = focus.clone();
-                    let disable_ai = DisableAiSettings::get_global(cx).disable_ai;
                     let menu = ContextMenu::build(window, cx, move |menu, _, _| {
                         menu.context(focus.clone())
                             .action("Select All", Box::new(SelectAll))

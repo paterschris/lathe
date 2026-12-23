@@ -236,6 +236,7 @@ fn conflicts_updated(
 
     // Add new highlights and blocks
     let editor_handle = cx.weak_entity();
+    let project = editor.project().map(|project| project.downgrade());
     let new_conflicts = &conflict_set.conflicts[event.new_range.clone()];
     let mut converted_ranges = snapshot
         .ordered_buffer_anchor_ranges_to_anchor_ranges(new_conflicts.iter().flat_map(|conflict| {
@@ -259,13 +260,21 @@ fn conflicts_updated(
 
         if let Some(anchor) = block_anchor {
             let editor_handle = editor_handle.clone();
+            let project = project.clone();
             blocks.push(BlockProperties {
                 placement: BlockPlacement::Above(anchor),
                 height: Some(1),
                 style: BlockStyle::Sticky,
                 render: Arc::new({
                     let conflict = conflict.clone();
-                    move |cx| render_conflict_buttons(&conflict, editor_handle.clone(), cx)
+                    move |cx| {
+                        render_conflict_buttons(
+                            &conflict,
+                            editor_handle.clone(),
+                            project.as_ref(),
+                            cx,
+                        )
+                    }
                 }),
                 priority: 0,
             })
@@ -335,9 +344,14 @@ fn update_conflict_highlighting(
 fn render_conflict_buttons(
     conflict: &ConflictRegion,
     editor: WeakEntity<Editor>,
+    project: Option<&WeakEntity<Project>>,
     cx: &mut BlockContext,
 ) -> AnyElement {
-    let is_ai_enabled = AgentSettings::get_global(cx).enabled(cx);
+    let agent_settings = AgentSettings::get_global(cx);
+    let is_ai_enabled = match project.and_then(|project| project.upgrade()) {
+        Some(project) => agent_settings.enabled_for_project(project.read(cx), cx),
+        None => agent_settings.enabled(cx),
+    };
 
     h_flex()
         .id(cx.block_id)
@@ -568,7 +582,7 @@ impl MergeConflictIndicator {
         );
 
         let agent_settings = AgentSettings::get_global(cx);
-        if !agent_settings.enabled(cx)
+        if !agent_settings.enabled_for_project(self.project.read(cx), cx)
             || !agent_settings.show_merge_conflict_indicator
             || !conflicts_changed
         {
@@ -616,7 +630,7 @@ impl MergeConflictIndicator {
 impl Render for MergeConflictIndicator {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let agent_settings = AgentSettings::get_global(cx);
-        if !agent_settings.enabled(cx)
+        if !agent_settings.enabled_for_project(self.project.read(cx), cx)
             || !agent_settings.show_merge_conflict_indicator
             || self.conflicted_paths.is_empty()
             || self.dismissed

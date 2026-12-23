@@ -105,8 +105,16 @@ impl CommandPalette {
         };
 
         let entity = cx.weak_entity();
+        let hide_ai_commands = workspace.is_ai_disabled(cx);
         workspace.toggle_modal(window, cx, move |window, cx| {
-            CommandPalette::new(previous_focus_handle, query, entity, window, cx)
+            CommandPalette::new(
+                previous_focus_handle,
+                query,
+                entity,
+                hide_ai_commands,
+                window,
+                cx,
+            )
         });
     }
 
@@ -114,10 +122,11 @@ impl CommandPalette {
         previous_focus_handle: FocusHandle,
         query: &str,
         entity: WeakEntity<Workspace>,
+        hide_ai_commands: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let commands = available_commands(window, cx);
+        let commands = available_commands(hide_ai_commands, window, cx);
 
         let delegate = CommandPaletteDelegate::new(
             cx.entity().downgrade(),
@@ -290,14 +299,18 @@ impl QueryHistory {
     }
 }
 
-fn available_commands(window: &Window, cx: &App) -> Vec<Command> {
+/// Lathe: `hide_ai_commands` is set when the window's project turned AI off. The filter
+/// itself only follows the user's own settings, since it is shared by every window.
+fn available_commands(hide_ai_commands: bool, window: &Window, cx: &App) -> Vec<Command> {
     let filter = CommandPaletteFilter::try_global(cx);
 
     window
         .available_actions(cx)
         .into_iter()
         .filter_map(|action| {
-            if filter.is_some_and(|filter| filter.is_hidden(&*action)) {
+            if filter.is_some_and(|filter| {
+                filter.is_hidden(&*action) || (hide_ai_commands && filter.is_ai_action(&*action))
+            }) {
                 return None;
             }
 
@@ -336,13 +349,14 @@ impl CommandPaletteDelegate {
     pub fn for_focused(
         workspace: WeakEntity<Workspace>,
         previous_focus_handle: FocusHandle,
+        hide_ai_commands: bool,
         window: &Window,
         cx: &App,
     ) -> Self {
         Self::new(
             WeakEntity::new_invalid(),
             workspace,
-            available_commands(window, cx),
+            available_commands(hide_ai_commands, window, cx),
             previous_focus_handle,
         )
     }
@@ -1306,6 +1320,72 @@ mod tests {
         palette.read_with(cx, |palette, _| {
             assert!(palette.delegate.matches.is_empty())
         });
+    }
+
+    #[gpui::test]
+    async fn test_ai_commands_hidden_in_project_that_disables_ai(cx: &mut TestAppContext) {
+        use gpui::UpdateGlobal as _;
+
+        let app_state = init_test(cx);
+        let project = Project::test(app_state.fs.clone(), ["/".as_ref()], cx).await;
+        let worktree_id = project.read_with(cx, |project, cx| {
+            project.worktrees(cx).next().unwrap().read(cx).id()
+        });
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let editor = cx.new_window_entity(|window, cx| Editor::single_line(window, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+            editor.update(cx, |editor, cx| window.focus(&editor.focus_handle(cx), cx))
+        });
+
+        // Stand-in for the AI commands, which this crate doesn't register.
+        cx.update(|_window, cx| {
+            CommandPaletteFilter::update_global(cx, |filter, _| {
+                filter.set_ai_actions(&["editor"], std::iter::empty());
+            });
+        });
+
+        let listed_ai_commands = |cx: &mut VisualTestContext| {
+            cx.dispatch_action(Toggle);
+            workspace.update_in(cx, |workspace, window, cx| {
+                let count = workspace
+                    .active_modal::<CommandPalette>(cx)
+                    .unwrap()
+                    .read(cx)
+                    .picker
+                    .read(cx)
+                    .delegate
+                    .commands
+                    .iter()
+                    .filter(|command| command.action.name().starts_with("editor::"))
+                    .count();
+                workspace.hide_modal(window, cx);
+                count
+            })
+        };
+
+        assert!(listed_ai_commands(cx) > 0);
+
+        cx.update(|_window, cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store
+                    .set_local_settings(
+                        worktree_id,
+                        settings::LocalSettingsPath::InWorktree(Arc::from(
+                            util::rel_path::RelPath::empty(),
+                        )),
+                        settings::LocalSettingsKind::Settings,
+                        Some(r#"{ "disable_ai": true }"#),
+                        cx,
+                    )
+                    .unwrap();
+            });
+        });
+
+        assert_eq!(listed_ai_commands(cx), 0);
     }
 
     mod zed {

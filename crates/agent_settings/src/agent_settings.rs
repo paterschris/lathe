@@ -12,7 +12,7 @@ use fs::Fs;
 use futures::channel::oneshot;
 use gpui::{App, Pixels, SharedString, px};
 use language_model::LanguageModel;
-use project::DisableAiSettings;
+use project::{DisableAiSettings, Project};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings::{
@@ -268,6 +268,12 @@ pub struct ThreadsSidebarSettings {
 impl AgentSettings {
     pub fn enabled(&self, cx: &App) -> bool {
         self.enabled && !DisableAiSettings::get_global(cx).disable_ai
+    }
+
+    /// Like [`Self::enabled`], and also off when the project itself turned AI off.
+    /// Lathe: `enabled` only knows the user's own settings.
+    pub fn enabled_for_project(&self, project: &Project, cx: &App) -> bool {
+        self.enabled && !DisableAiSettings::is_ai_disabled_for_project(project, cx)
     }
 
     pub fn temperature_for_model(model: &LanguageModel, cx: &App) -> Option<f32> {

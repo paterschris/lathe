@@ -22,6 +22,11 @@ pub struct CommandPaletteFilter {
     /// Actions that have explicitly been shown. These should be shown even if
     /// they are in a hidden namespace.
     shown_action_types: TypeIdHashSet,
+    /// Lathe: the commands that belong to AI features. The filter above follows the
+    /// user's own settings, so these are what a palette also leaves out when it opens
+    /// in a window whose project turned AI off.
+    ai_namespaces: HashSet<&'static str>,
+    ai_action_types: TypeIdHashSet,
 }
 
 #[derive(Deref, DerefMut, Default)]
@@ -63,6 +68,23 @@ impl CommandPaletteFilter {
 
         self.hidden_namespaces.contains(namespace)
             || self.hidden_action_types.contains(&action.type_id())
+    }
+
+    /// Records which commands belong to AI features. See [`Self::is_ai_action`].
+    pub fn set_ai_actions(
+        &mut self,
+        namespaces: &[&'static str],
+        action_types: impl IntoIterator<Item = TypeId>,
+    ) {
+        self.ai_namespaces = namespaces.iter().copied().collect();
+        self.ai_action_types = action_types.into_iter().collect();
+    }
+
+    /// Returns whether the given [`Action`] belongs to an AI feature.
+    pub fn is_ai_action(&self, action: &dyn Action) -> bool {
+        let name = action.name();
+        let namespace = name.split("::").next().unwrap_or("malformed action name");
+        self.ai_namespaces.contains(namespace) || self.ai_action_types.contains(&action.type_id())
     }
 
     /// Hides all actions in the given namespace.
