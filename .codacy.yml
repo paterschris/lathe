@@ -5,6 +5,10 @@
 exclude_paths:
   - "crates/agent/src/tools/evals/fixtures/**"
   - "crates/collab/k8s/environments/*.sh"
+  # Vendored copy of zed-industries/gpui (see the [patch] section in
+  # Cargo.toml). Third-party code that Lathe updates in bulk, like a
+  # dependency, so no engine analyzes it.
+  - "gpui/**"
 engines:
   lizard:
     # Files inherited from upstream Zed (zed-industries/zed). Their size and
@@ -153,6 +157,7 @@ engines:
       - "crates/remote/src/transport/ssh.rs"
       - "crates/remote/src/transport/wsl.rs"
       - "crates/remote_connection/src/remote_connection.rs"
+      - "crates/remote_server/src/exec.rs"
       - "crates/remote_server/src/headless_project.rs"
       - "crates/remote_server/src/server.rs"
       - "crates/remote_server/tests/command.rs"
@@ -176,6 +181,10 @@ engines:
       - "crates/sandbox_linux/src/policy.rs"
       - "crates/sandbox_linux/src/sandbox_linux.rs"
       - "crates/sandbox_linux/src/supervisor.rs"
+      - "crates/sandbox_linux/src/supervisor/notification.rs"
+      - "crates/sandbox_linux/src/syscall_classifier.rs"
+      - "crates/sandbox_linux_test/src/host.rs"
+      - "crates/sandbox_linux_test/src/policy_interpretation.rs"
       - "crates/search/src/search_bar.rs"
       - "crates/search/src/text_finder.rs"
       - "crates/search/src/text_finder/delegate.rs"
