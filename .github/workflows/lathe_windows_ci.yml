@@ -251,9 +251,25 @@ jobs:
           # Runners have an interactive desktop and D3D falls back to WARP.
           # Keep the runner's fresh install out of Lathe's install counts.
           $env:LATHE_NO_USAGE_PING = '1'
-          $editor = Start-Process -FilePath $editorExe -PassThru
+          $env:RUST_BACKTRACE = '1'
+          # A startup panic only reaches stderr (it can happen before the
+          # logger starts), so capture the editor's output to print on failure.
+          $editorStdout = Join-Path $env:RUNNER_TEMP 'lathe-editor-stdout.txt'
+          $editorStderr = Join-Path $env:RUNNER_TEMP 'lathe-editor-stderr.txt'
+          $editor = Start-Process -FilePath $editorExe -PassThru `
+            -RedirectStandardOutput $editorStdout -RedirectStandardError $editorStderr
           Start-Sleep -Seconds 15
           if ($editor.HasExited) {
+            foreach ($file in @($editorStderr, $editorStdout)) {
+              Write-Output "===== $file ====="
+              if (Test-Path $file) { Get-Content $file -Tail 200 }
+            }
+            $logs = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Lathe*\logs') -Filter '*.log' -ErrorAction SilentlyContinue
+            foreach ($log in $logs) {
+              Write-Output "===== $($log.FullName) (last 200 lines) ====="
+              Get-Content $log.FullName -Tail 200
+            }
+            if (-not $logs) { Write-Output "No Lathe log files found under $env:LOCALAPPDATA" }
             throw "FAIL: lathe-editor.exe exited within 15s of launch (exit code $($editor.ExitCode))"
           }
           Write-Output "Editor GUI launched and stayed alive."
