@@ -2,6 +2,41 @@
 
 Most recent releases first. Beta releases (`-beta` suffix) ship as GitHub pre-releases and typically batch new features ahead of a stable cut.
 
+## v1.33.0-beta - 2026-12-23
+
+Catches up with upstream Zed through December 20. Biggest upstream change: the Inline Assistant is gone. On the Lathe side, Quarto cells run in the REPL, and a few fixes.
+
+### Upstream Zed
+
+147 commits, up to zed-industries/zed@424843ec7f.
+
+- **The Inline Assistant is gone.** Upstream removed it from the editor and the terminal. Select the text, run `agent: add selection to thread`, and ask in the Agent Panel instead.
+- Zed now gets GPUI from its own repository. Lathe keeps its own copy, under `gpui/`, so Lathe's GPUI fixes stay in (Finder "Open With", font fallback for terminal symbols, keychain fixes, and a few more).
+- New `search.focus_results_on_confirm` setting: whether Enter in project search jumps to the results.
+- Mermaid previews draw C4 and other diagrams that used to fail.
+- Lots of debugger, dev container and SSH fixes, plus some crash fixes.
+
+### REPL and editing
+
+- **Quarto.** Run `.qmd` cells in the REPL. Each language in a Quarto or Markdown file gets its own kernel.
+- Custom OpenAI-compatible edit-prediction servers can use a `"structured"` prompt format, which lets them suggest edits away from the cursor and in other files.
+
+### Pull requests
+
+- Reviewing a pull request with an agent marks it read.
+- GitHub pull requests open faster in the pull request view.
+- The "Review with an agent" dialog doesn't spill past its edge anymore. The pull request and workspace group pickers are centered again too.
+
+### Extensions
+
+API `0.2.0-alpha.7` adds `open_pull_request`, which opens a pull request in Lathe's pull request view, scrolled to a changed file and line.
+
+### Other fixes
+
+- A project's `disable_ai` setting turned AI off in every other project and window until restart. Now it only affects that project.
+- New installs that imported stock Zed's data reused Zed's installation ID. They get their own now.
+- The welcome page has a "What Lathe Adds" section, one click to Lathe's features.
+
 ## v1.32.0 - 2026-12-18
 
 Everything from the 1.29, 1.30 and 1.31 betas. Same code as 1.31.0-beta, on the stable channel. Biggest things: Intel Macs are back, extension panels get their own dock buttons, and the extension API grew a lot.
