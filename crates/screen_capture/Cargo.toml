@@ -29,7 +29,7 @@ scap.workspace = true
 block2.workspace = true
 collections.workspace = true
 objc2.workspace = true
-objc2-app-kit = { workspace = true, features = ["NSGraphics", "NSScreen"] }
+objc2-app-kit = { workspace = true, features = ["NSGraphics", "NSScreen", "objc2-core-foundation"] }
 objc2-core-foundation.workspace = true
 objc2-core-graphics = { workspace = true, features = ["CGDirectDisplay"] }
 objc2-core-media = { workspace = true, features = ["CMSampleBuffer", "objc2-core-video"] }
