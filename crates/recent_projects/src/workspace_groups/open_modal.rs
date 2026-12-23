@@ -1,5 +1,9 @@
 use super::*;
 
+/// The picker draws its own background at its own width, so it gets the
+/// modal's width too, or it sits off-center inside the modal.
+const MODAL_WIDTH: Rems = Rems(40.);
+
 pub struct OpenWorkspaceGroupModal {
     pub(super) picker: Entity<Picker<OpenWorkspaceGroupDelegate>>,
     _subscription: Subscription,
@@ -28,7 +32,8 @@ impl OpenWorkspaceGroupModal {
             matches: Vec::new(),
             selected_index: 0,
         };
-        let picker = cx.new(|cx| Picker::uniform_list(delegate, window, cx));
+        let picker =
+            cx.new(|cx| Picker::uniform_list(delegate, window, cx).initial_width(MODAL_WIDTH));
         let _subscription = cx.subscribe(&picker, |_, _, _, cx| cx.emit(DismissEvent));
         Self {
             picker,
@@ -48,7 +53,7 @@ impl Focusable for OpenWorkspaceGroupModal {
 impl Render for OpenWorkspaceGroupModal {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
-            .w(rems(40.))
+            .w(MODAL_WIDTH)
             .child(self.picker.clone())
             .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                 this.picker.update(cx, |this, cx| {

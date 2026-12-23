@@ -54,8 +54,11 @@ impl PullRequestPicker {
             selected_index: 0,
             status: PickerStatus::Loading,
         };
+        // The picker draws its own background at its own width, so it gets the
+        // modal's width too, or it sits off-center inside the modal.
         let picker = cx.new(|cx| {
             Picker::uniform_list(delegate, window, cx)
+                .initial_width(width)
                 .max_height(ui::rems(24.))
                 .show_scrollbar(true)
         });
@@ -410,5 +413,51 @@ impl PickerDelegate for PullRequestPickerDelegate {
                 )
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use project::{FakeFs, Project};
+    use serde_json::json;
+    use settings::SettingsStore;
+    use util::path;
+    use workspace::MultiWorkspace;
+
+    #[gpui::test]
+    async fn picker_fills_the_modal_width(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            GitHostingProviderRegistry::default_global(cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/root"), json!({ "repo": { ".git": {} } }))
+            .await;
+        let project = Project::test(fs, [path!("/root/repo").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        let width = ui::rems(38.);
+        let modal = workspace.update_in(cx, |_, window, cx| {
+            let workspace_weak = cx.weak_entity();
+            cx.new(|cx| PullRequestPicker::new(project.clone(), workspace_weak, width, window, cx))
+        });
+        cx.run_until_parked();
+
+        let (picker_width, modal_width) = cx.update(|window, cx| {
+            (
+                modal.read(cx).picker.read(cx).results_width(window),
+                width.to_pixels(window.rem_size()),
+            )
+        });
+        assert_eq!(
+            picker_width, modal_width,
+            "the picker fills the modal exactly"
+        );
     }
 }
