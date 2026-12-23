@@ -122,6 +122,10 @@ fn open_picker(
     });
 }
 
+/// The picker draws its own background at its own width, so it has to be told
+/// the modal's width, or it spills past the modal.
+const MODAL_WIDTH: Rems = Rems(30.);
+
 pub struct ReviewWithAgentModal {
     picker: Entity<Picker<ReviewWithAgentDelegate>>,
 }
@@ -150,7 +154,8 @@ impl ReviewWithAgentModal {
             selected_index: 0,
             request,
         };
-        let picker = cx.new(|cx| Picker::uniform_list(delegate, window, cx));
+        let picker =
+            cx.new(|cx| Picker::uniform_list(delegate, window, cx).initial_width(MODAL_WIDTH));
         Self { picker }
     }
 }
@@ -169,7 +174,7 @@ impl Render for ReviewWithAgentModal {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .key_context("ReviewWithAgentModal")
-            .w(rems(30.))
+            .w(MODAL_WIDTH)
             .child(self.picker.clone())
     }
 }
@@ -426,6 +431,17 @@ mod tests {
         let picker = root.read_with(cx, |root, cx| root.modal.read(cx).picker.clone());
         cx.update(|window, cx| picker.focus_handle(cx).focus(window, cx));
         cx.run_until_parked();
+
+        let (picker_width, modal_width) = cx.update(|window, cx| {
+            (
+                picker.read(cx).results_width(window),
+                MODAL_WIDTH.to_pixels(window.rem_size()),
+            )
+        });
+        assert_eq!(
+            picker_width, modal_width,
+            "the picker fills the modal exactly"
+        );
 
         // The built-in agent is first.
         cx.dispatch_action(menu::Confirm);
