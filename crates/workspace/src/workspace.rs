@@ -3533,6 +3533,12 @@ impl Workspace {
         &self.project
     }
 
+    /// Lathe: whether AI is off for this workspace's project, by the user's own settings
+    /// or by the project's. The global `disable_ai` value only knows the former.
+    pub fn is_ai_disabled(&self, cx: &App) -> bool {
+        project::DisableAiSettings::is_ai_disabled_for_project(self.project.read(cx), cx)
+    }
+
     pub fn path_style(&self, cx: &App) -> PathStyle {
         self.project.read(cx).path_style(cx)
     }

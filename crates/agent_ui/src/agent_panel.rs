@@ -5258,7 +5258,7 @@ impl Panel for AgentPanel {
     }
 
     fn enabled(&self, cx: &App) -> bool {
-        AgentSettings::get_global(cx).enabled(cx)
+        AgentSettings::get_global(cx).enabled_for_project(self.project.read(cx), cx)
     }
 
     fn is_awaiting_input(&self, cx: &App) -> bool {

@@ -839,9 +839,10 @@ impl TitleBar {
             .multi_workspace
             .as_ref()
             .and_then(|mw| mw.upgrade())
-            .map(|mw| mw.read(cx).sidebar_open())
-            .unwrap_or(false)
-            && PlatformTitleBar::is_multi_workspace_enabled(cx);
+            .is_some_and(|mw| {
+                let multi_workspace = mw.read(cx);
+                multi_workspace.sidebar_open() && multi_workspace.sidebar_available(cx)
+            });
 
         let is_threads_list_view_active = self
             .multi_workspace
@@ -1335,6 +1336,9 @@ impl TitleBar {
                 .child(Icon::new(IconName::ChevronDown).size(IconSize::Small))
         };
 
+        let ai_enabled =
+            !project::DisableAiSettings::is_ai_disabled_for_project(self.project.read(cx), cx);
+
         PopoverMenu::new("user-menu")
             .trigger(trigger)
             .menu(move |window, cx| {
@@ -1349,7 +1353,6 @@ impl TitleBar {
                 let display_account_id = display_account_id.clone();
                 let git_host_entries = git_host_entries.clone();
 
-                let ai_enabled = !project::DisableAiSettings::get_global(cx).disable_ai;
                 let current_layout = AgentSettings::get_layout(cx);
                 let is_editor = matches!(current_layout, WindowLayout::Editor(_));
                 let is_agent = matches!(current_layout, WindowLayout::Agent(_));

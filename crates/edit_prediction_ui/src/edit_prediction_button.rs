@@ -72,7 +72,11 @@ pub struct EditPredictionButton {
 impl Render for EditPredictionButton {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Return empty div if AI is disabled
-        if DisableAiSettings::get_global(cx).disable_ai {
+        let ai_disabled = match self.project.upgrade() {
+            Some(project) => DisableAiSettings::is_ai_disabled_for_project(project.read(cx), cx),
+            None => DisableAiSettings::get_global(cx).disable_ai,
+        };
+        if ai_disabled {
             return div().hidden();
         }
 

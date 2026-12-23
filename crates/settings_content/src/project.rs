@@ -97,7 +97,8 @@ pub struct ProjectSettingsContent {
     /// The list of custom Git hosting providers.
     pub git_hosting_providers: Option<ExtendingVec<GitHostingProviderConfig>>,
 
-    /// Whether to disable all AI features in Zed.
+    /// Whether to disable all AI features in Lathe.
+    /// In a project's settings, this applies to that project only.
     ///
     /// Default: false
     pub disable_ai: Option<SaturatingBool>,

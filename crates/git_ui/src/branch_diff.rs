@@ -790,7 +790,7 @@ impl Render for BranchDiffToolbar {
             .multibuffer()
             .read(cx)
             .is_empty();
-        let is_ai_enabled = AgentSettings::get_global(cx).enabled(cx);
+        let is_ai_enabled = AgentSettings::get_global(cx).enabled_for_project(project.read(cx), cx);
 
         let show_review_button = !is_multibuffer_empty && is_ai_enabled;
 

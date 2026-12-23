@@ -1280,7 +1280,7 @@ impl EditPredictionStore {
         project: &Entity<Project>,
         cx: &mut Context<Self>,
     ) -> Option<Entity<Copilot>> {
-        if DisableAiSettings::get(None, cx).disable_ai {
+        if DisableAiSettings::is_ai_disabled_for_project(project.read(cx), cx) {
             return None;
         }
         let state = self.get_or_init_project(project, cx);

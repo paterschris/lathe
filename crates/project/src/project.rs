@@ -1231,7 +1231,8 @@ pub enum PulledDiagnostics {
     },
 }
 
-/// Whether to disable all AI features in Zed.
+/// Whether to disable all AI features in Lathe.
+/// In a project's settings, this applies to that project only.
 ///
 /// Default: false
 #[derive(Copy, Clone, Debug, RegisterSetting)]
@@ -1262,6 +1263,26 @@ impl DisableAiSettings {
             path: f.path().as_ref(),
         });
         Self::get(location, cx).disable_ai
+    }
+
+    /// Returns whether AI is disabled for a project, either by the user's own settings or
+    /// by the settings at the root of one of the project's folders.
+    ///
+    /// Lathe: one project's `disable_ai` no longer changes the global value, so anything
+    /// that acts for a project asks here instead of `get_global`.
+    pub fn is_ai_disabled_for_project(project: &Project, cx: &App) -> bool {
+        Self::is_ai_disabled_for_worktrees(project.worktree_store.read(cx), cx)
+    }
+
+    pub fn is_ai_disabled_for_worktrees(worktree_store: &WorktreeStore, cx: &App) -> bool {
+        Self::get_global(cx).disable_ai
+            || worktree_store.worktrees().any(|worktree| {
+                let location = settings::SettingsLocation {
+                    worktree_id: worktree.read(cx).id(),
+                    path: RelPath::empty(),
+                };
+                Self::get(Some(location), cx).disable_ai
+            })
     }
 }
 
@@ -2114,6 +2135,26 @@ impl Project {
     }
 
     fn release(&mut self, cx: &mut App) {
+        // Lathe: drop the project's settings from the settings store. Nothing else does
+        // when a project goes away whole: the settings observer only hears about
+        // worktrees that are removed one by one, and the worktree store can outlive the
+        // project, so the settings would otherwise stay until the app quits.
+        if cx.has_global::<SettingsStore>() {
+            let worktree_ids: Vec<WorktreeId> = self
+                .worktree_store
+                .read(cx)
+                .worktrees()
+                .map(|worktree| worktree.read(cx).id())
+                .collect();
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                for worktree_id in worktree_ids {
+                    if store.has_local_settings(worktree_id, cx) {
+                        store.clear_local_settings(worktree_id, cx).log_err();
+                    }
+                }
+            });
+        }
+
         if let Some(client) = self.remote_client.take() {
             let shutdown = client.update(cx, |client, cx| {
                 client.shutdown_processes(

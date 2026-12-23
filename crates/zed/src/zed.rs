@@ -995,18 +995,15 @@ fn setup_or_teardown_ai_panel<P: Panel>(
     ) -> Task<anyhow::Result<Entity<P>>>
     + 'static,
 ) -> Task<anyhow::Result<()>> {
-    let disable_ai = SettingsStore::global(cx)
-        .get::<DisableAiSettings>(None)
-        .disable_ai
-        || cfg!(test);
+    // Lathe: asked for this workspace's project, so a project that turns AI off loses
+    // its own panel without taking the panel away from every other open project.
+    let disable_ai = workspace.is_ai_disabled(cx) || cfg!(test);
     let existing_panel = workspace.panel::<P>(cx);
     match (disable_ai, existing_panel) {
         (false, None) => cx.spawn_in(window, async move |workspace, cx| {
             let panel = load_panel(workspace.clone(), cx.clone()).await?;
             workspace.update_in(cx, |workspace, window, cx| {
-                let disable_ai = SettingsStore::global(cx)
-                    .get::<DisableAiSettings>(None)
-                    .disable_ai;
+                let disable_ai = workspace.is_ai_disabled(cx);
                 let have_panel = workspace.panel::<P>(cx).is_some();
                 if !disable_ai && !have_panel {
                     workspace.add_panel(panel, window, cx);
@@ -1068,10 +1065,21 @@ async fn initialize_agent_panel(
         //
         // Once we ship `assistant2` we can push this back down into `agent::agent_panel::init`.
         if !cfg!(test) {
-            workspace
-                .register_action(agent_ui::AgentPanel::toggle_focus)
-                .register_action(agent_ui::AgentPanel::focus)
-                .register_action(agent_ui::AgentPanel::toggle);
+            // Lathe: attached only while this workspace has an agent panel. Without a
+            // handler the macOS menu bar grays out "Agent Panel" for a window whose
+            // project turned AI off, where a handler that does nothing would leave the
+            // item looking usable.
+            workspace.register_action_renderer(|div, workspace, _, cx| {
+                let has_agent_panel = workspace
+                    .panel::<agent_ui::AgentPanel>(cx)
+                    .is_some_and(|panel| panel.read(cx).enabled(cx));
+                if !has_agent_panel {
+                    return div;
+                }
+                div.on_action(cx.listener(agent_ui::AgentPanel::toggle_focus))
+                    .on_action(cx.listener(agent_ui::AgentPanel::focus))
+                    .on_action(cx.listener(agent_ui::AgentPanel::toggle))
+            });
         }
     })?;
 

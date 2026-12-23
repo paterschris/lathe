@@ -451,7 +451,7 @@ impl ContextServerStore {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut subscriptions = vec![cx.observe_global::<SettingsStore>(move |this, cx| {
-            let ai_disabled = DisableAiSettings::get_global(cx).disable_ai;
+            let ai_disabled = this.is_ai_disabled(cx);
             let ai_was_disabled = this.ai_disabled;
             this.ai_disabled = ai_disabled;
 
@@ -479,7 +479,7 @@ impl ContextServerStore {
 
         if maintain_server_loop {
             subscriptions.push(cx.observe(&registry, |this, _registry, cx| {
-                if !DisableAiSettings::get_global(cx).disable_ai {
+                if !this.is_ai_disabled(cx) {
                     this.available_context_servers_changed(cx);
                 }
             }));
@@ -488,7 +488,7 @@ impl ContextServerStore {
                     event,
                     WorktreeStoreEvent::WorktreeAdded(_)
                         | WorktreeStoreEvent::WorktreeRemoved(_, _)
-                ) && !DisableAiSettings::get_global(cx).disable_ai
+                ) && !this.is_ai_disabled(cx)
                 {
                     this.context_server_settings =
                         Self::resolve_all_context_server_settings(&this.worktree_store, cx);
@@ -497,7 +497,8 @@ impl ContextServerStore {
             }));
         }
 
-        let ai_disabled = DisableAiSettings::get_global(cx).disable_ai;
+        let ai_disabled =
+            DisableAiSettings::is_ai_disabled_for_worktrees(worktree_store.read(cx), cx);
         let mut this = Self {
             state,
             _subscriptions: subscriptions,
@@ -513,10 +514,16 @@ impl ContextServerStore {
             context_server_factory,
             server_working_directories: HashMap::default(),
         };
-        if maintain_server_loop && !DisableAiSettings::get_global(cx).disable_ai {
+        if maintain_server_loop && !this.is_ai_disabled(cx) {
             this.available_context_servers_changed(cx);
         }
         this
+    }
+
+    /// Whether AI is off for this store's project. Lathe: asked per project, so one
+    /// project that opts out doesn't stop the servers of every other open project.
+    fn is_ai_disabled(&self, cx: &App) -> bool {
+        DisableAiSettings::is_ai_disabled_for_worktrees(self.worktree_store.read(cx), cx)
     }
 
     pub fn get_server(&self, id: &ContextServerId) -> Option<Arc<ContextServer>> {
@@ -1766,7 +1773,7 @@ impl ContextServerStore {
 
     async fn maintain_servers(this: WeakEntity<Self>, cx: &mut AsyncApp) -> Result<()> {
         // Don't start context servers if AI is disabled
-        let ai_disabled = this.update(cx, |_, cx| DisableAiSettings::get_global(cx).disable_ai)?;
+        let ai_disabled = this.update(cx, |this, cx| this.is_ai_disabled(cx))?;
         if ai_disabled {
             // Stop all running servers when AI is disabled
             this.update(cx, |this, cx| {

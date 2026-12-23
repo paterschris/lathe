@@ -24923,10 +24923,11 @@ mod disable_ai_settings_tests {
                 settings.disable_ai,
                 "Project-level disable_ai=true should disable AI for files in that project"
             );
-            // Global should now also be true since project-level disable_ai is merged into global
+            // Lathe: the global value is the user's own setting. A project that turns AI
+            // off must not turn it off for every other project and window.
             assert!(
-                DisableAiSettings::get_global(cx).disable_ai,
-                "Global setting should be affected by project-level disable_ai=true"
+                !DisableAiSettings::get_global(cx).disable_ai,
+                "Project-level disable_ai=true should not change the global setting"
             );
         });
 
@@ -24979,6 +24980,157 @@ mod disable_ai_settings_tests {
             );
         });
     }
+
+    #[gpui::test]
+    async fn test_project_disable_ai_leaves_other_projects_alone(cx: &mut TestAppContext) {
+        use settings::{LocalSettingsKind, LocalSettingsPath, SettingsLocation};
+        use util::rel_path::RelPath;
+        use worktree::WorktreeId;
+
+        cx.update(|cx| settings::init(cx));
+
+        let opted_out_worktree = WorktreeId::from_usize(1);
+        let other_worktree = WorktreeId::from_usize(2);
+        let root = |worktree_id| SettingsLocation {
+            worktree_id,
+            path: RelPath::empty(),
+        };
+
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_local_settings(
+                    opted_out_worktree,
+                    LocalSettingsPath::InWorktree(std::sync::Arc::from(RelPath::empty())),
+                    LocalSettingsKind::Settings,
+                    Some(r#"{ "disable_ai": true }"#),
+                    cx,
+                )
+                .unwrap();
+            store
+                .set_local_settings(
+                    other_worktree,
+                    LocalSettingsPath::InWorktree(std::sync::Arc::from(RelPath::empty())),
+                    LocalSettingsKind::Settings,
+                    Some(r#"{ "tab_size": 2 }"#),
+                    cx,
+                )
+                .unwrap();
+        });
+
+        cx.update(|cx| {
+            assert!(DisableAiSettings::get(Some(root(opted_out_worktree)), cx).disable_ai);
+            assert!(
+                !DisableAiSettings::get(Some(root(other_worktree)), cx).disable_ai,
+                "Another project should keep AI while the opted-out project is loaded"
+            );
+            assert!(!DisableAiSettings::get_global(cx).disable_ai);
+        });
+
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.clear_local_settings(opted_out_worktree, cx).unwrap();
+        });
+
+        cx.update(|cx| {
+            assert!(!DisableAiSettings::get(Some(root(opted_out_worktree)), cx).disable_ai);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_local_settings_change_keeps_os_level_disable_ai(cx: &mut TestAppContext) {
+        use settings::{LocalSettingsKind, LocalSettingsPath};
+        use util::rel_path::RelPath;
+        use worktree::WorktreeId;
+
+        cx.update(|cx| settings::init(cx));
+
+        let disabled_for_every_os = serde_json::json!({
+            "macos": { "disable_ai": true },
+            "linux": { "disable_ai": true },
+            "windows": { "disable_ai": true },
+        })
+        .to_string();
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.set_user_settings(&disabled_for_every_os, cx).unwrap();
+        });
+        cx.update(|cx| {
+            assert!(DisableAiSettings::get_global(cx).disable_ai);
+        });
+
+        // Loading a project's settings used to rebuild the global value from the plain
+        // user settings alone, which turned AI back on here.
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_local_settings(
+                    WorktreeId::from_usize(1),
+                    LocalSettingsPath::InWorktree(std::sync::Arc::from(RelPath::empty())),
+                    LocalSettingsKind::Settings,
+                    Some(r#"{ "tab_size": 2 }"#),
+                    cx,
+                )
+                .unwrap();
+        });
+        cx.update(|cx| {
+            assert!(
+                DisableAiSettings::get_global(cx).disable_ai,
+                "An OS-level disable_ai should survive a project's settings loading"
+            );
+        });
+    }
+}
+
+#[gpui::test]
+async fn test_disable_ai_follows_project_and_is_cleared_on_drop(cx: &mut gpui::TestAppContext) {
+    use settings::Settings as _;
+
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/no_ai"),
+        json!({
+            ".zed": { "settings.json": r#"{ "disable_ai": true }"# },
+            "a.rs": "",
+        }),
+    )
+    .await;
+    fs.insert_tree(path!("/ai"), json!({ "b.rs": "" })).await;
+
+    let no_ai_project = Project::test(fs.clone(), [path!("/no_ai").as_ref()], cx).await;
+    let ai_project = Project::test(fs.clone(), [path!("/ai").as_ref()], cx).await;
+    cx.run_until_parked();
+
+    let no_ai_worktree_id = no_ai_project.read_with(cx, |project, cx| {
+        project.worktrees(cx).next().unwrap().read(cx).id()
+    });
+    cx.update(|cx| {
+        assert!(DisableAiSettings::is_ai_disabled_for_project(
+            no_ai_project.read(cx),
+            cx
+        ));
+        assert!(!DisableAiSettings::is_ai_disabled_for_project(
+            ai_project.read(cx),
+            cx
+        ));
+        assert!(!DisableAiSettings::get_global(cx).disable_ai);
+        assert!(
+            cx.global::<SettingsStore>()
+                .has_local_settings(no_ai_worktree_id, cx)
+        );
+    });
+
+    // Closing a project drops it whole, without removing its worktrees one by one.
+    drop(no_ai_project);
+    // An entity dropped outside of an update is released at the end of the next one.
+    cx.update(|_| {});
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        assert!(
+            !cx.global::<SettingsStore>()
+                .has_local_settings(no_ai_worktree_id, cx),
+            "A dropped project's settings should leave the settings store"
+        );
+    });
 }
 
 #[gpui::test]

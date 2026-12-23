@@ -555,6 +555,86 @@ async fn test_context_server_enabled_disabled(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_context_server_respects_project_disable_ai(cx: &mut TestAppContext) {
+    const SERVER_1_ID: &str = "mcp-1";
+
+    let server_1_id = ContextServerId(SERVER_1_ID.into());
+
+    cx.update(|cx| {
+        let settings_store = SettingsStore::test(cx);
+        cx.set_global(settings_store);
+        DisableAiSettings::register(cx);
+    });
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/no_ai"),
+        json!({
+            ".zed": { "settings.json": r#"{ "disable_ai": true }"# },
+            "code.rs": "",
+        }),
+    )
+    .await;
+    fs.insert_tree(path!("/ai"), json!({ "code.rs": "" })).await;
+    let no_ai_project = Project::test(fs.clone(), [path!("/no_ai").as_ref()], cx).await;
+    let ai_project = Project::test(fs.clone(), [path!("/ai").as_ref()], cx).await;
+    cx.run_until_parked();
+
+    let executor = cx.executor();
+    let stores = [&no_ai_project, &ai_project].map(|project| {
+        let store = project.read_with(cx, |project, _| project.context_server_store());
+        store.update(cx, |store, _| {
+            let executor = executor.clone();
+            store.set_context_server_factory(Box::new(move |id, _| {
+                Arc::new(ContextServer::new(
+                    id.clone(),
+                    Arc::new(create_fake_transport(id.0.to_string(), executor.clone())),
+                ))
+            }));
+        });
+        store
+    });
+    let [no_ai_store, ai_store] = stores;
+
+    {
+        // The project that uses AI starts its server while the other one is open.
+        let _server_events = assert_server_events(
+            &ai_store,
+            vec![
+                (server_1_id.clone(), ContextServerStatus::Starting),
+                (server_1_id.clone(), ContextServerStatus::Running),
+            ],
+            cx,
+        );
+        set_context_server_configuration(
+            vec![(
+                server_1_id.0.clone(),
+                settings::ContextServerSettingsContent::Stdio {
+                    enabled: true,
+                    remote: false,
+                    command: ContextServerCommand {
+                        path: "somebinary".into(),
+                        args: vec!["arg".to_string()],
+                        env: None,
+                        timeout: None,
+                    },
+                },
+            )],
+            cx,
+        );
+        cx.run_until_parked();
+    }
+
+    cx.update(|cx| {
+        assert_eq!(
+            no_ai_store.read(cx).status_for_server(&server_1_id),
+            None,
+            "Server should not start for a project that turned AI off"
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_context_server_respects_disable_ai(cx: &mut TestAppContext) {
     const SERVER_1_ID: &str = "mcp-1";
 

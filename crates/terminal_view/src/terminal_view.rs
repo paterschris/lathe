@@ -771,7 +771,12 @@ impl TerminalView {
                     has_selection
                         && self.shows_workspace_actions()
                         && !matches!(self.mode, TerminalMode::Embedded { .. })
-                        && AgentSettings::try_get(cx).is_some_and(|settings| settings.enabled(cx)),
+                        && AgentSettings::try_get(cx).is_some_and(|settings| {
+                            match self.project.upgrade() {
+                                Some(project) => settings.enabled_for_project(project.read(cx), cx),
+                                None => settings.enabled(cx),
+                            }
+                        }),
                     |menu| {
                         menu.separator()
                             .action("Add to Agent Thread", Box::new(AddSelectionToThread))
