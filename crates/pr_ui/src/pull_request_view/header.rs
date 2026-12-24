@@ -28,6 +28,9 @@ impl PullRequestView {
         };
         // Action buttons are only relevant while the PR is open.
         let actions_enabled = matches!(detail.state, PullRequestState::Open) && !in_flight;
+        let agent_available = self.workspace.upgrade().is_some_and(|workspace| {
+            crate::review_with_agent::is_available(workspace.read(cx), cx)
+        });
         // Enable merge unless the host reports a real conflict. Bitbucket never
         // reports mergeability and GitHub computes it lazily, so treating
         // "unknown" as mergeable keeps the buttons usable for anyone with merge
@@ -327,13 +330,15 @@ impl PullRequestView {
                                 this.start_add_reviewer(window, cx);
                             })),
                     )
-                    .child(
-                        Button::new("pr-review-with-agent", "Review with agent").on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.start_review_with_agent(window, cx);
-                            }),
-                        ),
-                    )
+                    .when(agent_available, |this| {
+                        this.child(
+                            Button::new("pr-review-with-agent", "Review with agent").on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.start_review_with_agent(window, cx);
+                                }),
+                            ),
+                        )
+                    })
                     // Merging, closing and flipping draft state belong to whoever
                     // opened the pull request. A reviewer can still reach them,
                     // but from behind a menu, so that landing or declining

@@ -13,6 +13,7 @@ name = "pr_ui"
 path = "src/pr_ui.rs"
 
 [dependencies]
+agent_settings.workspace = true
 anyhow.workspace = true
 buffer_diff.workspace = true
 collections.workspace = true

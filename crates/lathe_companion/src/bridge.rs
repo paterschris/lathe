@@ -25,8 +25,9 @@ use collections::{BTreeSet, HashMap, HashSet};
 use gpui::{
     App, AppContext as _, Context, Entity, Global, SharedString, Subscription, Task, WeakEntity,
 };
+use project::DisableAiSettings;
 use release_channel::ReleaseChannel;
-use settings::Settings as _;
+use settings::{Settings as _, SettingsStore};
 use sha2::{Digest as _, Sha256};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 use util::{ResultExt as _, path_list::PathList};
@@ -40,7 +41,7 @@ mod thread_events;
 mod workspaces;
 
 use config_options::{config_value, convert_config_options, phone_config_options};
-use workspaces::{available_agents, load_in_background, workspace_list};
+use workspaces::{AiOff, available_agents, load_in_background, workspace_list};
 pub(crate) use workspaces::{open_workspace, open_workspace_paths, workspace_id};
 
 /// Entries a snapshot or `load_older` page carries. Older ones load on demand.
@@ -95,6 +96,8 @@ pub(crate) struct Bridge {
     /// The phones following each terminal's screen.
     terminal_subscribers: HashMap<String, HashSet<String>>,
     list_flush: Option<Task<()>>,
+    /// As of the last settings change, to tell when the thread list changed with it.
+    ai_off: AiOff,
     keep_awake: Option<keep_awake::Assertion>,
     _subscriptions: Vec<Subscription>,
 }
@@ -148,6 +151,13 @@ impl Bridge {
         if let Some(store) = ThreadMetadataStore::try_global(cx) {
             subscriptions.push(cx.observe(&store, |this, _, cx| this.complete_new_threads(cx)));
         }
+        subscriptions.push(cx.observe_global::<SettingsStore>(|this, cx| {
+            let ai_off = AiOff::current(cx);
+            if this.ai_off != ai_off {
+                this.ai_off = ai_off;
+                this.schedule_list_flush(cx);
+            }
+        }));
         let terminals = Terminals::global(cx);
         if let Some(terminals) = &terminals {
             subscriptions.push(cx.subscribe(terminals, |this, _, event, cx| {
@@ -167,6 +177,7 @@ impl Bridge {
             terminals,
             terminal_subscribers: HashMap::default(),
             list_flush: None,
+            ai_off: AiOff::current(cx),
             keep_awake: None,
             _subscriptions: subscriptions,
         };
@@ -329,10 +340,12 @@ impl Bridge {
             return Vec::new();
         };
         let threads = self.threads.read(cx);
+        let ai_off = AiOff::current(cx);
         let mut metadata = store
             .read(cx)
             .entries()
             .filter(|metadata| !metadata.archived && !metadata.is_draft())
+            .filter(|metadata| !ai_off.hides(metadata.folder_paths()))
             .collect::<Vec<_>>();
         metadata.sort_by_key(|metadata| std::cmp::Reverse(metadata.updated_at));
         metadata

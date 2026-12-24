@@ -399,6 +399,10 @@ pub(super) fn row_context_menu(
     let number = summary.number;
     let title = summary.title.clone();
     let summary = summary.clone();
+    let agent_available = panel
+        .upgrade()
+        .and_then(|panel| panel.read(cx).workspace.upgrade())
+        .is_some_and(|workspace| review_with_agent::is_available(workspace.read(cx), cx));
     ContextMenu::build(window, cx, move |menu, _window, _cx| {
         let summary = summary.clone();
         let panel_for_review = panel.clone();
@@ -412,12 +416,14 @@ pub(super) fn row_context_menu(
         menu.entry("Open on Host Website", None, move |_window, cx| {
             cx.open_url(&open_url);
         })
-        .entry("Review with Agent…", None, move |window, cx| {
-            panel_for_review
-                .update(cx, |panel, cx| {
-                    panel.review_with_agent(section_index, &summary, window, cx);
-                })
-                .ok();
+        .when(agent_available, move |menu| {
+            menu.entry("Review with Agent…", None, move |window, cx| {
+                panel_for_review
+                    .update(cx, |panel, cx| {
+                        panel.review_with_agent(section_index, &summary, window, cx);
+                    })
+                    .ok();
+            })
         })
         .separator()
         .entry("Copy Link", None, move |_window, cx| {
