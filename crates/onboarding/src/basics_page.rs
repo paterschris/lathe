@@ -8,9 +8,10 @@ use fs::Fs;
 use gpui::{Action, Animation, AnimationExt, App, Entity, IntoElement, TaskExt, pulsating_between};
 use project::agent_server_store::AllAgentServersSettings;
 use project::project_settings::ProjectSettings;
-use project::{AgentRegistryStore, RegistryAgent};
+use project::{AgentRegistryStore, DisableAiSettings, RegistryAgent};
 use settings::{
-    BaseKeymap, CustomAgentServerSettings, Settings, SettingsStore, update_settings_file,
+    BaseKeymap, CustomAgentServerSettings, SaturatingBool, Settings, SettingsStore,
+    update_settings_file,
 };
 use theme::{Appearance, SystemAppearance, ThemeRegistry};
 use theme_settings::{ThemeAppearanceMode, ThemeName, ThemeSelection, ThemeSettings};
@@ -631,7 +632,57 @@ fn render_zed_agent_button(user_store: &Entity<UserStore>, cx: &mut App) -> impl
         })
 }
 
-fn render_ai_section(user_store: &Entity<UserStore>, cx: &mut App) -> impl IntoElement {
+fn render_ai_switch(ai_enabled: bool, tab_index: &mut isize, cx: &mut App) -> impl IntoElement {
+    SwitchField::new(
+        "onboarding-ai-features",
+        Some("AI Features"),
+        Some("Agents, edit predictions and everything else in Lathe that uses AI".into()),
+        if ai_enabled {
+            ui::ToggleState::Selected
+        } else {
+            ui::ToggleState::Unselected
+        },
+        {
+            let fs = <dyn Fs>::global(cx);
+            move |&selection, _, cx| {
+                let enabled = match selection {
+                    ToggleState::Selected => true,
+                    ToggleState::Unselected => false,
+                    ToggleState::Indeterminate => {
+                        return;
+                    }
+                };
+                update_settings_file(fs.clone(), cx, move |setting, _| {
+                    setting.project.disable_ai = Some(SaturatingBool(!enabled));
+                });
+
+                telemetry::event!(
+                    "Welcome Page AI Features Toggled",
+                    options = if enabled { "on" } else { "off" }
+                );
+            }
+        },
+    )
+    .tab_index({
+        *tab_index += 1;
+        *tab_index - 1
+    })
+}
+
+fn render_ai_section(
+    tab_index: &mut isize,
+    user_store: &Entity<UserStore>,
+    cx: &mut App,
+) -> impl IntoElement {
+    let ai_enabled = !DisableAiSettings::get_global(cx).disable_ai;
+    let agent_setup = ai_enabled.then(|| render_agent_setup(user_store, cx));
+    v_flex()
+        .gap_4()
+        .children(agent_setup)
+        .child(render_ai_switch(ai_enabled, tab_index, cx))
+}
+
+fn render_agent_setup(user_store: &Entity<UserStore>, cx: &mut App) -> impl IntoElement {
     let registry_agents = AgentRegistryStore::try_global(cx)
         .map(|store| store.read(cx).agents().to_vec())
         .unwrap_or_default();
@@ -681,7 +732,7 @@ pub(crate) fn render_basics_page(user_store: &Entity<UserStore>, cx: &mut App) -
         .gap_6()
         .child(render_theme_section(&mut tab_index, cx))
         .child(render_base_keymap_section(&mut tab_index, cx))
-        .child(render_ai_section(user_store, cx))
+        .child(render_ai_section(&mut tab_index, user_store, cx))
         .child(render_import_settings_section(&mut tab_index, cx))
         .child(render_vim_mode_switch(&mut tab_index, cx))
         .child(render_worktree_auto_trust_switch(&mut tab_index, cx))

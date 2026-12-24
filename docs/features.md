@@ -196,6 +196,12 @@ Lathe only reviews what it can trace exactly. A write it can't match back to the
 
 ![An external agent's edit up for Keep/Reject review](../assets/screenshots/agent-edit-review.png)
 
+### Using Lathe without AI
+
+Set `"disable_ai": true` in your settings, or turn off **AI Features** on the Onboarding page, and every AI feature goes away: the agent panel and threads sidebar, edit predictions, the inline assistant, and the AI commands in the command palette. Lathe's own additions follow the same switch. **Review with agent** leaves the pull request view and the pull request panel's menu, the Companion stops listing agent threads on your phone (terminals and pull requests stay), and an extension that asks to start an agent thread gets an error instead.
+
+The same line in a project's `.zed/settings.json` turns AI off for that project only, and your other projects keep it.
+
 ---
 
 ## Lathe Companion

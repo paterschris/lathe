@@ -59,6 +59,43 @@ pub(crate) fn open_workspace_paths(
         .collect()
 }
 
+/// Where AI is turned off: everywhere by the user, or in the open projects
+/// that opted out. Threads there stay off the phone, the way the desktop hides
+/// its threads sidebar.
+#[derive(Default, PartialEq)]
+pub(super) struct AiOff {
+    everywhere: bool,
+    folders: Vec<PathList>,
+}
+
+impl AiOff {
+    pub(super) fn current(cx: &App) -> Self {
+        if DisableAiSettings::get_global(cx).disable_ai {
+            return Self {
+                everywhere: true,
+                folders: Vec::new(),
+            };
+        }
+        let folders = open_workspace_paths(cx)
+            .into_iter()
+            .filter(|(_, workspace, _)| {
+                workspace
+                    .upgrade()
+                    .is_some_and(|workspace| workspace.read(cx).is_ai_disabled(cx))
+            })
+            .map(|(paths, _, _)| paths)
+            .collect();
+        Self {
+            everywhere: false,
+            folders,
+        }
+    }
+
+    pub(super) fn hides(&self, folders: &PathList) -> bool {
+        self.everywhere || self.folders.contains(folders)
+    }
+}
+
 /// The open workspace with this id, if any window shows it.
 pub(crate) fn open_workspace(workspace_id: &str, cx: &App) -> Option<Entity<workspace::Workspace>> {
     open_workspace_paths(cx)
