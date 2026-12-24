@@ -575,6 +575,10 @@ pub enum CompletionIntent {
 }
 
 impl CompletionIntent {
+    pub fn is_complete(&self) -> bool {
+        self == &Self::Complete
+    }
+
     pub fn is_compose(&self) -> bool {
         self == &Self::Compose
     }

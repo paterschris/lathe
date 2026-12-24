@@ -522,7 +522,6 @@ pub enum CompletionIntent {
     ToolResults,
     ThreadSummarization,
     ThreadContextSummarization,
-    // Older serialized requests can still contain the two inline assistant intents.
     InlineAssist,
     TerminalInlineAssist,
     GenerateGitCommitMessage,

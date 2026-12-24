@@ -2537,6 +2537,11 @@ impl Terminal {
         content_text(&term)
     }
 
+    pub fn last_n_non_empty_lines(&self, n: usize) -> Vec<String> {
+        let terminal = self.term.lock_unfair();
+        last_non_empty_lines(&terminal, n)
+    }
+
     pub fn focus_in(&self) {
         if self.last_content.mode.contains(Modes::FOCUS_IN_OUT) {
             self.write_to_pty("\x1b[I".as_bytes());

@@ -171,6 +171,7 @@ pub enum HighlightKey {
     HighlightsTreeView(usize),
     HoverState,
     HoveredLinkState,
+    InlineAssist,
     InputComposition,
     /// Decorations from Lathe extensions, one key per style and color.
     LatheExtension(usize),
