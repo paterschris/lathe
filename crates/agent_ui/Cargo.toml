@@ -15,12 +15,15 @@ doctest = false
 [features]
 test-support = [
     "acp_thread/test-support",
+    "eval_utils",
     "gpui/test-support",
     "language/test-support",
+    "reqwest_client",
     "workspace/test-support",
     "agent/test-support",
 ]
 audio = ["dep:audio"]
+unit-eval = []
 
 [dependencies]
 acp_thread.workspace = true
@@ -47,6 +50,7 @@ component.workspace = true
 context_server.workspace = true
 db.workspace = true
 editor.workspace = true
+eval_utils = { workspace = true, optional = true }
 extension.workspace = true
 extension_host.workspace = true
 feature_flags.workspace = true
@@ -58,6 +62,7 @@ fuzzy_nucleo.workspace = true
 git.workspace = true
 git_ui_core.workspace = true
 gpui.workspace = true
+gpui_tokio.workspace = true
 heapless.workspace = true
 html_to_markdown.workspace = true
 http_client.workspace = true
@@ -69,6 +74,7 @@ jsonschema.workspace = true
 language.workspace = true
 language_model.workspace = true
 language_model_selector.workspace = true
+language_models.workspace = true
 log.workspace = true
 lru.workspace = true
 lsp.workspace = true
@@ -85,6 +91,7 @@ postage.workspace = true
 project.workspace = true
 prompt_store.workspace = true
 proto.workspace = true
+rand.workspace = true
 release_channel.workspace = true
 remote.workspace = true
 remote_connection.workspace = true
@@ -97,6 +104,7 @@ serde.workspace = true
 serde_json.workspace = true
 serde_json_lenient.workspace = true
 settings.workspace = true
+streaming_diff.workspace = true
 task.workspace = true
 telemetry.workspace = true
 terminal.workspace = true
@@ -125,10 +133,12 @@ client = { workspace = true, features = ["test-support"] }
 ctor.workspace = true
 db = { workspace = true, features = ["test-support"] }
 editor = { workspace = true, features = ["test-support"] }
+eval_utils.workspace = true
 gpui = { workspace = true, "features" = ["test-support"] }
 http_client = { workspace = true, features = ["test-support"] }
 indoc.workspace = true
 language = { workspace = true, "features" = ["test-support"] }
+languages = { workspace = true, features = ["test-support"] }
 language_model = { workspace = true, "features" = ["test-support"] }
 picker = { workspace = true, features = ["test-support"] }
 pretty_assertions.workspace = true
@@ -139,6 +149,7 @@ remote_connection = { workspace = true, features = ["test-support"] }
 search = { workspace = true, features = ["test-support"] }
 semver.workspace = true
 shlex.workspace = true
+reqwest_client.workspace = true
 tempfile.workspace = true
 vim.workspace = true
 terminal = { workspace = true, features = ["test-support"] }

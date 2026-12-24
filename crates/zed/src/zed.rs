@@ -1080,6 +1080,7 @@ async fn initialize_agent_panel(
                     .on_action(cx.listener(agent_ui::AgentPanel::focus))
                     .on_action(cx.listener(agent_ui::AgentPanel::toggle))
             });
+            workspace.register_action(agent_ui::InlineAssistant::inline_assist);
         }
     })?;
 
@@ -2610,6 +2611,7 @@ const AI_ACTION_NAMESPACES: &[&str] = &[
     "agent::",
     "assistant::",
     "edit_prediction::",
+    "inline_assistant::",
     "zeta::",
 ];
 
@@ -3102,6 +3104,7 @@ mod tests {
     use languages::{markdown_lang, rust_lang};
     use pretty_assertions::{assert_eq, assert_ne};
     use project::{Project, ProjectPath};
+    use prompt_store::PromptBuilder;
     use remote::RemoteClient;
     use remote_server::{HeadlessAppState, HeadlessProject};
     use semver::Version;
@@ -6671,6 +6674,7 @@ mod tests {
                 "highlights_tree_view",
                 "icon_theme_selector",
                 "image_viewer",
+                "inline_assistant",
                 "journal",
                 "keymap_editor",
                 "lathe_companion",
@@ -6941,6 +6945,7 @@ mod tests {
             language_models::init(app_state.user_store.clone(), app_state.client.clone(), cx);
             web_search::init(cx);
             web_search_providers::init(app_state.client.clone(), app_state.user_store.clone(), cx);
+            let prompt_builder = PromptBuilder::load(app_state.fs.clone(), false, cx);
             project::AgentRegistryStore::init_global(
                 cx,
                 app_state.fs.clone(),
@@ -6948,6 +6953,7 @@ mod tests {
             );
             agent_ui::init(
                 app_state.fs.clone(),
+                prompt_builder,
                 app_state.languages.clone(),
                 true,
                 false,
@@ -7223,6 +7229,8 @@ mod tests {
     async fn test_disable_ai_filters_keybindings(cx: &mut gpui::TestAppContext) {
         let _app_state = init_keymap_test(cx);
 
+        // With AI enabled, the default keymap should include the assistant
+        // bindings that intercept e.g. ctrl-enter in the editor.
         cx.update(load_default_keymap);
         cx.update(|cx| {
             let keymap = cx.key_bindings();
@@ -7260,8 +7268,11 @@ mod tests {
         });
 
         // User-defined bindings to AI actions should also be filtered.
-        let user_binding =
-            KeyBinding::new("ctrl-enter", zed_actions::agent::AddSelectionToThread, None);
+        let user_binding = KeyBinding::new(
+            "ctrl-enter",
+            zed_actions::assistant::InlineAssist { prompt: None },
+            None,
+        );
         cx.update(|cx| reload_keymaps(cx, vec![user_binding]));
         cx.update(|cx| {
             let keymap = cx.key_bindings();
