@@ -1,7 +1,7 @@
 use crate::{
     context::load_context,
     inline_prompt_editor::{
-        CodegenStatus, PromptEditor, PromptEditorEvent, TerminalInlineAssistId,
+        CodegenStatus, PromptEditor, PromptEditorEvent, PromptEditorOptions, TerminalInlineAssistId,
     },
     terminal_codegen::{CLEAR_INPUT, CodegenEvent, TerminalCodegen},
 };
@@ -82,14 +82,16 @@ impl TerminalInlineAssistant {
         let prompt_editor = cx.new(|cx| {
             PromptEditor::new_terminal(
                 assist_id,
-                self.prompt_history.clone(),
-                prompt_buffer.clone(),
                 codegen,
-                session_id,
-                self.fs.clone(),
-                thread_store.clone(),
-                project.clone(),
-                workspace.clone(),
+                PromptEditorOptions {
+                    prompt_history: self.prompt_history.clone(),
+                    prompt_buffer: prompt_buffer.clone(),
+                    session_id,
+                    fs: self.fs.clone(),
+                    thread_store: thread_store.clone(),
+                    project: project.clone(),
+                    workspace: workspace.clone(),
+                },
                 window,
                 cx,
             )
