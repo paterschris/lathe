@@ -148,7 +148,10 @@ pub(crate) fn request_prediction_with_zeta(
                     prompt_input: Zeta2PromptInput,
                     formatted_prompt: Option<String>,
                 },
-                V4(Zeta3PromptInput),
+                V4 {
+                    prompt_input: Zeta3PromptInput,
+                    related_files: Vec<zeta_prompt::RelatedFile>,
+                },
             }
 
             let cursor_offset = position.to_offset(&snapshot);
@@ -167,20 +170,23 @@ pub(crate) fn request_prediction_with_zeta(
                     let syntax_ranges =
                         compute_syntax_ranges(&snapshot, cursor_offset, &(0..snapshot.len()));
 
-                    RequestInput::V4(Zeta3PromptInput {
-                        cursor_path: excerpt_path,
-                        cursor_position: FilePosition {
-                            row: cursor_point.row,
-                            column: cursor_point.column,
+                    RequestInput::V4 {
+                        prompt_input: Zeta3PromptInput {
+                            cursor_path: excerpt_path,
+                            cursor_position: FilePosition {
+                                row: cursor_point.row,
+                                column: cursor_point.column,
+                            },
+                            events,
+                            editable_context,
+                            syntax_ranges,
+                            active_buffer_diagnostics,
+                            in_open_source_repo: is_open_source,
+                            can_collect_data,
+                            repo_url,
                         },
-                        events,
-                        editable_context,
-                        syntax_ranges,
-                        active_buffer_diagnostics,
-                        in_open_source_repo: is_open_source,
-                        can_collect_data,
-                        repo_url,
-                    })
+                        related_files,
+                    }
                 } else {
                     let (full_context_offset_range, prompt_input) = zeta2_prompt_input(
                         &snapshot,
@@ -207,7 +213,7 @@ pub(crate) fn request_prediction_with_zeta(
                     RequestInput::V3 {
                         formatted_prompt, ..
                     } => formatted_prompt.clone(),
-                    RequestInput::V4(_) => None,
+                    RequestInput::V4 { .. } => None,
                 };
                 debug_tx
                     .unbounded_send(DebugEvent::EditPredictionStarted(
@@ -228,12 +234,16 @@ pub(crate) fn request_prediction_with_zeta(
                     prompt_input,
                     formatted_prompt,
                 } => (full_context_offset_range, prompt_input, formatted_prompt),
-                RequestInput::V4(v4_prompt_input) => {
+                RequestInput::V4 {
+                    prompt_input: v4_prompt_input,
+                    related_files,
+                } => {
                     let inputs = EditPredictionInputs::V3(v4_prompt_input.clone());
                     let (response, usage) = if let Some(custom_settings) = &custom_server_settings {
                         let response = lathe_structured::send_structured_custom_server_request(
                             custom_settings,
                             v4_prompt_input,
+                            related_files,
                             trigger,
                             mode,
                             open_ai_compatible_api_key.clone(),
