@@ -96,8 +96,9 @@ pub use display_map::{
 };
 pub use edit_prediction::make_suggestion_styles;
 pub(crate) use edit_prediction::{
-    EditDisplayMode, EditPrediction, EditPredictionPreview, EditPredictionSettings,
-    EditPredictionState, MenuEditPredictionsPolicy, RegisteredEditPredictionDelegate,
+    EditDisplayMode, EditPrediction, EditPredictionHiddenOnBlur, EditPredictionPreview,
+    EditPredictionSettings, EditPredictionState, MenuEditPredictionsPolicy,
+    RegisteredEditPredictionDelegate,
 };
 #[cfg(test)]
 pub(crate) use edit_prediction::{
@@ -1110,6 +1111,7 @@ pub struct Editor {
     active_edit_prediction: Option<EditPredictionState>,
     /// Used to prevent flickering as the user types while the menu is open
     stale_edit_prediction_in_menu: Option<EditPredictionState>,
+    edit_prediction_hidden_on_blur: Option<EditPredictionHiddenOnBlur>,
     edit_prediction_settings: EditPredictionSettings,
     edit_predictions_hidden_for_vim_mode: bool,
     show_edit_predictions_override: Option<bool>,
@@ -2519,6 +2521,7 @@ impl Editor {
             edit_prediction_provider: None,
             active_edit_prediction: None,
             stale_edit_prediction_in_menu: None,
+            edit_prediction_hidden_on_blur: None,
             edit_prediction_preview: EditPredictionPreview::Inactive {
                 released_too_fast: false,
             },
@@ -11146,6 +11149,7 @@ impl Editor {
                     );
                 }
             });
+            self.restore_edit_prediction_on_focus(window, cx);
 
             if cx.is_cursor_visible()
                 && let Some(position_map) = self.last_position_map.clone()
@@ -11184,6 +11188,8 @@ impl Editor {
     }
 
     pub fn handle_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Hiding the context menu below can bring back a prediction that wasn't on screen.
+        self.remember_edit_prediction_on_blur(cx);
         self.cursor_animations.clear();
         self.blink_manager.update(cx, BlinkManager::disable);
         self.buffer
