@@ -1,4 +1,4 @@
-use std::{ops::Range, path::Path, sync::Arc};
+use std::{ops::Range, path::Path, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use client::{Client, RefreshLlmTokenListener, test::FakeServer};
@@ -7,7 +7,7 @@ use cloud_llm_client::{
     EditPredictionRejectReason, PredictEditsRequestTrigger,
     predict_edits_v4::{PredictEditsV4Request, PredictEditsV4Response},
 };
-use futures::AsyncReadExt as _;
+use futures::{AsyncReadExt as _, StreamExt as _};
 use gpui::{
     App, AppContext as _, BorrowAppContext as _, Entity, Task, TestAppContext,
     http_client::{self, FakeHttpClient, Method},
@@ -262,6 +262,7 @@ async fn test_structured_custom_server_cross_file_prediction(cx: &mut TestAppCon
             .any(|excerpt| excerpt.text.contains("let total = add(1, 2);"))
     );
     assert!(request.body.get("prompt").is_none());
+    assert!(request.body.get("related_files").is_none());
 
     let prediction = result.prediction;
     assert_eq!(prediction.id.0.as_ref(), "structured-1");
@@ -278,6 +279,86 @@ async fn test_structured_custom_server_cross_file_prediction(cx: &mut TestAppCon
             (18..21, "i64".into()),
             (26..29, "i64".into()),
         ]
+    );
+}
+
+#[gpui::test]
+async fn test_structured_custom_server_sends_definitions(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (project, main_buffer, math_buffer) = structured_test_project(cx).await;
+    let (ep_store, response, requests) =
+        make_structured_test_ep_store(settings::EditPredictionProvider::OpenAiCompatibleApi, cx)
+            .await;
+    *response.lock() = (200, r#"{"request_id": "id", "patch": ""}"#.to_string());
+
+    // `main` is defined in the cursor's file, everything else in math.rs.
+    let languages = project.read_with(cx, |project, _| project.languages().clone());
+    languages.add(language::rust_lang());
+    let mut servers = languages.register_fake_lsp(
+        "Rust",
+        language::FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                definition_provider: Some(lsp::OneOf::Left(true)),
+                ..Default::default()
+            },
+            initializer: Some(Box::new(|server| {
+                server.set_request_handler::<lsp::request::GotoDefinition, _, _>(
+                    |params, _| async move {
+                        let position = params.text_document_position_params.position;
+                        let (path, column) = if position.line == 0 {
+                            (path!("/root/main.rs"), 3..7)
+                        } else {
+                            (path!("/root/math.rs"), 3..6)
+                        };
+                        Ok(Some(lsp::GotoDefinitionResponse::Scalar(
+                            lsp::Location::new(
+                                lsp::Uri::from_file_path(path).unwrap(),
+                                lsp::Range::new(
+                                    lsp::Position::new(0, column.start),
+                                    lsp::Position::new(0, column.end),
+                                ),
+                            ),
+                        )))
+                    },
+                );
+            })),
+            ..Default::default()
+        },
+    );
+    let _handles = project.update(cx, |project, cx| {
+        [&main_buffer, &math_buffer]
+            .map(|buffer| project.register_buffer_with_language_servers(buffer, cx))
+    });
+    servers.next().await.unwrap();
+    cx.run_until_parked();
+
+    let cursor = main_buffer.read_with(cx, |buffer, _| buffer.anchor_before(Point::new(1, 14)));
+    ep_store.update(cx, |ep_store, cx| {
+        ep_store.refresh_context(&project, &main_buffer, cursor, cx);
+    });
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    let collected = ep_store.update(cx, |ep_store, cx| {
+        ep_store.context_for_project(&project, cx)
+    });
+    assert_eq!(collected.len(), 2, "both files should have definitions");
+
+    request_structured_prediction(&ep_store, &project, &main_buffer, Point::new(1, 14), cx)
+        .await
+        .unwrap();
+
+    let requests = std::mem::take(&mut *requests.lock());
+    let related_files: Vec<zeta_prompt::RelatedFile> =
+        serde_json::from_value(requests[0].body["related_files"].clone()).unwrap();
+    assert_eq!(related_files.len(), 1);
+    assert_eq!(related_files[0].path.as_ref(), Path::new("root/math.rs"));
+    let excerpt = &related_files[0].excerpts[0];
+    assert!(excerpt.text.starts_with("fn add(a: i32, b: i32) -> i32 {"));
+    // Unlike in the editable context, the end row is the last line's own row.
+    assert_eq!(excerpt.row_range.start, 0);
+    assert_eq!(
+        excerpt.row_range.end as usize,
+        excerpt.text.lines().count() - 1
     );
 }
 

@@ -20,8 +20,12 @@ use language::{
     language_settings::{OpenAiCompatibleEditPredictionSettings, all_language_settings},
 };
 use project::Project;
+use serde::Serialize;
 use settings::EditPredictionProvider;
-use zeta_prompt::udiff::{DiffLine, FileStatus, Hunk};
+use zeta_prompt::{
+    ContextSource, RelatedFile,
+    udiff::{DiffLine, FileStatus, Hunk},
+};
 
 use crate::{
     EditPredictionModel, Zeta2RawConfig,
@@ -76,12 +80,39 @@ pub(crate) fn sends_v4_request(
     }
 }
 
+/// The body of a structured request: what Zed's hosted model receives, plus
+/// definitions the hosted model's request leaves out.
+#[derive(Serialize)]
+struct StructuredRequest {
+    #[serde(flatten)]
+    request: PredictEditsV4Request,
+    /// Definitions of symbols near the cursor, for reference only.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    related_files: Vec<RelatedFile>,
+}
+
+impl StructuredRequest {
+    fn new(input: zeta_prompt::Zeta3PromptInput, mut related_files: Vec<RelatedFile>) -> Self {
+        // The cursor's file is already in the editable context in full.
+        related_files.retain(|file| file.path != input.cursor_path);
+        for file in &mut related_files {
+            for excerpt in &mut file.excerpts {
+                excerpt.context_source = ContextSource::Lsp;
+            }
+        }
+        Self {
+            request: PredictEditsV4Request { input },
+            related_files,
+        }
+    }
+}
+
 /// Sends a request for the `"structured"` prompt format.
 ///
 /// The request is a `POST` to `api_url` with a JSON body shaped like
 /// [`PredictEditsV4Request`] (the fields of `zeta_prompt::Zeta3PromptInput`,
-/// uncompressed), an `Authorization: Bearer <key>` header when an API key is
-/// configured, and the `X-Zed-Predict-Edits-Mode` (`eager` or `subtle`) and
+/// uncompressed) plus `related_files`, an `Authorization: Bearer <key>` header
+/// when an API key is configured, and the `X-Zed-Predict-Edits-Mode` (`eager` or `subtle`) and
 /// `X-Zed-Predict-Edits-Trigger` headers. All paths in the request are
 /// project-relative paths whose first component is the worktree name, and the
 /// cursor column counts UTF-8 bytes.
@@ -100,12 +131,13 @@ pub(crate) fn sends_v4_request(
 pub(crate) async fn send_structured_custom_server_request(
     settings: &OpenAiCompatibleEditPredictionSettings,
     input: zeta_prompt::Zeta3PromptInput,
+    related_files: Vec<RelatedFile>,
     trigger: PredictEditsRequestTrigger,
     mode: PredictEditsMode,
     api_key: Option<Arc<str>>,
     http_client: &Arc<dyn http_client::HttpClient>,
 ) -> Result<PredictEditsV4Response> {
-    let request_body = serde_json::to_string(&PredictEditsV4Request { input })?;
+    let request_body = serde_json::to_string(&StructuredRequest::new(input, related_files))?;
     let mut http_request_builder = http_client::Request::builder()
         .method(http_client::Method::POST)
         .uri(settings.api_url.as_ref())

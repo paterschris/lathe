@@ -53,6 +53,21 @@ Zed sends a `POST` to `api_url` with an uncompressed JSON body, an `Authorizatio
       "in_open_source_repo": false
     }
   ],
+  "related_files": [
+    {
+      "path": "my-project/src/math.rs",
+      "max_row": 40,
+      "excerpts": [
+        {
+          "row_range": { "start": 12, "end": 13 },
+          "text": "fn add(a: i32, b: i32) -> i32 {\n    a + b",
+          "order": 1,
+          "context_source": "lsp"
+        }
+      ],
+      "in_open_source_repo": false
+    }
+  ],
   "syntax_ranges": [{ "start": 0, "end": 40 }],
   "active_buffer_diagnostics": [
     {
@@ -68,9 +83,10 @@ Zed sends a `POST` to `api_url` with an uncompressed JSON body, an `Authorizatio
 }
 ```
 
-- Paths start with the worktree's name. Rows and columns are zero-based, and `column` counts UTF-8 bytes from the start of the line. `row_range` ends are exclusive.
+- Paths start with the worktree's name. Rows and columns are zero-based, and `column` counts UTF-8 bytes from the start of the line. `row_range` ends are exclusive, except in `related_files`.
 - `events` lists recent edits, oldest first, as unified diffs; `old_range` and `new_range` are byte offsets.
 - `editable_context` holds excerpts of files the model may edit: the cursor's file and recently edited files.
+- `related_files` holds definitions of symbols near the cursor, found by the language server in other files. They are for reference: base patches on `editable_context`. `row_range` ends are inclusive here. A lower `order` means closer to the cursor. A file can appear in both lists. The definitions are looked up in the background, so they can lag behind the cursor, and the field is left out when there are none.
 - `in_open_source_repo` and `can_collect_data` are Zed's data-collection flags. `can_collect_data` is `true` only when you have allowed edit prediction data collection and every file involved is in an open-source repository; then the request also includes `repo_url`, the repository's remote URL. With a custom server, these go to that server, not to Zed.
 - `syntax_ranges` are byte offsets in the cursor's file of the syntax nodes containing the cursor, innermost first. `active_buffer_diagnostics` are diagnostics near the cursor, with LSP severity numbers (1 is an error). Both are left out when empty.
 
