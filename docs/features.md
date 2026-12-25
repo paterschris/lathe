@@ -11,7 +11,7 @@ Roughly ordered by how far each one is from stock Zed. One caveat on the git ent
 3. [Merge conflicts and interactive rebase](#merge-conflicts-and-interactive-rebase) - a conflict resolution tab, a three-way merge editor with checkboxes that also merges files without conflict markers, a rebase dialog you can reorder, drag-and-drop rebase
 4. [Pull request reviews](#pull-request-reviews) - GitHub, GitLab, Bitbucket, in the editor, with several accounts per host
 5. [Code navigation](#code-navigation) - definitions and references open in a peek instead of a new tab
-6. [AI agent integration](#ai-agent-integration) - sign into several accounts, control approval levels, per-workspace thread history, Keep/Reject review for edits external agents write to disk
+6. [AI agent integration](#ai-agent-integration) - sign into several accounts, control approval levels, per-workspace thread history, Keep/Reject review for edits external agents write to disk, and the Inline Assistant that Zed removed
 7. [Lathe Companion](#lathe-companion) - follow and answer your agents, terminals and pull requests from your phone
 8. [Theme and syntax highlighting](#theme-and-syntax-highlighting) - the default theme, plus a live customizer for all 200+ colors
 9. [Git additions](#git-additions) - explorer tab, branch tree, rename the current branch, compare any two commits, graph context menus, multi-select, undo, Git Flow
@@ -67,7 +67,7 @@ Start from **[lathe-extension-template](https://github.com/paterschris/lathe-ext
 - **Terminal tasks.** Commands run as ordinary Lathe tasks in a terminal tab. Starting one with the same label as a task that's still running waits for it and reuses its tab, so saving three times doesn't stack up three terminals.
 - **Settings.** `extension_settings.<extension id>` holds an extension's own settings, which it reads as JSON. A project's `.zed/settings.json` can set them too, but only once you've trusted the project.
 
-API 0.2 is in Lathe 1.20 beta and 1.22 stable onward. It's still an alpha that can change between releases, so pin it exactly with `lathe_extension_api = "=0.2.0-alpha.6"`. It adds:
+API 0.2 is in Lathe 1.20 beta and 1.22 stable onward. It's still an alpha that can change between releases, so pin it exactly with `lathe_extension_api = "=0.2.0-alpha.7"`. It adds:
 
 - **Views**: an extension describes a small UI (text, buttons, list items and trees, text inputs, checkboxes, dropdowns, right-click menus, progress, markdown, images (SVG, PNG, JPEG and WebP, new in 0.2.0-alpha.6), and virtual lists that load rows as you scroll) and Lathe draws it with its own components so it follows the theme.
 - **File previews**: an extension can register a preview for file types (say `package.json`). On a matching file, click the extension button in the editor toolbar (or run "<Extension>: <Preview>" from the command palette) and the preview opens in a tab beside the editor, which stays open for editing. It redraws as you type, and comes back after a restart.
@@ -187,6 +187,16 @@ Sign into multiple subscription accounts for the external agents in the Agent Pa
 Each agent's own settings sit inline in the composer, and the row adapts to the agent instead of showing some lowest-common-denominator set. Codex gets sandbox access, model, reasoning effort, and a fast-mode toggle. Claude Agent gets permission mode, model, thinking level, and its own fast-mode toggle.
 
 When approval and sandbox level take effect depends on the agent, because the two paths are genuinely different. Codex and Gemini receive theirs as launch arguments (`-c approval_policy=` and `-c sandbox_mode=` for Codex, `--approval-mode` for Gemini), so **Full access** and its siblings bind when the thread's agent process spawns and a change applies to the next thread. Claude Agent has native mode support and goes over ACP `session/set_mode`, so **Bypass permissions** takes effect on the thread you're already in. Model, thinking level, and fast mode apply as you go, no new thread needed.
+
+### Inline Assistant
+
+Zed removed the Inline Assistant in December 2026 ([zed#68032](https://github.com/zed-industries/zed/pull/68032)) and pointed people at the Agent Panel instead. Lathe keeps it. Starting a whole agent thread to rewrite one function, or to remember a `git` command, is a lot.
+
+Press `ctrl-enter` in an editor, type what you want, and the selection (or the current line) gets rewritten in place as a diff you accept or throw away. Works with several cursors at once. Same key in the terminal, where it writes the command for you (`ctrl-i` on Windows). There's also a button in the editor toolbar and an entry in the terminal's right-click menu.
+
+It uses your configured LLM providers, not the external agents. `agent.inline_assistant_model` picks the model, and `agent.inline_alternatives` runs the same prompt on more than one so you can flip between the answers. A project with `"disable_ai": true` doesn't get any of it.
+
+Lathe had 1.33.0-beta without it for a day. It's been back since 1.34.0-beta, and it's fork code now, so an upstream merge will try to delete it again.
 
 ### Review edits from external agents
 

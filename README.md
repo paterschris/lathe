@@ -27,7 +27,7 @@ Roughly ordered by how far each one is from stock Zed. One caveat on the git ent
 3. [Merge conflicts and interactive rebase](docs/features.md#merge-conflicts-and-interactive-rebase) - a conflict resolution tab, full-file split view, merging files without conflict markers, a rebase dialog you can reorder, drag-and-drop rebase
 4. [Pull request reviews](docs/features.md#pull-request-reviews) - GitHub, GitLab, Bitbucket, in the editor, with several accounts per host
 5. [Code navigation](docs/features.md#code-navigation) - definitions and references open in a peek instead of a new tab
-6. [AI agent integration](docs/features.md#ai-agent-integration) - sign into several accounts, control approval levels, per-workspace thread history, Keep/Reject review for external agents' edits
+6. [AI agent integration](docs/features.md#ai-agent-integration) - sign into several accounts, control approval levels, per-workspace thread history, Keep/Reject review for external agents' edits, and the Inline Assistant that Zed removed
 7. [Lathe Companion](docs/features.md#lathe-companion) - follow and answer your agents, terminals and pull requests from your phone ([iPhone](https://apps.apple.com/us/app/lathe-companion/id6825627989), [Android](https://play.google.com/store/apps/details?id=com.lathe.companion))
 8. [Theme and syntax highlighting](docs/features.md#theme-and-syntax-highlighting) - the default theme, plus a live customizer for all 200+ colors
 9. [Git additions](docs/features.md#git-additions) - explorer tab, branch tree, rename the current branch, compare any two commits, graph context menus, multi-select, undo, Git Flow
@@ -169,6 +169,8 @@ Since 1.22, Lathe also sends a few anonymous usage counts to PostHog: app opened
 Lathe merges from [upstream Zed](https://github.com/zed-industries/zed) every few weeks to pick up new features and fixes. My changes live in their own commits, which is what keeps those merges manageable.
 
 **Last synced with upstream Zed: 2026-12-21.**
+
+Not everything upstream does gets taken. Zed removed the Inline Assistant in December 2026 and Lathe [kept it](docs/features.md#inline-assistant).
 
 > **2026-04-24:** `main` was rewritten to fix a long-standing ancestry tangle that made the fork display as ~37k commits ahead and ~37k behind upstream. The new history is 9 thematic commits on top of `upstream/main`, and the source tree is unchanged. Original SHAs are preserved on the `archive/pre-rebuild-20260424` branch. Existing clones can recover with:
 >
