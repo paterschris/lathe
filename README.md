@@ -160,7 +160,7 @@ script/install-fork-linux
 
 ### Update checks
 
-In-app update checks go to Lathe's own server at `updates.lathe-ide.com`, which is how I count installs that are actually in use. Each check sends the Lathe version, channel, OS and architecture, plus a salted hash of an anonymous install ID; the raw ID and IP addresses aren't stored. Turn off `telemetry.metrics` and the hash isn't sent. Downloads still come straight from GitHub, and if Lathe's server is down the check falls back to GitHub. Details are in the [telemetry docs](docs/src/telemetry.md#lathe-update-checks).
+In-app update checks go to Lathe's own server at `updates.lathe-ide.com`, which is how I count installs that are actually in use. Each check sends the Lathe version, channel, OS and architecture, plus a salted hash of an anonymous install ID; the raw ID and IP addresses aren't stored. Turn off `telemetry.metrics` and the hash isn't sent; the server then counts the check with no ID and no country, only so I can see how many checks come from installs with metrics off. Downloads still come straight from GitHub, and if Lathe's server is down the check falls back to GitHub. Details are in the [telemetry docs](docs/src/telemetry.md#lathe-update-checks).
 
 Since 1.22, Lathe also sends a few anonymous usage counts to PostHog: app opened, agent thread started, message sent, turn completed, tool approved, agent error shown. Each carries the Lathe version, OS, architecture and a hashed install ID. No prompts, file names or code. The same `telemetry.metrics` setting turns them off; the [telemetry docs](docs/src/telemetry.md#lathe-usage-counts) have the details.
 

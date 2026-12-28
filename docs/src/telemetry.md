@@ -85,6 +85,10 @@ across checks so daily and weekly active installs can be counted.
 
 The Worker records the hash, version, channel, operating system, architecture,
 and country reported by Cloudflare. It does not store or log your IP address.
+When metrics are off, the check carries no hash and the Worker records only the
+version, channel, operating system, and architecture, with no country and no
+identifier. Those checks can't be linked to each other or to an installation;
+they only show how many update checks come from installs with metrics off.
 Cloudflare processes your IP address to serve the request and determine country.
 Update activity measures installations that check for updates, rather than people
 or time spent editing. Local builds using the default GitHub endpoint send no

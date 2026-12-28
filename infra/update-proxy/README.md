@@ -14,7 +14,13 @@ No commits or pushes were performed.
 A dedicated `lathe-update-proxy` Worker proxies the fixed public GitHub releases
 endpoint. Asset URLs and response body bytes stay unchanged. Analytics failures
 are swallowed in `waitUntil`; updates do not depend on analytics succeeding.
-Only GET `/releases` records pings. Without an install header no point is written.
+Only GET `/releases` records update pings. A check without an install header
+(metrics off) writes an `update_anonymous` point with no index and no country,
+only version, channel, OS and architecture, so the opt-out share can be measured
+(`stats.sh opt_out`). Checks with no `x-lathe-version` header (not Lathe) and
+ID-less checks from GitHub-hosted runners (ASN 8075, where CI smoke launches run)
+write nothing. Exclude `update_anonymous` from install counts; the bundled
+queries already do.
 Header values are restricted to ASCII letters, digits, `.`, `_`, `-`, and 64
 characters (country: 2). No request headers or IP addresses are logged.
 Observability is disabled in this Worker's config.
@@ -168,7 +174,7 @@ writes/day and 10,000 read queries/day on Free. Its pricing page currently says
 usage is not yet billed; size the app against the published allocation anyway.
 At 24 checks per install/day:
 
-| Active installs | Requests/day | Writes/day if all opt in | Remaining/day before other apps |
+| Active installs | Requests/day | Writes/day | Remaining/day before other apps |
 | ---: | ---: | ---: | ---: |
 | 100 | 2,400 | 2,400 | 97,600 |
 | 1,000 | 24,000 | 24,000 | 76,000 |

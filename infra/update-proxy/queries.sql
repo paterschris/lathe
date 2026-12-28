@@ -2,7 +2,7 @@
 SELECT toStartOfDay(timestamp) AS day, count(DISTINCT index1) AS active_installs
 FROM lathe_pings
 WHERE timestamp >= NOW() - INTERVAL '30' DAY
-  AND blob6 != 'registry'
+  AND blob6 NOT IN ('registry', 'update_anonymous')
 GROUP BY day
 ORDER BY day;
 
@@ -10,7 +10,7 @@ ORDER BY day;
 SELECT toStartOfWeek(timestamp) AS week, count(DISTINCT index1) AS active_installs
 FROM lathe_pings
 WHERE timestamp >= NOW() - INTERVAL '30' DAY
-  AND blob6 != 'registry'
+  AND blob6 NOT IN ('registry', 'update_anonymous')
 GROUP BY week
 ORDER BY week;
 
@@ -18,7 +18,7 @@ ORDER BY week;
 SELECT blob1 AS version, count(DISTINCT index1) AS active_installs
 FROM lathe_pings
 WHERE timestamp >= NOW() - INTERVAL '7' DAY
-  AND blob6 != 'registry'
+  AND blob6 NOT IN ('registry', 'update_anonymous')
 GROUP BY version
 ORDER BY active_installs DESC;
 
@@ -26,7 +26,7 @@ ORDER BY active_installs DESC;
 SELECT blob2 AS channel, count(DISTINCT index1) AS active_installs
 FROM lathe_pings
 WHERE timestamp >= NOW() - INTERVAL '7' DAY
-  AND blob6 != 'registry'
+  AND blob6 NOT IN ('registry', 'update_anonymous')
 GROUP BY channel
 ORDER BY active_installs DESC;
 
@@ -34,7 +34,7 @@ ORDER BY active_installs DESC;
 SELECT blob3 AS os, blob4 AS arch, count(DISTINCT index1) AS active_installs
 FROM lathe_pings
 WHERE timestamp >= NOW() - INTERVAL '7' DAY
-  AND blob6 != 'registry'
+  AND blob6 NOT IN ('registry', 'update_anonymous')
 GROUP BY os, arch
 ORDER BY active_installs DESC;
 
@@ -58,3 +58,13 @@ WHERE timestamp >= NOW() - INTERVAL '30' DAY
   AND blob6 = 'registry'
 GROUP BY index1, blob5
 ORDER BY first_fetch;
+
+-- name: opt_out
+SELECT toStartOfDay(timestamp) AS day,
+  sumIf(_sample_interval, blob6 = 'update') AS checks_with_install_id,
+  sumIf(_sample_interval, blob6 = 'update_anonymous') AS checks_with_metrics_off
+FROM lathe_pings
+WHERE timestamp >= NOW() - INTERVAL '30' DAY
+  AND blob6 IN ('update', 'update_anonymous')
+GROUP BY day
+ORDER BY day;
