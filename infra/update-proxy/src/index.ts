@@ -15,16 +15,34 @@ export function cleanHeader(value: string | null, limit = 64): string {
 
 type PingKind = "update" | "registry";
 
+// CI smoke launches on GitHub-hosted runners (Microsoft's network) also check for
+// updates without an install ID, so they would be miscounted as opted-out checks.
+const GITHUB_RUNNER_ASN = 8075;
+
 function recordPing(request: Request, env: Env, kind: PingKind): void {
   const installation = cleanHeader(request.headers.get("x-lathe-install"));
-  if (!installation) return;
+  const version = cleanHeader(request.headers.get("x-lathe-version"));
+  const channel = cleanHeader(request.headers.get("x-lathe-channel"));
+  const os = cleanHeader(request.headers.get("x-lathe-os"));
+  const arch = cleanHeader(request.headers.get("x-lathe-arch"));
+  if (!installation) {
+    // Checks from installs with metrics off are counted with no index and no
+    // country, so the opt-out share is measurable without identifying anyone.
+    if (kind === "update" && version && request.cf?.asn !== GITHUB_RUNNER_ASN) {
+      env.LATHE_PINGS.writeDataPoint({
+        blobs: [version, channel, os, arch, "", "update_anonymous"],
+        doubles: [1],
+      });
+    }
+    return;
+  }
   env.LATHE_PINGS.writeDataPoint({
     indexes: [installation],
     blobs: [
-      cleanHeader(request.headers.get("x-lathe-version")),
-      cleanHeader(request.headers.get("x-lathe-channel")),
-      cleanHeader(request.headers.get("x-lathe-os")),
-      cleanHeader(request.headers.get("x-lathe-arch")),
+      version,
+      channel,
+      os,
+      arch,
       cleanHeader(typeof request.cf?.country === "string" ? request.cf.country : null, 2),
       kind,
     ],

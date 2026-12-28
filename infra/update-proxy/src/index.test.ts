@@ -25,9 +25,9 @@ beforeEach(() => {
 });
 afterEach(() => { vi.unstubAllGlobals(); });
 
-async function check(headers: Record<string, string> = {}, token?: string) {
+async function check(headers: Record<string, string> = {}, token?: string, asn = 7922) {
   const request = new Request("https://lathe.example/releases?ignored=1", { headers });
-  Object.defineProperty(request, "cf", { value: { country: "US" } });
+  Object.defineProperty(request, "cf", { value: { country: "US", asn } });
   const response = await worker.fetch(request as never, {
     LATHE_PINGS: { writeDataPoint }, GITHUB_TOKEN: token,
   } as never, { waitUntil: (promise: Promise<unknown>) => pending.push(promise) } as never);
@@ -69,6 +69,21 @@ describe("release proxy", () => {
     expect(fetchMock).toHaveBeenCalledOnce();
     expect(writeDataPoint).not.toHaveBeenCalled();
     expect(fetchMock.mock.calls[0][1].headers.has("Authorization")).toBe(false);
+  });
+
+  it("counts an opted-out Lathe check without an index or country", async () => {
+    await check({
+      "x-lathe-version": "1.32.0+stable.119", "x-lathe-channel": "stable",
+      "x-lathe-os": "windows", "x-lathe-arch": "x86_64",
+    });
+    expect(writeDataPoint).toHaveBeenCalledWith({
+      blobs: ["1.32.0stable.119", "stable", "windows", "x86_64", "", "update_anonymous"], doubles: [1],
+    });
+  });
+
+  it("does not count opted-out checks from GitHub-hosted runners", async () => {
+    await check({ "x-lathe-version": "1.32.0+stable.119" }, undefined, 8075);
+    expect(writeDataPoint).not.toHaveBeenCalled();
   });
 
   it("records each opted-in check even on a cache hit", async () => {
@@ -193,7 +208,7 @@ describe("registry proxy", () => {
 
   it("forwards If-None-Match and returns 304 without a body", async () => {
     fetchMock.mockResolvedValue(new Response(null, { status: 304, headers: { ETag: '"v1"' } }));
-    const response = await fetchRegistry({ "If-None-Match": '"v1"' });
+    const response = await fetchRegistry({ "If-None-Match": '"v1"', "x-lathe-version": "1.32.0" });
     expect(response.status).toBe(304);
     expect((fetchMock.mock.calls[0][1].headers as Headers).get("If-None-Match")).toBe('"v1"');
     expect(writeDataPoint).not.toHaveBeenCalled();
