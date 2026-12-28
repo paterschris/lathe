@@ -3,11 +3,13 @@
 
 use std::sync::Arc;
 
+use agent_settings::AgentSettings;
 use gpui::{
     App, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, SharedString, Task, WeakEntity,
 };
 use picker::{Picker, PickerDelegate};
 use project::{AgentRegistryStore, Project};
+use settings::Settings as _;
 use ui::{ListItem, ListItemSpacing, prelude::*};
 use workspace::{ModalView, Workspace};
 use zed_actions::agent::{ReviewPullRequestWithAgent, StartThreadWithChosenAgent};
@@ -76,6 +78,14 @@ struct ThreadRequest {
     on_started: Option<OnThreadStarted>,
 }
 
+/// Whether a picked agent would have an agent panel to start its thread in.
+/// The panel is absent when AI or the agent is turned off, by the user or by
+/// the project, so entry points hide themselves rather than offer a picker
+/// whose choice goes nowhere.
+pub fn is_available(workspace: &Workspace, cx: &App) -> bool {
+    AgentSettings::get_global(cx).enabled_for_project(workspace.project().read(cx), cx)
+}
+
 /// Opens the agent picker for reviewing `pull_request`. `on_started` runs
 /// if the user picks an agent, such as to mark the pull request read.
 pub fn open(
@@ -116,6 +126,9 @@ fn open_picker(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    if !is_available(workspace, cx) {
+        return;
+    }
     let project = workspace.project().clone();
     workspace.toggle_modal(window, cx, move |window, cx| {
         ReviewWithAgentModal::new(request, &project, window, cx)
@@ -369,7 +382,7 @@ impl PickerDelegate for ReviewWithAgentDelegate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, UpdateGlobal as _};
     use std::{cell::RefCell, rc::Rc};
 
     /// Holds the picker and records the threads it asks to start.
@@ -510,5 +523,54 @@ mod tests {
         ));
         assert!(prompt.contains("`git diff main...feature`"));
         assert!(prompt.ends_with("Don't post anything to GitHub unless I ask."));
+    }
+
+    #[gpui::test]
+    async fn picker_stays_closed_while_ai_is_turned_off(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let fs = project::FakeFs::new(cx.executor());
+        fs.insert_tree(util::path!("/root"), serde_json::json!({}))
+            .await;
+        let project = Project::test(fs, [util::path!("/root").as_ref()], cx).await;
+        let (multi_workspace, cx) = cx
+            .add_window_view(|window, cx| workspace::MultiWorkspace::test_new(project, window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        let pull_request = || PullRequestToReview {
+            number: 42,
+            title: "Fix the thing".into(),
+            url: "https://github.com/owner/lathe/pull/42".into(),
+            source_branch: "feature".into(),
+            target_branch: "main".into(),
+            head_sha: None,
+            repository_name: "lathe".into(),
+            host_name: "GitHub".into(),
+        };
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(is_available(workspace, cx));
+            open(workspace, pull_request(), None, window, cx);
+            assert!(workspace.active_modal::<ReviewWithAgentModal>(cx).is_some());
+            workspace.hide_modal(window, cx);
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.disable_ai = Some(settings::SaturatingBool(true));
+                });
+            });
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(!is_available(workspace, cx));
+            open(workspace, pull_request(), None, window, cx);
+            assert!(workspace.active_modal::<ReviewWithAgentModal>(cx).is_none());
+        });
     }
 }

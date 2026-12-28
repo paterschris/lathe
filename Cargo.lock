@@ -14798,6 +14798,7 @@ dependencies = [
 name = "pr_ui"
 version = "0.1.0"
 dependencies = [
+ "agent_settings",
  "anyhow",
  "async-trait",
  "buffer_diff",

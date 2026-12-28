@@ -4,7 +4,7 @@ use crate::companion::tests::{FakePhone, add_paired, connected_companion, drain,
 use acp_thread::{AgentConnection as _, PermissionOptions, StubAgentConnection};
 use agent_client_protocol::v1::schema as acp_v1;
 use agent_ui::thread_metadata_store::ThreadId;
-use gpui::TestAppContext;
+use gpui::{TestAppContext, UpdateGlobal as _};
 use project::{FakeFs, Project, WorktreePaths};
 use serde_json::{Value, json};
 use std::{path::Path, rc::Rc};
@@ -142,6 +142,41 @@ async fn streaming_thread(
     });
     cx.run_until_parked();
     (harness, connection, thread, thread_id.to_key_string())
+}
+
+#[gpui::test]
+async fn threads_leave_the_phone_while_ai_is_turned_off(cx: &mut TestAppContext) {
+    let (mut harness, _connection, _thread, thread_id) = streaming_thread(cx).await;
+    let listed = |harness: &mut Harness| {
+        let messages = harness.received();
+        of_type(&messages, "threads").last().map(|message| {
+            message["list"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|thread| thread["thread_id"].as_str().unwrap_or_default().to_string())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(listed(&mut harness), Some(vec![thread_id.clone()]));
+
+    let set_disable_ai = |disabled: bool, cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.disable_ai = Some(settings::SaturatingBool(disabled));
+                });
+            });
+        });
+        cx.executor().advance_clock(LIST_FLUSH_DELAY);
+        cx.run_until_parked();
+    };
+
+    set_disable_ai(true, cx);
+    assert_eq!(listed(&mut harness), Some(Vec::new()));
+
+    set_disable_ai(false, cx);
+    assert_eq!(listed(&mut harness), Some(vec![thread_id]));
 }
 
 #[gpui::test]

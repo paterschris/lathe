@@ -155,10 +155,18 @@ impl LatheUiDelegate for LatheUi {
                 prompt,
             };
             window
-                .update(cx, |_, window, cx| {
+                .update(cx, |multi_workspace, window, cx| {
+                    // Checked here so the extension hears about it; the picker
+                    // itself just declines to open.
+                    let workspace = multi_workspace.workspace().read(cx);
+                    anyhow::ensure!(
+                        pr_ui::review_with_agent::is_available(workspace, cx),
+                        "agents are turned off for this project"
+                    );
                     window.dispatch_action(Box::new(action), cx);
+                    Ok(())
                 })
-                .context("the window closed")
+                .context("the window closed")?
         })
     }
 
