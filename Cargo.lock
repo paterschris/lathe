@@ -10344,6 +10344,7 @@ name = "lathe_companion"
 version = "0.1.0"
 dependencies = [
  "acp_thread",
+ "agent",
  "agent-client-protocol",
  "agent_ui",
  "anyhow",
@@ -10363,6 +10364,7 @@ dependencies = [
  "gpui_tokio",
  "http_client_tls",
  "language",
+ "language_model",
  "lathe_hooks",
  "libc",
  "log",
@@ -10386,6 +10388,7 @@ dependencies = [
  "ui_input",
  "url",
  "util",
+ "watch",
  "workspace",
  "zed_credentials_provider",
 ]

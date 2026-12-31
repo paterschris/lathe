@@ -80,9 +80,26 @@ impl Bridge {
                 thread_id,
                 before_index,
             } => self.load_older(device_id, &thread_id, before_index, cx),
-            PhoneMessage::SendMessage { thread_id, text } => {
-                self.send_message(&thread_id, text, cx)
-            }
+            PhoneMessage::SendMessage {
+                thread_id,
+                text,
+                attachments,
+            } => self.send_message(device_id, &thread_id, text, &attachments, cx),
+            PhoneMessage::AttachmentChunk {
+                attachment_id,
+                index,
+                total,
+                mime_type,
+                data,
+            } => self.receive_attachment_chunk(
+                device_id,
+                attachment_id,
+                index,
+                total,
+                &mime_type,
+                &data,
+                cx,
+            ),
             PhoneMessage::Authorize {
                 thread_id,
                 request_id,
@@ -124,6 +141,7 @@ impl Bridge {
                 workspace_id,
                 agent_id,
                 text,
+                attachments,
             } => {
                 match self.new_thread(
                     device_id,
@@ -131,6 +149,7 @@ impl Bridge {
                     &workspace_id,
                     &agent_id,
                     text,
+                    &attachments,
                     cx,
                 ) {
                     // Acked once the thread has started.
@@ -383,6 +402,7 @@ impl Bridge {
             entries: stream.sent[start_index..].to_vec(),
             has_more_before: start_index > 0,
             config_options,
+            accepts_images: accepts_images(thread.read(cx)),
         };
         self.send(device_id, &snapshot, cx);
         self.send_pending_prompts(device_id, Some(session_id), cx);
@@ -414,12 +434,21 @@ impl Bridge {
 
     pub(super) fn send_message(
         &mut self,
+        device_id: &str,
         thread_id: &str,
         text: String,
+        attachments: &[String],
         cx: &mut Context<Self>,
     ) -> Result<(), ErrorBody> {
         let (_, thread) = self.live_thread(thread_id, cx).ok_or_else(not_loaded)?;
-        let submission = thread.update(cx, |thread, cx| thread.send(vec![text.into()], cx));
+        if !attachments.is_empty() && !accepts_images(thread.read(cx)) {
+            return Err(thread_actions::no_pictures());
+        }
+        let mut message = image_blocks(self.take_uploads(device_id, attachments, cx)?);
+        if !text.is_empty() || message.is_empty() {
+            message.push(text.into());
+        }
+        let submission = thread.update(cx, |thread, cx| thread.send(message, cx));
         cx.spawn(async move |_, _| {
             submission.response.await.log_err();
         })

@@ -34,6 +34,9 @@ pub const FEATURE_MUTED_WORKSPACES: &str = "muted_workspaces";
 /// per flush instead of a `thread_delta` per op, with `append_text` for
 /// streamed text.
 pub const FEATURE_THREAD_DELTAS: &str = "thread_deltas";
+/// Accepts `attachment_chunk`, and `attachments` on `send_message` and
+/// `new_thread`.
+pub const FEATURE_IMAGE_ATTACHMENTS: &str = "image_attachments";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -62,6 +65,10 @@ pub enum DesktopMessage {
         /// when it offers none the phone may change.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         config_options: Option<Vec<ConfigOption>>,
+        /// Whether the thread's agent takes pictures, so the app can hide
+        /// its attach button.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        accepts_images: bool,
     },
     ThreadOlder {
         thread_id: String,
@@ -224,6 +231,22 @@ pub enum PhoneMessage {
     SendMessage {
         thread_id: String,
         text: String,
+        /// Ids of pictures this phone finished uploading with
+        /// `attachment_chunk`. `text` may be empty when there are any.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<String>,
+    },
+    /// One piece of a picture, which is too big for a frame. Pieces arrive
+    /// in order from `index` 0, and `index` 0 starts the picture over. Each
+    /// `data` is the base64 of that piece's own bytes. They needn't wait for
+    /// each other's acks, and the last one acked may be sent again. Uploads
+    /// outlive the connection, so a picture can go up when it's picked.
+    AttachmentChunk {
+        attachment_id: String,
+        index: u32,
+        total: u32,
+        mime_type: String,
+        data: String,
     },
     Authorize {
         thread_id: String,
@@ -252,6 +275,8 @@ pub enum PhoneMessage {
         workspace_id: String,
         agent_id: String,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<String>,
     },
     Unpair {},
     /// The workspaces this phone wants no pushes for, replacing the last
@@ -375,6 +400,9 @@ pub enum ErrorCode {
     TerminalNotFound,
     /// Typing into terminals from the phone is turned off in Lathe.
     TerminalInputDisabled,
+    /// The picture was never uploaded, or Lathe dropped it since. Upload it
+    /// again.
+    AttachmentNotFound,
     Internal,
 }
 
@@ -395,6 +423,11 @@ pub struct WorkspaceSummary {
 pub struct AgentSummary {
     pub agent_id: String,
     pub name: String,
+    /// Whether this agent takes pictures, as its threads have shown. Absent
+    /// until Lathe has had one: it only learns this from a session, and
+    /// refuses the pictures of a `new_thread` if the agent turns out not to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepts_images: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
