@@ -138,8 +138,8 @@ a > .hljs {
 }
 
 .footer-button i {
-  text-decoration: underline !important;
-  text-decoration-color: transparent !important;
+  text-decoration: underline;
+  text-decoration-color: transparent;
 }
 
 .footer {
@@ -169,11 +169,11 @@ a > .hljs {
   font-size: 0.8em;
 }
 
-.footer-logo {
+.footer .footer-logo {
   height: 16px;
-  border-radius: 0 !important;
-  border: none !important;
-  background: transparent !important;
+  border-radius: 0;
+  border: none;
+  background: transparent;
 }
 
 .mobile-nav-chapters {
@@ -361,7 +361,7 @@ mark {
 }
 
 mark.fade-out {
-  background-color: rgba(0, 0, 0, 0) !important;
+  background-color: rgba(0, 0, 0, 0);
   cursor: auto;
 }
 
@@ -645,7 +645,7 @@ ul#searchresults span.teaser em {
 }
 
 .chapter li.section-hidden {
-  display: none !important;
+  display: none;
 }
 
 .section {

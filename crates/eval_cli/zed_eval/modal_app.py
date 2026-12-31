@@ -11,6 +11,7 @@ import tarfile
 import time
 import traceback
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 import modal
@@ -140,6 +141,42 @@ def output_of(command: list[str]) -> str:
         return f"unknown ({error})"
 
 
+def run_build_command(command: list[str]) -> None:
+    print(f"+ {shlex.join(command)}", flush=True)
+    # Commands are argument lists (no shell), and the only request values in
+    # them, base_sha and repo_url, go through validate_git_source first.
+    subprocess.run(command, check=True)  # nosec B603 # nosemgrep
+
+
+def validate_git_source(base_sha: str, repo_url: str) -> None:
+    # Both reach git as arguments, so reject anything git could take for an
+    # option or a non-https transport. Launchers always resolve base_sha to a
+    # full commit SHA before building.
+    if not FULL_SHA_RE.fullmatch(base_sha):
+        raise ValueError(f"base_sha must be a full commit SHA, got {base_sha!r}")
+    if not repo_url.startswith("https://"):
+        raise ValueError(f"repo_url must be an https URL, got {repo_url!r}")
+
+
+def check_out_source(
+    workdir: pathlib.Path, repo_url: str, base_sha: str, patch: str
+) -> None:
+    if workdir.exists():
+        shutil.rmtree(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    os.chdir(workdir)
+
+    run_build_command(["git", "init", "-q", "."])
+    run_build_command(["git", "fetch", "--depth", "1", repo_url, base_sha])
+    run_build_command(["git", "checkout", "-q", "FETCH_HEAD"])
+
+    if patch.strip():
+        patch_file = pathlib.Path("/build/source.patch")
+        patch_file.write_text(patch)
+        run_build_command(["git", "apply", "--stat", str(patch_file)])
+        run_build_command(["git", "apply", str(patch_file)])
+
+
 @app.function(
     image=build_image,
     # Right-sized from the original 16 cpu / 32 GB after observing peak usage of
@@ -152,12 +189,6 @@ def output_of(command: list[str]) -> str:
     volumes={"/data": volume},
 )
 def build_eval_cli(build_request: dict[str, Any]) -> dict[str, Any]:
-    def run(command: list[str], **kwargs: Any) -> None:
-        print(f"+ {shlex.join(command)}", flush=True)
-        # Commands are argument lists (no shell), and the only request values in
-        # them, base_sha and repo_url, are validated below before any git call.
-        subprocess.run(command, check=True, **kwargs)  # nosec B603 # nosemgrep
-
     reload_volume()
 
     build_id = build_request["build_id"]
@@ -165,13 +196,7 @@ def build_eval_cli(build_request: dict[str, Any]) -> dict[str, Any]:
     base_sha = source_info.get("base_sha") or build_request["base_sha"]
     patch = build_request.get("patch") or ""
     repo_url = source_info.get("repo_url") or REPO_URL
-    # Both reach git as arguments, so reject anything git could take for an
-    # option or a non-https transport. Launchers always resolve base_sha to a
-    # full commit SHA before building.
-    if not FULL_SHA_RE.fullmatch(base_sha):
-        raise ValueError(f"base_sha must be a full commit SHA, got {base_sha!r}")
-    if not repo_url.startswith("https://"):
-        raise ValueError(f"repo_url must be an https URL, got {repo_url!r}")
+    validate_git_source(base_sha, repo_url)
     build_dir = pathlib.Path("/data/builds") / build_id
     ready_path = build_dir / "READY"
     binary_path = build_dir / "eval-cli"
@@ -235,24 +260,11 @@ def build_eval_cli(build_request: dict[str, Any]) -> dict[str, Any]:
     cargo_zigbuild_version = output_of(["cargo-zigbuild", "--version"])
 
     workdir = pathlib.Path("/build/zed")
-    if workdir.exists():
-        shutil.rmtree(workdir)
-    workdir.mkdir(parents=True, exist_ok=True)
-    os.chdir(workdir)
-
-    run(["git", "init", "-q", "."])
-    run(["git", "fetch", "--depth", "1", repo_url, base_sha])
-    run(["git", "checkout", "-q", "FETCH_HEAD"])
-
-    if patch.strip():
-        patch_file = pathlib.Path("/build/source.patch")
-        patch_file.write_text(patch)
-        run(["git", "apply", "--stat", str(patch_file)])
-        run(["git", "apply", str(patch_file)])
+    check_out_source(workdir, repo_url, base_sha, patch)
 
     patch_sha256 = source_info.get("patch_sha256")
 
-    run(
+    run_build_command(
         [
             "cargo",
             "zigbuild",
@@ -265,7 +277,7 @@ def build_eval_cli(build_request: dict[str, Any]) -> dict[str, Any]:
     )
 
     built = workdir / "target/x86_64-unknown-linux-musl/release/eval-cli"
-    run(["strip", str(built)])
+    run_build_command(["strip", str(built)])
     binary_bytes = built.read_bytes()
     binary_sha256 = hashlib.sha256(binary_bytes).hexdigest()
 
@@ -677,6 +689,34 @@ def create_run_record(run_request: dict[str, Any]) -> dict[str, Any]:
     return state
 
 
+def stream_harness(
+    command: list[str],
+    environment: dict[str, str],
+    log_path: pathlib.Path,
+    commit: Callable[[], None],
+) -> int:
+    """Run the harness, copying its output to the log and committing it as it goes."""
+    process = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env=environment,
+    )
+    last_commit = time.time()
+    if process.stdout is None:
+        raise RuntimeError("harbor process was started without a stdout pipe")
+    with log_path.open("a") as log_file:
+        for line in process.stdout:
+            print(line, end="", flush=True)
+            log_file.write(line)
+            if time.time() - last_commit >= 10:
+                log_file.flush()
+                commit()
+                last_commit = time.time()
+    return process.wait()
+
+
 @app.function(
     image=controller_image,
     cpu=2,
@@ -778,25 +818,7 @@ def run_controller(run_request: dict[str, Any]) -> dict[str, Any]:
             else f"{package_parent}:{existing_pythonpath}"
         )
 
-        process = subprocess.Popen(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            env=environment,
-        )
-        last_commit = time.time()
-        if process.stdout is None:
-            raise RuntimeError("harbor process was started without a stdout pipe")
-        with log_path.open("a") as log_file:
-            for line in process.stdout:
-                print(line, end="", flush=True)
-                log_file.write(line)
-                if time.time() - last_commit >= 10:
-                    log_file.flush()
-                    commit()
-                    last_commit = time.time()
-        return_code = process.wait()
+        return_code = stream_harness(command, environment, log_path, commit)
         commit()
         log(f"Harbor exited with status {return_code}")
 

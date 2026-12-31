@@ -206,6 +206,13 @@ pub struct CommitViewOptions {
     pub reveal_file: Option<RepoPath>,
 }
 
+struct LoadedCommit {
+    commit: CommitDetails,
+    /// Set when `diff` spans from this commit to `commit`.
+    range_base: Option<CommitDetails>,
+    diff: CommitDiff,
+}
+
 impl CommitView {
     pub fn open(
         commit_sha: String,
@@ -302,9 +309,11 @@ impl CommitView {
                         let workspace_entity = cx.entity();
                         let commit_view = cx.new(|cx| {
                             CommitView::new(
-                                commit_details,
-                                base_details,
-                                commit_diff,
+                                LoadedCommit {
+                                    commit: commit_details,
+                                    range_base: base_details,
+                                    diff: commit_diff,
+                                },
                                 repo,
                                 project.clone(),
                                 workspace_entity,
@@ -351,9 +360,7 @@ impl CommitView {
     }
 
     fn new(
-        commit: CommitDetails,
-        range_base: Option<CommitDetails>,
-        commit_diff: CommitDiff,
+        loaded_commit: LoadedCommit,
         repository: Entity<Repository>,
         project: Entity<Project>,
         workspace: Entity<Workspace>,
@@ -361,6 +368,11 @@ impl CommitView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let LoadedCommit {
+            commit,
+            range_base,
+            diff: commit_diff,
+        } = loaded_commit;
         let CommitViewOptions {
             stash,
             file_filter,
@@ -1913,9 +1925,11 @@ mod tests {
             let workspace_entity = cx.entity();
             let commit_view = cx.new(|cx| {
                 CommitView::new(
-                    commit,
-                    None,
-                    commit_diff,
+                    LoadedCommit {
+                        commit,
+                        range_base: None,
+                        diff: commit_diff,
+                    },
                     repository,
                     project.clone(),
                     workspace_entity,
@@ -2202,9 +2216,11 @@ mod tests {
 
             let commit_view = cx.new(|cx| {
                 CommitView::new(
-                    commit_details,
-                    None,
-                    commit_diff,
+                    LoadedCommit {
+                        commit: commit_details,
+                        range_base: None,
+                        diff: commit_diff,
+                    },
                     repository,
                     project,
                     workspace_entity,
@@ -2362,9 +2378,11 @@ mod tests {
 
             let commit_view = cx.new(|cx| {
                 CommitView::new(
-                    commit_details,
-                    None,
-                    commit_diff,
+                    LoadedCommit {
+                        commit: commit_details,
+                        range_base: None,
+                        diff: commit_diff,
+                    },
                     repository,
                     project,
                     workspace_entity,

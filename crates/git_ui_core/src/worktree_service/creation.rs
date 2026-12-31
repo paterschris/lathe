@@ -8,15 +8,14 @@ use fs::Fs;
 use gpui::{AsyncWindowContext, Context, Entity, SharedString, WeakEntity, Window};
 use project::git_store::Repository;
 use project::project_settings::ProjectSettings;
-use remote::RemoteConnectionOptions;
 use settings::Settings;
 use util::ResultExt as _;
-use workspace::{MultiWorkspace, PreviousWorkspaceState, Workspace};
+use workspace::Workspace;
 use zed_actions::NewWorktreeBranchTarget;
 
 use crate::{askpass_modal::AskPassModal, worktree_names};
 
-use super::opening::{WorktreeOperation, open_worktree_workspace};
+use super::opening::{WorktreeOperation, WorktreeSource, open_worktree_workspace};
 use super::resolve_worktree_branch_target;
 use git::repository::{FetchOptions, Remote};
 
@@ -267,10 +266,7 @@ pub(super) async fn do_create_worktree(
     non_git_paths: Vec<PathBuf>,
     worktree_name: Option<String>,
     branch_target: NewWorktreeBranchTarget,
-    previous_state: PreviousWorkspaceState,
-    workspace: WeakEntity<Workspace>,
-    window_handle: Option<gpui::WindowHandle<MultiWorkspace>>,
-    remote_connection_options: Option<RemoteConnectionOptions>,
+    source: WorktreeSource,
     fetch_askpass_delegates: Vec<AskPassDelegate>,
     activate: bool,
     cx: &mut AsyncWindowContext,
@@ -352,7 +348,7 @@ pub(super) async fn do_create_worktree(
         crate::created_worktrees::record_created_worktree_for_repo(
             &repo,
             &path,
-            remote_connection_options.as_ref(),
+            source.remote_connection_options.as_ref(),
             cx,
         )
         .await;
@@ -367,10 +363,7 @@ pub(super) async fn do_create_worktree(
         path_remapping,
         non_git_paths,
         has_non_git,
-        previous_state,
-        workspace,
-        window_handle,
-        remote_connection_options,
+        source,
         WorktreeOperation::Create,
         activate,
         cx,
