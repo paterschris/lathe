@@ -13,7 +13,7 @@ pub use creation::await_and_rollback_on_failure;
 pub(crate) use opening::switch_worktree_paths;
 
 use creation::{create_worktree_askpass_delegate, do_create_worktree, remote_branch_to_fetch};
-use opening::do_switch_worktree;
+use opening::{WorktreeSource, do_switch_worktree};
 
 use crate::notifications::show_error_toast;
 
@@ -99,10 +99,12 @@ pub fn create_worktree_workspace(
             non_git_paths,
             worktree_name,
             branch_target,
-            previous_state,
-            workspace_handle.clone(),
-            window_handle,
-            remote_connection_options,
+            WorktreeSource {
+                previous_state,
+                workspace: workspace_handle.clone(),
+                window_handle,
+                remote_connection_options,
+            },
             fetch_askpass_delegates,
             false,
             &mut cx,
@@ -212,10 +214,12 @@ pub fn handle_create_worktree(
             non_git_paths,
             worktree_name,
             branch_target,
-            previous_state,
-            workspace_handle.clone(),
-            window_handle,
-            remote_connection_options,
+            WorktreeSource {
+                previous_state,
+                workspace: workspace_handle.clone(),
+                window_handle,
+                remote_connection_options,
+            },
             fetch_askpass_delegates,
             true,
             &mut cx,
@@ -310,10 +314,12 @@ pub fn handle_switch_worktree(
             worktree_path,
             vec![active_work_dir],
             kept_paths,
-            previous_state,
-            workspace_handle.clone(),
-            window_handle,
-            remote_connection_options,
+            WorktreeSource {
+                previous_state,
+                workspace: workspace_handle.clone(),
+                window_handle,
+                remote_connection_options,
+            },
             &mut cx,
         )
         .await;

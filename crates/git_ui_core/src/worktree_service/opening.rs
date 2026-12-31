@@ -15,6 +15,14 @@ pub(super) enum WorktreeOperation {
     Switch,
 }
 
+/// The workspace a worktree is opened from, and where the new workspace goes.
+pub(super) struct WorktreeSource {
+    pub(super) previous_state: PreviousWorkspaceState,
+    pub(super) workspace: WeakEntity<Workspace>,
+    pub(super) window_handle: Option<gpui::WindowHandle<MultiWorkspace>>,
+    pub(super) remote_connection_options: Option<RemoteConnectionOptions>,
+}
+
 async fn maybe_propagate_worktree_trust(
     source_workspace: &WeakEntity<Workspace>,
     new_workspace: &Entity<Workspace>,
@@ -83,10 +91,7 @@ pub(super) async fn do_switch_worktree(
     git_repo_work_dirs: Vec<PathBuf>,
     // Folders carried into the new workspace unchanged, repositories or not.
     non_git_paths: Vec<PathBuf>,
-    previous_state: PreviousWorkspaceState,
-    workspace: WeakEntity<Workspace>,
-    window_handle: Option<gpui::WindowHandle<MultiWorkspace>>,
-    remote_connection_options: Option<RemoteConnectionOptions>,
+    source: WorktreeSource,
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<()> {
     let path_remapping: Vec<(PathBuf, PathBuf)> = git_repo_work_dirs
@@ -102,10 +107,7 @@ pub(super) async fn do_switch_worktree(
         path_remapping,
         non_git_paths,
         has_non_git,
-        previous_state,
-        workspace,
-        window_handle,
-        remote_connection_options,
+        source,
         WorktreeOperation::Switch,
         true,
         cx,
@@ -119,14 +121,17 @@ pub(super) async fn open_worktree_workspace(
     path_remapping: Vec<(PathBuf, PathBuf)>,
     non_git_paths: Vec<PathBuf>,
     has_non_git: bool,
-    previous_state: PreviousWorkspaceState,
-    workspace: WeakEntity<Workspace>,
-    window_handle: Option<gpui::WindowHandle<MultiWorkspace>>,
-    remote_connection_options: Option<RemoteConnectionOptions>,
+    source: WorktreeSource,
     operation: WorktreeOperation,
     activate: bool,
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<Entity<Workspace>> {
+    let WorktreeSource {
+        previous_state,
+        workspace,
+        window_handle,
+        remote_connection_options,
+    } = source;
     let window_handle = window_handle
         .ok_or_else(|| anyhow!("No window handle available for workspace creation"))?;
 
