@@ -1,7 +1,9 @@
 import { DurableObject } from "cloudflare:workers";
+import { ID_PATTERN } from "./crypto";
 import { handleWebhook, type Kv } from "./entitlements";
 import { pairPage } from "./pair-page";
-import { CLOSE_PAIRING_DONE, DEVICE_ID_PATTERN, ID_PATTERN, Relay, type Role } from "./relay";
+import { CLOSE_PAIRING_DONE, type Role } from "./protocol";
+import { DEVICE_ID_PATTERN, Relay } from "./relay";
 
 interface Env {
   DESKTOP_RELAY: DurableObjectNamespace<DesktopRelay>;

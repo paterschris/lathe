@@ -461,6 +461,9 @@ mod tests;
 mod node_tests;
 
 #[cfg(test)]
+mod list_item_tests;
+
+#[cfg(test)]
 mod virtual_list_tests;
 
 #[cfg(test)]
