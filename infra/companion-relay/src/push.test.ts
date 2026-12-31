@@ -35,7 +35,7 @@ describe("push", () => {
     const phone = await pairPhone(desktopSocket);
     const phoneSocket = await connectPhone(phone);
     await say(phoneSocket, { type: "register_push", expo_push_token: "ExponentPushToken[abc]" });
-    fetcher.mockImplementation(async () => Response.json({ data: [{ status: "ok" }] }));
+    fetcher.mockImplementation(() => Promise.resolve(Response.json({ data: [{ status: "ok" }] })));
     await say(desktopSocket, { type: "push", kind: "finished", thread_id: "t1" });
     expect(fetcher).not.toHaveBeenCalled();
     disconnect(phoneSocket);
@@ -45,7 +45,7 @@ describe("push", () => {
 
   it("pushes a terminal waiting for input with its terminal id", async () => {
     const { desktopSocket } = await pushReady();
-    fetcher.mockImplementation(async () => Response.json({ data: [{ status: "ok" }] }));
+    fetcher.mockImplementation(() => Promise.resolve(Response.json({ data: [{ status: "ok" }] })));
     await say(desktopSocket, { type: "push", kind: "terminal_input", terminal_id: "term1" });
     const [, init] = fetcher.mock.lastCall ?? [];
     const [sent] = JSON.parse(init.body);
@@ -58,7 +58,7 @@ describe("push", () => {
 
   it("puts the title Lathe sent above a shorter body", async () => {
     const { desktopSocket } = await pushReady();
-    fetcher.mockImplementation(async () => Response.json({ data: [{ status: "ok" }] }));
+    fetcher.mockImplementation(() => Promise.resolve(Response.json({ data: [{ status: "ok" }] })));
     await say(desktopSocket, { type: "push", kind: "finished", thread_id: "t1", title: "  Fix the login redirect  " });
     let [sent] = JSON.parse(fetcher.mock.lastCall?.[1].body);
     expect(sent.title).toBe("Fix the login redirect");
@@ -90,7 +90,7 @@ describe("push", () => {
     let phoneSocket = await connectPhone(phone);
     await say(phoneSocket, { type: "register_push", expo_push_token: "ExponentPushToken[abc]", kinds: ["needs_authorization"] });
     disconnect(phoneSocket);
-    fetcher.mockImplementation(async () => Response.json({ data: [{ status: "ok" }] }));
+    fetcher.mockImplementation(() => Promise.resolve(Response.json({ data: [{ status: "ok" }] })));
     await say(desktopSocket, { type: "push", kind: "finished", thread_id: "t1" });
     expect(fetcher).not.toHaveBeenCalled();
     await say(desktopSocket, { type: "push", kind: "needs_authorization", thread_id: "t1" });
@@ -118,7 +118,7 @@ describe("push", () => {
 
   it("rate limits pushes per hour", async () => {
     const { desktopSocket } = await pushReady();
-    fetcher.mockImplementation(async () => Response.json({ data: [{ status: "ok" }] }));
+    fetcher.mockImplementation(() => Promise.resolve(Response.json({ data: [{ status: "ok" }] })));
     for (let index = 0; index < PUSHES_PER_HOUR; index++) {
       await say(desktopSocket, { type: "push", kind: "finished", thread_id: "t1" });
     }

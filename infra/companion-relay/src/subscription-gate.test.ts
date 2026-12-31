@@ -14,21 +14,23 @@ describe("subscription gate", () => {
 
   class FakeKv implements Kv {
     data = new Map<string, { value: string; expiresAt?: number }>();
-    async get(key: string) {
+    get(key: string): Promise<unknown> {
       const entry = this.data.get(key);
-      if (!entry || (entry.expiresAt !== undefined && entry.expiresAt <= now)) return null;
-      return JSON.parse(entry.value);
+      if (!entry || (entry.expiresAt !== undefined && entry.expiresAt <= now)) return Promise.resolve(null);
+      return Promise.resolve(JSON.parse(entry.value));
     }
-    async put(key: string, value: string, options?: { expirationTtl?: number }) {
+    put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void> {
       // As Workers KV does.
       const ttl = options?.expirationTtl;
       if (ttl !== undefined && !(ttl >= -2147483648 && ttl <= 2147483647)) {
-        throw new TypeError("Value out of range. Must be between -2147483648 and 2147483647 (inclusive).");
+        return Promise.reject(new TypeError("Value out of range. Must be between -2147483648 and 2147483647 (inclusive)."));
       }
       this.data.set(key, { value, expiresAt: options?.expirationTtl ? now + options.expirationTtl * 1000 : undefined });
+      return Promise.resolve();
     }
-    async delete(key: string) {
+    delete(key: string): Promise<void> {
       this.data.delete(key);
+      return Promise.resolve();
     }
   }
 
@@ -43,17 +45,17 @@ describe("subscription gate", () => {
     kv = new FakeKv();
     subscriptions = new Map();
     revenueCatCalls = [];
-    fetcher.mockImplementation(async (url: string, init?: RequestInit) => {
-      if (!url.startsWith(REVENUECAT)) return Response.json({ data: [{ status: "ok" }] });
+    fetcher.mockImplementation((url: string, init?: RequestInit) => {
+      if (!url.startsWith(REVENUECAT)) return Promise.resolve(Response.json({ data: [{ status: "ok" }] }));
       expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer sk_test");
       const deviceId = decodeURIComponent(url.slice(REVENUECAT.length));
       revenueCatCalls.push(deviceId);
       const stored = subscriptions.get(deviceId);
       const state = stored === undefined ? "none" : stored;
-      if (state === "down") throw new TypeError("network error");
-      if (state === "error") return new Response("unavailable", { status: 503 });
+      if (state === "down") return Promise.reject(new TypeError("network error"));
+      if (state === "error") return Promise.resolve(new Response("unavailable", { status: 503 }));
       const entitlements = state === "none" ? {} : { lathe_companion_pro: { expires_date: state } };
-      return Response.json({ subscriber: { entitlements } });
+      return Promise.resolve(Response.json({ subscriber: { entitlements } }));
     });
     gateRelay(env());
   });
@@ -107,8 +109,8 @@ describe("subscription gate", () => {
     // Both are cached now; drop the cache and make one device's lookup throw.
     kv.data.clear();
     const realGet = kv.get.bind(kv);
-    kv.get = async (key: string) => {
-      if (key.endsWith(broken.id)) throw new Error("KV is having a bad day");
+    kv.get = (key: string) => {
+      if (key.endsWith(broken.id)) return Promise.reject(new Error("KV is having a bad day"));
       return realGet(key);
     };
     fetcher.mockClear();
@@ -236,9 +238,10 @@ describe("subscription gate", () => {
         {
           env: env(),
           waitUntil: (promise) => pending.push(promise),
-          async expireOnDesktop(desktopId, deviceId) {
+          expireOnDesktop(desktopId, deviceId) {
             expired.push([desktopId, deviceId]);
             if (desktopId === desktop.id) relay.expireDevice(deviceId);
+            return Promise.resolve();
           },
         },
       );

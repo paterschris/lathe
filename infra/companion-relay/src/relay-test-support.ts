@@ -30,13 +30,13 @@ class FakeState {
     return ping === null ? null : new Date(ping);
   }
   storage = {
-    getAlarm: async () => this.alarm,
-    setAlarm: async (time: number) => { this.alarm = time; },
-    get: async <T>(key: string) => structuredClone(this.data.get(key)) as T | undefined,
-    put: async (key: string, value: unknown) => { this.data.set(key, structuredClone(value)); },
-    delete: async (key: string) => this.data.delete(key),
-    list: async <T>({ prefix }: { prefix: string }) =>
-      new Map([...this.data].filter(([key]) => key.startsWith(prefix)) as [string, T][]),
+    getAlarm: () => Promise.resolve(this.alarm),
+    setAlarm: (time: number) => { this.alarm = time; return Promise.resolve(); },
+    get: <T>(key: string) => Promise.resolve(structuredClone(this.data.get(key)) as T | undefined),
+    put: (key: string, value: unknown) => { this.data.set(key, structuredClone(value)); return Promise.resolve(); },
+    delete: (key: string) => Promise.resolve(this.data.delete(key)),
+    list: <T>({ prefix }: { prefix: string }) =>
+      Promise.resolve(new Map([...this.data].filter(([key]) => key.startsWith(prefix)) as [string, T][])),
   };
 }
 

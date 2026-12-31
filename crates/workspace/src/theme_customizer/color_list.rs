@@ -1,4 +1,4 @@
-use gpui::{AnyElement, ClickEvent, Context, Hsla, SharedString, Window, px};
+use gpui::{AnyElement, App, Context, Div, Hsla, SharedString, Stateful, px};
 use strum::IntoEnumIterator;
 use theme::{ActiveTheme, ColorCategory, CustomizableColor, ThemeStyles};
 use ui::prelude::*;
@@ -34,38 +34,28 @@ impl ThemeCustomizer {
 
         // "All" tab
         let is_active = self.active_category.is_none() && !self.show_lathe_only;
-        row = row.child(Self::category_pill(
-            "cat-all",
-            "All",
-            is_active,
-            false,
-            cx,
-            {
-                move |this: &mut Self, _: &ClickEvent, _window, cx: &mut Context<Self>| {
+        row = row.child(
+            Self::category_pill("cat-all", "All", is_active, false, cx).on_click(cx.listener(
+                |this, _, _window, cx| {
                     this.active_category = None;
                     this.show_lathe_only = false;
                     cx.notify();
-                }
-            },
-        ));
+                },
+            )),
+        );
 
         // "Lathe" tab
-        row = row.child(Self::category_pill(
-            "cat-lathe",
-            "Lathe",
-            self.show_lathe_only,
-            true,
-            cx,
-            {
-                move |this: &mut Self, _: &ClickEvent, _window, cx: &mut Context<Self>| {
+        row = row.child(
+            Self::category_pill("cat-lathe", "Lathe", self.show_lathe_only, true, cx).on_click(
+                cx.listener(|this, _, _window, cx| {
                     this.show_lathe_only = !this.show_lathe_only;
                     if this.show_lathe_only {
                         this.active_category = None;
                     }
                     cx.notify();
-                }
-            },
-        ));
+                }),
+            ),
+        );
 
         for category in ColorCategory::iter() {
             if category == ColorCategory::Other {
@@ -73,13 +63,15 @@ impl ThemeCustomizer {
             }
             let is_active = self.active_category == Some(category) && !self.show_lathe_only;
             let label = category.label();
-            row = row.child(Self::category_pill(
-                SharedString::from(format!("cat-{label}")),
-                label,
-                is_active,
-                false,
-                cx,
-                move |this: &mut Self, _: &ClickEvent, window, cx: &mut Context<Self>| {
+            row = row.child(
+                Self::category_pill(
+                    SharedString::from(format!("cat-{label}")),
+                    label,
+                    is_active,
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
                     if this.active_category == Some(category) {
                         this.active_category = None;
                     } else {
@@ -90,8 +82,8 @@ impl ThemeCustomizer {
                         this.show_lathe_only = false;
                     }
                     cx.notify();
-                },
-            ));
+                })),
+            );
         }
 
         row
@@ -102,9 +94,8 @@ impl ThemeCustomizer {
         label: &str,
         is_active: bool,
         is_accent: bool,
-        cx: &mut Context<Self>,
-        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
-    ) -> impl IntoElement {
+        cx: &App,
+    ) -> Stateful<Div> {
         div()
             .id(id.into())
             .px_2()
@@ -117,7 +108,6 @@ impl ThemeCustomizer {
             .when(!is_active, |this| {
                 this.hover(|style| style.bg(cx.theme().colors().element_hover))
             })
-            .on_click(cx.listener(on_click))
             .child(
                 Label::new(label.to_string())
                     .size(LabelSize::Small)
