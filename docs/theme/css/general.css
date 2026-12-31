@@ -36,9 +36,9 @@ body {
 }
 
 code {
-  font-family: var(--mono-font) !important;
+  font-family: var(--mono-font);
   font-size: var(--code-font-size);
-  direction: ltr !important;
+  direction: ltr;
 }
 
 /* make long words/inline code not x overflow */
@@ -452,9 +452,9 @@ kbd {
   font-style: italic;
 }
 
-code:not(pre code).hljs {
-  color: var(--code-text) !important;
-  background-color: var(--code-bg) !important;
+:root code:not(pre code).hljs {
+  color: var(--code-text);
+  background-color: var(--code-bg);
 }
 
 @media only screen and (max-width: 1020px) {

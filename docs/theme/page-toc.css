@@ -16,19 +16,21 @@
 .pagetoc a {
   width: fit-content;
   font-size: 1.4rem;
-  color: var(--fg) !important;
   display: inline-block;
   padding: 2px 0;
   text-align: left;
   text-decoration: underline;
   text-decoration-color: var(--toc-link-underline);
 }
+.content .pagetoc a {
+  color: var(--fg);
+}
 .pagetoc a:hover {
   text-decoration-color: var(--toc-link-underline-hover);
 }
 .pagetoc a.active {
   background-color: var(--sidebar-active-bg);
-  color: var(--sidebar-active) !important;
+  color: var(--sidebar-active);
   text-decoration-color: hsl(219, 93%, 42%, 0.1);
 }
 .pagetoc a.active:hover {
