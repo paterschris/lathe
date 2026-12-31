@@ -375,6 +375,128 @@ async fn test_edit_prediction_jump_button(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_edit_prediction_restored_when_window_reactivated(cx: &mut gpui::TestAppContext) {
+    init_test(cx, |_| {});
+
+    let (mut cx, provider) = edit_prediction_focus_test_context(cx).await;
+    propose_edits(
+        &provider,
+        vec![(Point::new(5, 4)..Point::new(5, 4), " 5")],
+        &mut cx,
+    );
+    cx.update_editor(|editor, window, cx| editor.update_visible_edit_prediction(window, cx));
+    assert_editor_active_move_completion(&mut cx, |snapshot, target| {
+        assert_eq!(target.to_point(&snapshot), Point::new(5, 4));
+    });
+
+    set_window_active(false, &mut cx);
+    assert_no_active_edit_prediction(&mut cx);
+    set_window_active(true, &mut cx);
+    assert_editor_active_move_completion(&mut cx, |snapshot, target| {
+        assert_eq!(target.to_point(&snapshot), Point::new(5, 4));
+    });
+
+    accept_completion(&mut cx);
+    cx.run_until_parked();
+    assert_editor_active_edit_completion(&mut cx, |_, edits| {
+        assert_eq!(edits[0].1.as_ref(), " 5");
+    });
+
+    let refresh_count = provider.read_with(&cx.cx, |provider, _| provider.refresh_count.clone());
+    let refreshes_before = refresh_count.load(atomic::Ordering::SeqCst);
+    set_window_active(false, &mut cx);
+    assert_no_active_edit_prediction(&mut cx);
+    set_window_active(true, &mut cx);
+    assert_editor_active_edit_completion(&mut cx, |_, edits| {
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].1.as_ref(), " 5");
+    });
+    assert_eq!(
+        refresh_count.load(atomic::Ordering::SeqCst),
+        refreshes_before
+    );
+
+    accept_completion(&mut cx);
+    cx.assert_editor_state(indoc! {"
+        line 0
+        line 1
+        line 2
+        line 3
+        line 4
+        line 5ˇ
+    "});
+}
+
+#[gpui::test]
+async fn test_edit_prediction_restored_when_editor_refocused(cx: &mut gpui::TestAppContext) {
+    init_test(cx, |_| {});
+
+    let (mut cx, provider) = edit_prediction_focus_test_context(cx).await;
+    propose_edits(&provider, vec![(13..13, "!")], &mut cx);
+    cx.update_editor(|editor, window, cx| editor.update_visible_edit_prediction(window, cx));
+    assert_editor_active_edit_completion(&mut cx, |_, _| {});
+
+    move_focus_away(&mut cx);
+    assert_no_active_edit_prediction(&mut cx);
+
+    // The window regaining focus must not show the prediction in an editor that isn't focused.
+    set_window_active(false, &mut cx);
+    set_window_active(true, &mut cx);
+    assert_no_active_edit_prediction(&mut cx);
+
+    focus_editor(&mut cx);
+    assert_editor_active_edit_completion(&mut cx, |_, edits| {
+        assert_eq!(edits[0].1.as_ref(), "!");
+    });
+}
+
+#[gpui::test]
+async fn test_edit_prediction_not_restored_when_stale(cx: &mut gpui::TestAppContext) {
+    init_test(cx, |_| {});
+
+    let (mut cx, provider) = edit_prediction_focus_test_context(cx).await;
+    let show_prediction = |cx: &mut EditorTestContext| {
+        propose_edits(&provider, vec![(13..13, "!")], cx);
+        cx.update_editor(|editor, window, cx| editor.update_visible_edit_prediction(window, cx));
+        assert_editor_active_edit_completion(cx, |_, _| {});
+    };
+
+    show_prediction(&mut cx);
+    move_focus_away(&mut cx);
+    cx.update_buffer(|buffer, cx| buffer.edit([(20..20, " changed")], None, cx));
+    focus_editor(&mut cx);
+    assert_no_active_edit_prediction(&mut cx);
+    move_focus_away(&mut cx);
+    focus_editor(&mut cx);
+    assert_no_active_edit_prediction(&mut cx);
+
+    show_prediction(&mut cx);
+    move_focus_away(&mut cx);
+    cx.update_editor(|editor, window, cx| {
+        editor.change_selections(Default::default(), window, cx, |selections| {
+            selections.select_ranges([Point::new(1, 0)..Point::new(1, 0)])
+        });
+        editor.take_active_edit_prediction(true, cx);
+    });
+    focus_editor(&mut cx);
+    assert_no_active_edit_prediction(&mut cx);
+
+    show_prediction(&mut cx);
+    move_focus_away(&mut cx);
+    cx.update_editor(|editor, _, _| editor.set_read_only(true));
+    focus_editor(&mut cx);
+    assert_no_active_edit_prediction(&mut cx);
+    cx.update_editor(|editor, _, _| editor.set_read_only(false));
+
+    show_prediction(&mut cx);
+    cx.update_editor(|editor, window, cx| editor.cancel(&crate::actions::Cancel, window, cx));
+    propose_edits(&provider, vec![(13..13, "!")], &mut cx);
+    move_focus_away(&mut cx);
+    focus_editor(&mut cx);
+    assert_no_active_edit_prediction(&mut cx);
+}
+
+#[gpui::test]
 async fn test_edit_prediction_invalidation_range(cx: &mut gpui::TestAppContext) {
     init_test(cx, |_| {});
 
@@ -1392,6 +1514,48 @@ async fn test_cursor_popover_edit_prediction_keybind_cases(cx: &mut gpui::TestAp
             }
         });
     }
+}
+
+async fn edit_prediction_focus_test_context(
+    cx: &mut gpui::TestAppContext,
+) -> (EditorTestContext, Entity<FakeEditPredictionDelegate>) {
+    let mut cx = EditorTestContext::new(cx).await;
+    let provider = cx.new(|_| FakeEditPredictionDelegate::default());
+    assign_editor_completion_provider(provider.clone(), &mut cx);
+    set_window_active(true, &mut cx);
+    cx.set_state(indoc! {"
+        line 0
+        line ˇ1
+        line 2
+        line 3
+        line 4
+        line
+    "});
+    (cx, provider)
+}
+
+fn set_window_active(active: bool, cx: &mut EditorTestContext) {
+    if active {
+        cx.update(|window, _| window.activate_window());
+    } else {
+        cx.cx.deactivate_window();
+    }
+    cx.run_until_parked();
+}
+
+fn move_focus_away(cx: &mut EditorTestContext) {
+    cx.update(|window, cx| window.blur(cx));
+    cx.run_until_parked();
+}
+
+fn focus_editor(cx: &mut EditorTestContext) {
+    cx.update_editor(|editor, window, cx| window.focus(&editor.focus_handle, cx));
+    cx.run_until_parked();
+}
+
+#[track_caller]
+fn assert_no_active_edit_prediction(cx: &mut EditorTestContext) {
+    cx.editor(|editor, _, _| assert!(!editor.has_active_edit_prediction()));
 }
 
 fn assert_editor_active_edit_completion(

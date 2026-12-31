@@ -50,6 +50,12 @@ pub(super) struct EditPredictionState {
     pub(super) invalidation_range: Option<Range<Anchor>>,
 }
 
+#[derive(PartialEq)]
+pub(super) struct EditPredictionHiddenOnBlur {
+    buffer_edit_count: usize,
+    cursor: MultiBufferOffset,
+}
+
 pub(super) enum EditPredictionSettings {
     Disabled,
     Enabled {
@@ -762,6 +768,38 @@ impl Editor {
         self.stale_edit_prediction_in_menu =
             preserve_stale_in_menu.then_some(active_edit_prediction);
         true
+    }
+
+    pub(super) fn remember_edit_prediction_on_blur(&mut self, cx: &App) {
+        self.edit_prediction_hidden_on_blur = self
+            .has_active_edit_prediction()
+            .then(|| self.edit_prediction_blur_state(cx));
+    }
+
+    pub(super) fn restore_edit_prediction_on_focus(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(hidden) = self.edit_prediction_hidden_on_blur.take() else {
+            return;
+        };
+        // The provider still holds the prediction, but taking it off screen dropped the
+        // invalidation range that would have caught cursor movement in the meantime.
+        if self.edit_predictions_enabled_at_cursor(cx)
+            && !self.has_active_edit_prediction()
+            && hidden == self.edit_prediction_blur_state(cx)
+        {
+            self.update_visible_edit_prediction(window, cx);
+        }
+    }
+
+    fn edit_prediction_blur_state(&self, cx: &App) -> EditPredictionHiddenOnBlur {
+        let snapshot = self.buffer.read(cx).snapshot(cx);
+        EditPredictionHiddenOnBlur {
+            buffer_edit_count: snapshot.edit_count(),
+            cursor: self.selections.newest_anchor().head().to_offset(&snapshot),
+        }
     }
 
     pub(super) fn update_edit_prediction_preview(

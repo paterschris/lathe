@@ -17,6 +17,7 @@ use std::{ops::Range, sync::Arc, time::Duration};
 
 pub struct CopilotEditPredictionDelegate {
     completion: Option<(CopilotEditPrediction, EditPreview)>,
+    reported_shown: bool,
     pending_refresh: Option<Task<Result<()>>>,
     copilot: Entity<Copilot>,
 }
@@ -25,6 +26,7 @@ impl CopilotEditPredictionDelegate {
     pub fn new(copilot: Entity<Copilot>) -> Self {
         Self {
             completion: None,
+            reported_shown: false,
             pending_refresh: None,
             copilot,
         }
@@ -109,6 +111,7 @@ impl EditPredictionDelegate for CopilotEditPredictionDelegate {
                     completion.text = trimmed_text.to_string();
                     completion.snapshot = snapshot;
                     this.completion = Some((completion, preview));
+                    this.reported_shown = false;
 
                     cx.notify();
                 })?;
@@ -152,8 +155,9 @@ impl EditPredictionDelegate for CopilotEditPredictionDelegate {
         )];
         let edits = interpolate_edits(&completion.snapshot, &buffer.snapshot(), &edits)
             .filter(|edits| !edits.is_empty())?;
+        let reported_shown = self.reported_shown;
         self.copilot.update(cx, |this, _| {
-            if let Ok(server) = this.server.as_authenticated() {
+            if !reported_shown && let Ok(server) = this.server.as_authenticated() {
                 match completion.source {
                     CompletionSource::NextEditSuggestion => {
                         if let Some(cmd) = completion.command.as_ref() {
@@ -183,11 +187,13 @@ impl EditPredictionDelegate for CopilotEditPredictionDelegate {
                 }
             }
         });
+        let edit_preview = edit_preview.clone();
+        self.reported_shown = true;
         Some(EditPrediction::Local {
             id: None,
             edits,
             cursor_position: None,
-            edit_preview: Some(edit_preview.clone()),
+            edit_preview: Some(edit_preview),
         })
     }
 }
@@ -237,7 +243,7 @@ mod tests {
     };
     use fs::FakeFs;
     use futures::StreamExt;
-    use gpui::{AppContext as _, BackgroundExecutor, TestAppContext, UpdateGlobal};
+    use gpui::{AppContext as _, BackgroundExecutor, Focusable, TestAppContext, UpdateGlobal};
     use indoc::indoc;
     use language::{
         Point,
@@ -248,6 +254,7 @@ mod tests {
     use serde_json::json;
     use settings::{AllLanguageSettingsContent, DelayMs, SettingsStore, SplicingVec};
     use std::future::Future;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use util::{
         path,
         test::{TextRangeMarker, marked_text_ranges_by},
@@ -463,6 +470,64 @@ mod tests {
             assert_eq!(editor.display_text(cx), "one.cop\ntwo\nthree\n");
             assert_eq!(editor.text(cx), "one.cop\ntwo\nthree\n");
         });
+    }
+
+    #[gpui::test]
+    async fn test_copilot_reports_completion_shown_once(
+        executor: BackgroundExecutor,
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx, |_| {});
+
+        let (copilot, copilot_lsp) = Copilot::fake(cx);
+        let mut cx = EditorLspTestContext::new_rust(Default::default(), cx).await;
+        let copilot_provider = cx.new(|_| CopilotEditPredictionDelegate::new(copilot));
+        cx.update_editor(|editor, window, cx| {
+            editor.set_edit_prediction_provider(
+                Some(copilot_provider),
+                EditPredictionRequestTrigger::EditorCreated,
+                window,
+                cx,
+            )
+        });
+        let shown_count = Arc::new(AtomicUsize::new(0));
+        copilot_lsp.handle_notification::<DidShowInlineEdit, _>({
+            let shown_count = shown_count.clone();
+            move |_, _| {
+                shown_count.fetch_add(1, SeqCst);
+            }
+        });
+
+        cx.set_state("oneˇ\n");
+        handle_copilot_completion_request(
+            &copilot_lsp,
+            vec![crate::request::NextEditSuggestion {
+                text: "one.copilot".into(),
+                range: lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 4)),
+                command: Some(lsp::Command {
+                    title: "shown".into(),
+                    command: "shown".into(),
+                    arguments: None,
+                }),
+                text_document: lsp::VersionedTextDocumentIdentifier {
+                    uri: Uri::from_file_path(path!("/root/dir/file.rs")).unwrap(),
+                    version: 0,
+                },
+            }],
+        );
+        cx.simulate_keystroke(".");
+        executor.advance_clock(COPILOT_TEST_DEBOUNCE);
+        cx.run_until_parked();
+        cx.editor(|editor, _, _| assert!(editor.has_active_edit_prediction()));
+        assert_eq!(shown_count.load(SeqCst), 1);
+
+        cx.update(|window, cx| window.blur(cx));
+        cx.run_until_parked();
+        cx.editor(|editor, _, _| assert!(!editor.has_active_edit_prediction()));
+        cx.update_editor(|editor, window, cx| window.focus(&editor.focus_handle(cx), cx));
+        cx.run_until_parked();
+        cx.editor(|editor, _, _| assert!(editor.has_active_edit_prediction()));
+        assert_eq!(shown_count.load(SeqCst), 1);
     }
 
     #[gpui::test(iterations = 10)]

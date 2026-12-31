@@ -212,10 +212,12 @@ impl EditPredictionDelegate for ZedEditPredictionDelegate {
             let prediction = match prediction {
                 BufferEditPrediction::Local { prediction } => prediction,
                 BufferEditPrediction::Jump { prediction } => {
+                    let snapshot = prediction.buffer.read(cx).snapshot();
+                    let target = prediction.interpolate(&snapshot)?.first()?.0.start;
                     return Some(edit_prediction_types::EditPrediction::Jump {
                         id: Some(prediction.id.0.clone()),
-                        snapshot: prediction.snapshot.clone(),
-                        target: prediction.edits.first().unwrap().0.start,
+                        snapshot,
+                        target,
                     });
                 }
             };
