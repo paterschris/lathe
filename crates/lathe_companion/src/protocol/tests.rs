@@ -122,6 +122,52 @@ fn phone_messages_parse_from_the_app_wire_format() {
         }
     );
 
+    let parsed: PhoneEnvelope = serde_json::from_value(json!({
+        "type": "attachment_chunk", "client_msg_id": "m6", "attachment_id": "a1",
+        "index": 0, "total": 2, "mime_type": "image/jpeg", "data": "/9j/"
+    }))
+    .unwrap();
+    assert_eq!(
+        parsed.message,
+        PhoneMessage::AttachmentChunk {
+            attachment_id: "a1".into(),
+            index: 0,
+            total: 2,
+            mime_type: "image/jpeg".into(),
+            data: "/9j/".into(),
+        }
+    );
+
+    let parsed: PhoneEnvelope = serde_json::from_value(json!({
+        "type": "send_message", "client_msg_id": "m7", "thread_id": "t1", "text": "",
+        "attachments": ["a1"]
+    }))
+    .unwrap();
+    assert_eq!(
+        parsed.message,
+        PhoneMessage::SendMessage {
+            thread_id: "t1".into(),
+            text: String::new(),
+            attachments: vec!["a1".into()],
+        }
+    );
+
+    // An app from before pictures sends neither field.
+    let parsed: PhoneEnvelope = serde_json::from_value(json!({
+        "type": "new_thread", "client_msg_id": "m8", "workspace_id": "w1", "agent_id": "a",
+        "text": "Hi"
+    }))
+    .unwrap();
+    assert_eq!(
+        parsed.message,
+        PhoneMessage::NewThread {
+            workspace_id: "w1".into(),
+            agent_id: "a".into(),
+            text: "Hi".into(),
+            attachments: Vec::new(),
+        }
+    );
+
     let parsed: PhoneEnvelope =
         serde_json::from_value(json!({ "type": "refresh", "client_msg_id": "m2" })).unwrap();
     assert_eq!(parsed.message, PhoneMessage::Refresh {});
@@ -193,6 +239,7 @@ fn write_samples_for_the_app() {
                 agents: Some(vec![AgentSummary {
                     agent_id: "claude-acp".into(),
                     name: "Claude Code".into(),
+                    accepts_images: Some(true),
                 }]),
                 default_agent_id: Some("claude-acp".into()),
             }],
@@ -217,6 +264,7 @@ fn write_samples_for_the_app() {
             entries: entries.clone(),
             has_more_before: false,
             config_options: Some(sample_config_options()),
+            accepts_images: true,
         },
         DesktopMessage::ThreadSnapshot {
             thread_id: "t".into(),
@@ -225,6 +273,7 @@ fn write_samples_for_the_app() {
             entries: Vec::new(),
             has_more_before: false,
             config_options: None,
+            accepts_images: false,
         },
         DesktopMessage::ThreadConfig {
             thread_id: "t".into(),

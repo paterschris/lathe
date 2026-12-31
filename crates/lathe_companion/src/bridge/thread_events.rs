@@ -43,6 +43,7 @@ impl Bridge {
             move |this, thread, event, cx| this.handle_thread_event(&session_id, &thread, event, cx)
         });
         self.watched.insert(session_id.clone(), subscription);
+        self.learn_image_support(&thread, cx);
         if let Some(status) = self.threads.read(cx).status(session_id) {
             self.statuses.insert(session_id.clone(), status);
         }
@@ -188,6 +189,7 @@ impl Bridge {
                     cx,
                 );
             }
+            AcpThreadEvent::PromptCapabilitiesUpdated => self.learn_image_support(thread, cx),
             _ => {}
         }
     }

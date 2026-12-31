@@ -128,15 +128,20 @@ pub(super) fn available_agents(
 
 fn workspace_agents(
     workspace: &WeakEntity<workspace::Workspace>,
+    image_support: &ImageSupport,
     cx: &App,
 ) -> Option<(Vec<AgentSummary>, String)> {
     let workspace = workspace.upgrade()?;
     let panel = workspace.read(cx).panel::<AgentPanel>(cx)?;
     let agents = available_agents(&workspace, cx)
         .into_iter()
-        .map(|(agent, name)| AgentSummary {
-            agent_id: agent.id().0.to_string(),
-            name,
+        .map(|(agent, name)| {
+            let agent_id = agent.id().0.to_string();
+            AgentSummary {
+                accepts_images: image_support.get(&agent_id).copied(),
+                agent_id,
+                name,
+            }
         })
         .collect::<Vec<AgentSummary>>();
     // No agents means the phone hides "New thread" for this workspace.
@@ -156,6 +161,7 @@ fn workspace_agents(
 
 pub(super) fn workspace_list(
     threads: &[(ThreadSummary, PathList)],
+    image_support: &ImageSupport,
     cx: &App,
 ) -> Vec<WorkspaceSummary> {
     let open = open_workspace_paths(cx);
@@ -171,7 +177,8 @@ pub(super) fn workspace_list(
             continue;
         }
         let open_workspace = open.iter().find(|(open_paths, _, _)| *open_paths == paths);
-        let agents = open_workspace.and_then(|(_, workspace, _)| workspace_agents(workspace, cx));
+        let agents = open_workspace
+            .and_then(|(_, workspace, _)| workspace_agents(workspace, image_support, cx));
         list.push(WorkspaceSummary {
             workspace_id: id,
             name: workspace_name(&paths),

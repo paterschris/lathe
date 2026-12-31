@@ -9,16 +9,17 @@ use crate::{
     protocol::{
         AgentSummary, ConfigCategory, ConfigChoice, ConfigKind, ConfigOption, DeltaOp,
         DesktopMessage, Entry, ErrorBody, ErrorCode, FEATURE_CLOSE_THREADS,
-        FEATURE_MUTED_WORKSPACES, FEATURE_PULL_REQUESTS, FEATURE_TERMINALS, FEATURE_THREAD_DELTAS,
-        PROTOCOL_VERSION, PhoneEnvelope, PhoneMessage, ThreadStatus, ThreadSummary,
-        WorkspaceSummary,
+        FEATURE_IMAGE_ATTACHMENTS, FEATURE_MUTED_WORKSPACES, FEATURE_PULL_REQUESTS,
+        FEATURE_TERMINALS, FEATURE_THREAD_DELTAS, PROTOCOL_VERSION, PhoneEnvelope, PhoneMessage,
+        ThreadStatus, ThreadSummary, WorkspaceSummary,
     },
     terminals::{Terminals, TerminalsEvent},
 };
 use acp_thread::{AcpThread, AcpThreadEvent, ElicitationEntryId, SelectedPermissionOutcome};
 use agent_client_protocol::v2::schema as acp;
 use agent_ui::{
-    Agent, AgentInitialContent, AgentPanel, AgentThreadSource, CreateThreadOptions,
+    Agent, AgentInitialContent, AgentPanel, AgentThreadSource, ConversationView,
+    CreateThreadOptions,
     thread_metadata_store::{ThreadId, ThreadMetadata, ThreadMetadataStore},
 };
 use collections::{BTreeSet, HashMap, HashSet};
@@ -33,6 +34,7 @@ use std::{collections::VecDeque, sync::Arc, time::Duration};
 use util::{ResultExt as _, path_list::PathList};
 use workspace::MultiWorkspace;
 
+mod attachments;
 mod config_options;
 mod phone_requests;
 mod terminal_sync;
@@ -40,6 +42,7 @@ mod thread_actions;
 mod thread_events;
 mod workspaces;
 
+use attachments::{ImageSupport, TakenUploads, Uploads, accepts_images, image_blocks};
 use config_options::{config_value, convert_config_options, phone_config_options};
 use workspaces::{AiOff, available_agents, load_in_background, workspace_list};
 pub(crate) use workspaces::{open_workspace, open_workspace_paths, workspace_id};
@@ -90,6 +93,9 @@ pub(crate) struct Bridge {
     seen_messages: HashMap<String, VecDeque<String>>,
     /// Phones whose last `subscribe` accepted `thread_deltas`.
     batching: HashSet<String>,
+    /// Pictures each phone has uploaded and not sent yet.
+    uploads: HashMap<String, Uploads>,
+    image_support: ImageSupport,
     pending_loads: HashMap<acp::SessionId, Vec<PendingSubscribe>>,
     pending_new_threads: HashMap<ThreadId, PendingNewThread>,
     terminals: Option<Entity<Terminals>>,
@@ -107,7 +113,21 @@ pub(crate) struct Bridge {
 struct PendingNewThread {
     device_id: String,
     client_msg_id: String,
+    /// The first message, when it has pictures and so wasn't sent with the
+    /// thread.
+    held: Option<HeldMessage>,
+    _held_observation: Option<Subscription>,
     _timeout: Task<()>,
+}
+
+/// A first message waiting for its thread's session, with what it takes to
+/// send it from the thread's own view, as typing it at the desk would.
+struct HeldMessage {
+    text: String,
+    uploads: TakenUploads,
+    view: WeakEntity<ConversationView>,
+    panel: WeakEntity<AgentPanel>,
+    window: gpui::WindowHandle<MultiWorkspace>,
 }
 
 struct PendingSubscribe {
@@ -172,6 +192,8 @@ impl Bridge {
             statuses: HashMap::default(),
             seen_messages: HashMap::default(),
             batching: HashSet::default(),
+            uploads: HashMap::default(),
+            image_support: attachments::load_image_support(cx),
             pending_loads: HashMap::default(),
             pending_new_threads: HashMap::default(),
             terminals,
@@ -251,7 +273,9 @@ impl Bridge {
     fn handle_companion_event(&mut self, event: &CompanionEvent, cx: &mut Context<Self>) {
         match event {
             CompanionEvent::DeviceOnline(device_id) => self.greet(device_id, cx),
-            CompanionEvent::DeviceOffline(device_id) | CompanionEvent::DeviceRemoved(device_id) => {
+            CompanionEvent::DeviceOffline(device_id) => self.forget_device(device_id, cx),
+            CompanionEvent::DeviceRemoved(device_id) => {
+                self.uploads.remove(device_id);
                 self.forget_device(device_id, cx)
             }
             CompanionEvent::PhoneMessage { device_id, message } => {
@@ -274,6 +298,7 @@ impl Bridge {
                 FEATURE_TERMINALS.to_string(),
                 FEATURE_MUTED_WORKSPACES.to_string(),
                 FEATURE_THREAD_DELTAS.to_string(),
+                FEATURE_IMAGE_ATTACHMENTS.to_string(),
             ],
         };
         self.send(device_id, &hello, cx);
@@ -298,11 +323,14 @@ impl Bridge {
         }
         // Pending loads stay: a phone that drops and reconnects while its
         // thread loads still gets the answer, and the timeout clears the rest.
+        // Uploads stay too: phones drop the connection whenever the app
+        // leaves the screen, and a picture shouldn't have to be sent twice
+        // for that. They expire on their own.
     }
 
     fn send_lists(&self, device_id: &str, cx: &mut Context<Self>) {
         let threads = self.thread_list(cx);
-        let workspaces = workspace_list(&threads, cx);
+        let workspaces = workspace_list(&threads, &self.image_support, cx);
         self.send(
             device_id,
             &DesktopMessage::Workspaces { list: workspaces },

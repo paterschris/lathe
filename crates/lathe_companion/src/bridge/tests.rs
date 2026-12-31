@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::{path::Path, rc::Rc};
 use util::path;
 
+mod attachments;
 mod phone_driven;
 
 struct Harness {
@@ -65,6 +66,38 @@ fn of_type<'a>(messages: &'a [Value], kind: &str) -> Vec<&'a Value> {
         .collect()
 }
 
+/// A bridge over the threads so far, with one phone online.
+fn connect_phone(
+    companion: Entity<Companion>,
+    outgoing: futures::channel::mpsc::UnboundedReceiver<String>,
+    identity: Arc<crate::crypto::Identity>,
+    cx: &mut TestAppContext,
+) -> Harness {
+    let threads = cx.update(|cx| CompanionThreads::global(cx).unwrap());
+    let bridge = cx.new(|cx| Bridge::new(companion.clone(), threads, cx));
+    let phone = FakePhone::new();
+    add_paired(&companion, &phone, cx);
+    let mut harness = Harness {
+        bridge,
+        companion,
+        outgoing,
+        identity,
+        phone,
+        seq: 0,
+    };
+    drain(&mut harness.outgoing);
+
+    let device_id = harness.phone.device_id();
+    harness.companion.update(cx, |companion, cx| {
+        companion.handle_relay_message(
+            json!({ "type": "presence", "device_id": device_id, "online": true }),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    harness
+}
+
 /// Lathe reveals streamed agent text gradually, appending to the message
 /// after the update that brought it, without an event. The phone must still
 /// end up with all of it, and a resubscribe (Refresh) must repair a cache
@@ -72,6 +105,13 @@ fn of_type<'a>(messages: &'a [Value], kind: &str) -> Vec<&'a Value> {
 /// A bridge with one online phone and one saved, live thread the phone
 /// hasn't subscribed to yet. Returns the thread's key.
 async fn streaming_thread(
+    cx: &mut TestAppContext,
+) -> (Harness, Rc<StubAgentConnection>, Entity<AcpThread>, String) {
+    streaming_thread_with(StubAgentConnection::new(), cx).await
+}
+
+async fn streaming_thread_with(
+    connection: StubAgentConnection,
     cx: &mut TestAppContext,
 ) -> (Harness, Rc<StubAgentConnection>, Entity<AcpThread>, String) {
     let (companion, outgoing, identity) = connected_companion(cx);
@@ -84,7 +124,7 @@ async fn streaming_thread(
     let fs = FakeFs::new(cx.executor());
     let project = Project::test(fs, [], cx).await;
 
-    let connection = Rc::new(StubAgentConnection::new());
+    let connection = Rc::new(connection);
     let folders = PathList::new(&[Path::new(path!("/test"))]);
     let thread = cx
         .update(|cx| connection.clone().new_session(project, folders.clone(), cx))
@@ -119,28 +159,7 @@ async fn streaming_thread(
     });
     cx.run_until_parked();
 
-    let threads = cx.update(|cx| CompanionThreads::global(cx).unwrap());
-    let bridge = cx.new(|cx| Bridge::new(companion.clone(), threads, cx));
-    let phone = FakePhone::new();
-    add_paired(&companion, &phone, cx);
-    let mut harness = Harness {
-        bridge,
-        companion,
-        outgoing,
-        identity,
-        phone,
-        seq: 0,
-    };
-    drain(&mut harness.outgoing);
-
-    let device_id = harness.phone.device_id();
-    harness.companion.update(cx, |companion, cx| {
-        companion.handle_relay_message(
-            json!({ "type": "presence", "device_id": device_id, "online": true }),
-            cx,
-        )
-    });
-    cx.run_until_parked();
+    let harness = connect_phone(companion, outgoing, identity, cx);
     (harness, connection, thread, thread_id.to_key_string())
 }
 

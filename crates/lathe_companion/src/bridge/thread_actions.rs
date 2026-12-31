@@ -122,14 +122,19 @@ impl Bridge {
         workspace_id: &str,
         agent_id: &str,
         text: String,
+        attachments: &[String],
         cx: &mut Context<Self>,
     ) -> Result<(), ErrorBody> {
         let text = text.trim().to_string();
-        if text.is_empty() {
+        if text.is_empty() && attachments.is_empty() {
             return Err(ErrorBody::new(
                 ErrorCode::BadMessage,
                 "Write a first message for the thread.",
             ));
+        }
+        self.check_uploads(device_id, attachments)?;
+        if !attachments.is_empty() && self.image_support.get(agent_id) == Some(&false) {
+            return Err(no_pictures());
         }
         let (_, workspace, window) = open_workspace_paths(cx)
             .into_iter()
@@ -140,8 +145,19 @@ impl Bridge {
                     "Open this project in Lathe to start a thread.",
                 )
             })?;
-        let created = window
-            .update(cx, |_, window, cx| -> Result<ThreadId, ErrorBody> {
+        // Whether an agent takes pictures is only certain once its session
+        // exists, so a message with pictures waits for that instead of going
+        // out with the thread.
+        let initial_content = attachments
+            .is_empty()
+            .then(|| AgentInitialContent::ContentBlock {
+                blocks: vec![text.clone().into()],
+                auto_submit: true,
+            });
+        let holding = !attachments.is_empty();
+        let window_handle = window;
+        let (created, place) = window
+            .update(cx, |_, window, cx| -> Result<_, ErrorBody> {
                 let workspace = workspace.upgrade().ok_or_else(|| {
                     ErrorBody::new(ErrorCode::WorkspaceNotOpen, "That Lathe window closed.")
                 })?;
@@ -164,21 +180,33 @@ impl Bridge {
                     })?;
                 // Created alongside the panel's other threads, so the thread
                 // showing on the desk stays put.
-                Ok(panel.update(cx, |panel, cx| {
+                let created = panel.update(cx, |panel, cx| {
                     panel.create_thread_with_options(
                         CreateThreadOptions {
                             agent: Some(agent),
-                            initial_content: Some(AgentInitialContent::ContentBlock {
-                                blocks: vec![text.into()],
-                                auto_submit: true,
-                            }),
+                            initial_content,
                             ..CreateThreadOptions::default()
                         },
                         AgentThreadSource::AgentPanel,
                         window,
                         cx,
                     )
-                }))
+                });
+                let place = if holding {
+                    let view = panel
+                        .read(cx)
+                        .conversation_view_for_id(&created, cx)
+                        .ok_or_else(|| {
+                            ErrorBody::new(
+                                ErrorCode::Internal,
+                                "The thread didn't open. Check Lathe.",
+                            )
+                        })?;
+                    Some((view.downgrade(), panel.downgrade()))
+                } else {
+                    None
+                };
+                Ok((created, place))
             })
             .map_err(|_| {
                 ErrorBody::new(ErrorCode::WorkspaceNotOpen, "That Lathe window closed.")
@@ -187,7 +215,30 @@ impl Bridge {
             "companion: phone {device_id} started thread {} with {agent_id}",
             created.to_key_string()
         );
+        let held = match place {
+            Some((view, panel)) => Some(HeldMessage {
+                text,
+                uploads: self.take_uploads(device_id, attachments, cx)?,
+                view,
+                panel,
+                window: window_handle,
+            }),
+            None => None,
+        };
+        self.await_new_thread(device_id, client_msg_id, created, held, cx);
+        Ok(())
+    }
 
+    /// Acks the phone once the thread has started, sending a held first
+    /// message on the way.
+    pub(super) fn await_new_thread(
+        &mut self,
+        device_id: &str,
+        client_msg_id: &str,
+        created: ThreadId,
+        held: Option<HeldMessage>,
+        cx: &mut Context<Self>,
+    ) {
         let timeout = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(NEW_THREAD_TIMEOUT).await;
             this.update(cx, |this, cx| {
@@ -199,6 +250,9 @@ impl Bridge {
                     created.to_key_string(),
                     NEW_THREAD_TIMEOUT.as_secs()
                 );
+                if let Some(held) = pending.held {
+                    this.abandon_held_message(&pending.device_id, created, held, cx);
+                }
                 this.ack(
                     &pending.device_id,
                     &pending.client_msg_id,
@@ -211,16 +265,107 @@ impl Bridge {
             })
             .log_err();
         });
+        let held_observation = held
+            .as_ref()
+            .and_then(|held| held.view.upgrade())
+            .map(|view| {
+                cx.observe(&view, move |this, _, cx| {
+                    this.schedule_held_message(created, cx)
+                })
+            });
+        let is_holding = held.is_some();
         self.pending_new_threads.insert(
             created,
             PendingNewThread {
                 device_id: device_id.to_string(),
                 client_msg_id: client_msg_id.to_string(),
                 _timeout: timeout,
+                _held_observation: held_observation,
+                held,
             },
         );
+        if is_holding {
+            self.schedule_held_message(created, cx);
+        }
         self.complete_new_threads(cx);
-        Ok(())
+    }
+
+    fn schedule_held_message(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        // The view reports its session from inside its window's update, where
+        // that window can't be updated again, so the message goes out from a
+        // task of its own.
+        cx.spawn(async move |this, cx| {
+            this.update(cx, |this, cx| this.submit_held_message(thread_id, cx))
+                .log_err();
+        })
+        .detach();
+    }
+
+    /// Sends a new thread's first message once its agent has a session, or
+    /// refuses it and removes the empty thread if the agent takes no pictures.
+    fn submit_held_message(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_new_threads.get_mut(&thread_id) else {
+            return;
+        };
+        let Some(thread_view) = pending
+            .held
+            .as_ref()
+            .and_then(|held| held.view.upgrade())
+            .and_then(|view| view.read(cx).root_thread_view())
+        else {
+            return;
+        };
+        let Some(held) = pending.held.take() else {
+            return;
+        };
+        pending._held_observation = None;
+
+        let device_id = pending.device_id.clone();
+
+        let failure = if accepts_images(thread_view.read(cx).thread.read(cx)) {
+            let mut blocks = image_blocks(held.uploads);
+            if !held.text.is_empty() {
+                blocks.push(held.text.into());
+            }
+            held.window
+                .update(cx, |_, window, cx| {
+                    thread_view.update(cx, |thread_view, cx| {
+                        thread_view
+                            .message_editor
+                            .update(cx, |editor, cx| editor.set_message(blocks, window, cx));
+                        thread_view.send(window, cx);
+                    })
+                })
+                .err()
+                .map(|_| ErrorBody::new(ErrorCode::WorkspaceNotOpen, "That Lathe window closed."))
+        } else {
+            self.abandon_held_message(&device_id, thread_id, held, cx);
+            Some(no_pictures())
+        };
+        if let Some(error) = failure
+            && let Some(pending) = self.pending_new_threads.remove(&thread_id)
+        {
+            self.ack(&pending.device_id, &pending.client_msg_id, Err(error), cx);
+        }
+    }
+
+    /// Removes the empty thread a held message was for and gives the phone
+    /// its pictures back, to send to another agent without uploading again.
+    fn abandon_held_message(
+        &mut self,
+        device_id: &str,
+        thread_id: ThreadId,
+        held: HeldMessage,
+        cx: &mut Context<Self>,
+    ) {
+        self.restore_uploads(device_id, held.uploads, cx);
+        held.window
+            .update(cx, |_, window, cx| {
+                held.panel.update(cx, |panel, cx| {
+                    panel.remove_thread_without_activating_draft(thread_id, window, cx)
+                })
+            })
+            .log_err();
     }
 
     /// A new thread is ready for the phone once it has a session: before that
@@ -407,4 +552,8 @@ impl Bridge {
             self.keep_awake = None;
         }
     }
+}
+
+pub(super) fn no_pictures() -> ErrorBody {
+    ErrorBody::new(ErrorCode::Unsupported, "This agent doesn't take pictures.")
 }

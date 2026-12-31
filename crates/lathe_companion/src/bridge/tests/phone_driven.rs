@@ -93,7 +93,8 @@ async fn follows_and_drives_a_thread_from_the_phone(cx: &mut TestAppContext) {
             "close_threads",
             "terminals",
             "muted_workspaces",
-            "thread_deltas"
+            "thread_deltas",
+            "image_attachments"
         ])
     );
     let workspaces = of_type(&received, "workspaces");
@@ -116,7 +117,7 @@ async fn follows_and_drives_a_thread_from_the_phone(cx: &mut TestAppContext) {
     let received = harness.received();
     assert_eq!(
         of_type(&received, "thread_snapshot")[0],
-        &json!({ "type": "thread_snapshot", "thread_id": thread_key, "seq": 0, "start_index": 0, "entries": [], "has_more_before": false })
+        &json!({ "type": "thread_snapshot", "thread_id": thread_key, "seq": 0, "start_index": 0, "entries": [], "has_more_before": false, "accepts_images": true })
     );
     assert_eq!(
         of_type(&received, "ack")[0],
@@ -433,6 +434,8 @@ async fn acks_a_new_thread_once_it_has_a_session(cx: &mut TestAppContext) {
             PendingNewThread {
                 device_id,
                 client_msg_id: "n1".into(),
+                held: None,
+                _held_observation: None,
                 _timeout: Task::ready(()),
             },
         );
